@@ -1,0 +1,37 @@
+{
+  "name": "lenore-browser",
+  "version": "1.0.0",
+  "description": "Lenore — ultra-lean, privacy-first Chromium browser with built-in uBlock Origin, Three-Tier Sidebar, Spaces, Command Bar, Lenore Mini, Peek, Air Traffic Control, Boosts & Easels",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
+    "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs tests/fullscreen-exit-overlay.test.mjs tests/edge-to-edge.test.mjs tests/workspace-session.test.mjs tests/website-theme.test.mjs tests/chromium-flags.test.mjs tests/shields-overrides.test.mjs tests/extension-bridge-policy.test.mjs tests/extension-action-ui.test.mjs",
+    "package": "electron-vite build && electron-builder --win"
+  },
+  "dependencies": {
+    "@ghostery/adblocker-electron": "^2.20.3",
+    "electron-chrome-web-store": "^0.13.0",
+    "lucide-react": "^0.475.0",
+    "undici": "^8.14.1",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "https://github.com/castlabs/electron-releases/archive/8e5ec3a25bf03b02c8bb6a67712b7982e9affaca.tar.gz",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^6.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.7.3"
+  }
+}

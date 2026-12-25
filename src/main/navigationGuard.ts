@@ -1,0 +1,162 @@
+import { pathToFileURL } from 'node:url'
+import type { WebContents } from 'electron'
+import { registerSenderRole, revokeSenderRole } from './senderGuard'
+
+/**
+ * SEC-01 Phase 2: navigation & attachment guards for privileged views.
+ *
+ * Every privileged WebContents (shell, overlay, popup, extension-popup) is
+ * created by main to load one specific local document (or one extension's
+ * popup page). These guards make that invariant explicit:
+ *  - `will-navigate`: only the allowlisted document (or dev-server origin, or
+ *    the popup's own chrome-extension origin) may be navigated to. Any other
+ *    top-level navigation is prevented AND the view's sender role is revoked,
+ *    so a view that somehow follows a remote navigation can no longer reach
+ *    privileged IPC channels.
+ *  - `will-attach-webview`: the renderer never uses <webview> tags (page views
+ *    are WebContentsView instances owned by main), so attaching one from a
+ *    privileged document is always denied and revokes the role.
+ *
+ * Sandboxed page views (`page` role) are intentionally NOT hardened here:
+ * they are supposed to navigate anywhere, and their preload exposes no bridge.
+ */
+export type PrivilegedRole = 'shell' | 'overlay' | 'popup' | 'extension-popup'
+
+const lastWarnAt = new Map<string, number>()
+const WARN_INTERVAL_MS = 5000
+
+function warnRateLimited(key: string, message: string): void {
+  const now = Date.now()
+  const previous = lastWarnAt.get(key)
+  if (previous !== undefined && now - previous < WARN_INTERVAL_MS) return
+  if (lastWarnAt.size > 200) lastWarnAt.clear()
+  lastWarnAt.set(key, now)
+  console.warn(message)
+}
+
+/** Log-safe form of a URL: origin + path only, no query/fragment/userinfo. */
+export function describeUrlForLog(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl)
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return `${u.origin}${u.pathname}`.slice(0, 200)
+    }
+    if (u.protocol === 'file:') return `file://${u.pathname}`.slice(0, 200)
+    return `${u.protocol}${u.host ? `//${u.host}` : ''}${u.pathname}`.slice(0, 200)
+  } catch {
+    return '<invalid-url>'
+  }
+}
+
+/**
+ * Allowlist predicate for the bundled renderer document. Production allows
+ * only the exact renderer `index.html` file (query/hash ignored, so
+ * `?mode=...` views are covered); development additionally allows same-origin
+ * http(s) URLs for the Vite dev server (HMR, reloads).
+ */
+export function createRendererUrlGuard(
+  rendererHtmlPath: string,
+  rendererUrl?: string
+): (rawUrl: string) => boolean {
+  const fileUrl = pathToFileURL(rendererHtmlPath)
+  const normalizePath = (pathname: string): string => {
+    let decoded = pathname
+    try {
+      decoded = decodeURIComponent(pathname)
+    } catch {
+      // keep the raw pathname if it is not valid percent-encoding
+    }
+    return process.platform === 'win32' ? decoded.toLowerCase() : decoded
+  }
+  const allowedPath = normalizePath(fileUrl.pathname)
+
+  let devOrigin: string | null = null
+  if (rendererUrl) {
+    try {
+      const dev = new URL(rendererUrl)
+      if (dev.protocol === 'http:' || dev.protocol === 'https:') devOrigin = dev.origin
+    } catch {
+      devOrigin = null
+    }
+  }
+
+  return (rawUrl: string): boolean => {
+    let u: URL
+    try {
+      u = new URL(rawUrl)
+    } catch {
+      return false
+    }
+    if (devOrigin && (u.protocol === 'http:' || u.protocol === 'https:') && u.origin === devOrigin) {
+      return true
+    }
+    if (u.protocol !== 'file:') return false
+    // Reject UNC / remote-host file URLs; only the local renderer file is valid.
+    if (u.host && u.host !== 'localhost') return false
+    return normalizePath(u.pathname) === allowedPath
+  }
+}
+
+/**
+ * Allowlist predicate for an extension popup: only URLs on the same
+ * `chrome-extension://<id>` (or `moz-extension://<uuid>`) origin as the popup
+ * page the view was created for. Extension popups cannot follow remote
+ * navigations; external links go through the window-open handler instead.
+ */
+export function createExtensionPopupUrlGuard(popupUrl: string): (rawUrl: string) => boolean {
+  let protocol: string | null = null
+  let host: string | null = null
+  try {
+    const initial = new URL(popupUrl)
+    if (
+      (initial.protocol === 'chrome-extension:' || initial.protocol === 'moz-extension:') &&
+      initial.host
+    ) {
+      protocol = initial.protocol
+      host = initial.host
+    }
+  } catch {
+    protocol = null
+  }
+  if (!protocol || !host) return () => false
+  return (rawUrl: string): boolean => {
+    try {
+      const u = new URL(rawUrl)
+      return u.protocol === protocol && u.host === host
+    } catch {
+      return false
+    }
+  }
+}
+
+/**
+ * Bind a privileged WebContents to its role and install the navigation and
+ * webview-attachment guards. Use this instead of registerSenderRole for every
+ * shell / overlay / popup / extension-popup view.
+ */
+export function hardenPrivilegedWebContents(
+  webContents: WebContents,
+  options: { role: PrivilegedRole; isAllowedUrl: (url: string) => boolean }
+): void {
+  const { role, isAllowedUrl } = options
+  registerSenderRole(webContents, role)
+
+  webContents.on('will-navigate', (event, url) => {
+    if (isAllowedUrl(url)) return
+    event.preventDefault()
+    revokeSenderRole(webContents)
+    warnRateLimited(
+      `nav|${role}|${webContents.id}`,
+      `[sec] blocked ${role} navigation to ${describeUrlForLog(url)}; sender role revoked`
+    )
+  })
+
+  webContents.on('will-attach-webview', (event) => {
+    event.preventDefault()
+    revokeSenderRole(webContents)
+    warnRateLimited(
+      `attach|${role}|${webContents.id}`,
+      `[sec] blocked <webview> attachment in ${role} view; sender role revoked`
+    )
+  })
+}

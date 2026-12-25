@@ -1,0 +1,38 @@
+appId: com.lenore.browser
+productName: Lenore
+# Electron for Content Security (castlabs) - stock Electron has no Widevine CDM.
+electronVersion: 45.5.0+wvcus
+electronDownload:
+  mirror: https://github.com/castlabs/electron-releases/releases/download/
+# Optional castlabs EVS VMP signing: no-op unless LENORE_EVS_VMP=1 (see the hook).
+afterSign: scripts/evs-vmp-after-sign.cjs
+directories:
+  buildResources: resources
+files:
+  - "!**/.vscode/*"
+  - "!src/*"
+  - "!extensions/**"
+  - "!dist/**"
+  - "!dist-*/**"
+  - "!backups/**"
+  - "!uploads/**"
+  - "!artifacts/**"
+  - "!website/**"
+  - "!*.tsbuildinfo"
+  - "!electron.vite.config.*"
+  - "!{.eslintcache,tsconfig.json,tsconfig.node.json,tsconfig.web.json}"
+extraResources:
+  - from: extensions
+    to: extensions
+  - from: resources/icon.png
+    to: icon.png
+win:
+  icon: resources/icon.ico
+  target:
+    - nsis
+    - portable
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  installerIcon: resources/icon.ico
+  uninstallerIcon: resources/icon.ico

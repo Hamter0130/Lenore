@@ -1,0 +1,28 @@
+# dependencies and build output
+node_modules/
+out/
+dist/
+*.tsbuildinfo
+
+# local backups and packaged binaries
+backups/
+*.exe
+*.asar
+*.blockmap
+*.log
+
+# large verification media (text *.diff files in artifacts/ stay tracked)
+artifacts/*.png
+artifacts/*.webp
+artifacts/*.jpg
+artifacts/*.mp4
+uploads/
+
+# temp, test profiles and caches
+tmp/
+temp/
+case-files/
+profile/
+*.profile/
+.cache/
+.DS_Store

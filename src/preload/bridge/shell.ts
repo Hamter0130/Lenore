@@ -1,0 +1,267 @@
+import { ipcRenderer, webUtils } from 'electron'
+import type {
+  AirTrafficRule,
+  AppInfo,
+  ArcImportResult,
+  Bookmark,
+  BoostRule,
+  BrowserSettings,
+  BrowserTab,
+  DetectedStream,
+  DockedSidebarFlyoutState,
+  DownloadEntry,
+  Easel,
+  EaselItem,
+  ExtensionActionInfo,
+  ExtensionOpenResult,
+  ExternalMediaTools,
+  GlassPreviewVars,
+  HomeWallpaper,
+  InstalledExtension,
+  LenoreMiniState,
+  MediaState,
+  MediaToolName,
+  MediaToolProgress,
+  MediaToolsState,
+  SidebarBgSample,
+  MemorySnapshot,
+  PrivacyPanelState,
+  SitePermissionId,
+  ShieldSiteRule,
+  Space,
+  SpaceIsolation,
+  SpaceTheme,
+  TabFolder,
+  TabGroupMenuState,
+  TabGroupMenuTarget,
+  TabTier,
+  ThemeTokenPayload,
+  UblockUpdateResult,
+  WebsiteTheme
+} from '../../shared/types'
+
+/**
+ * SEC-01 Phase 2: shell-only bridge methods (main browser window). Never
+ * loaded by overlay or popup preloads.
+ */
+export const shellBridge = {
+  addBookmark: (input: {
+    url: string
+    title?: string
+    favicon?: string
+    spaceId?: string
+  }): Promise<Bookmark> => ipcRenderer.invoke('lenore:bookmark-add', input),
+  /** Applies a saved wallpaper (file name from the library) as the active one. */
+  applySavedWallpaper: (file: string): Promise<HomeWallpaper | null> =>
+    ipcRenderer.invoke('lenore:apply-saved-wallpaper', file),
+  beginSplitDrag: (): void => ipcRenderer.send('lenore:split-drag-start'),
+  captureWebForEasel: (
+    easelId: string,
+    url: string,
+    itemId?: string
+  ): Promise<EaselItem | null> =>
+    ipcRenderer.invoke('lenore:capture-easel', { easelId, url, itemId }),
+  chooseCustomMediaTool: (tool: MediaToolName): Promise<MediaToolsState | null> =>
+    ipcRenderer.invoke('lenore:media-tool-choose', tool),
+  chooseDownloadDirectory: (): Promise<string | null> =>
+    ipcRenderer.invoke('lenore:downloads-choose-dir'),
+  clearBrowsingData: (options: {
+    history?: boolean
+    cookies?: boolean
+    cache?: boolean
+    downloads?: boolean
+    since?: number
+  }): Promise<void> => ipcRenderer.invoke('lenore:clear-browsing-data', options),
+  clearCustomMediaTool: (tool: MediaToolName): Promise<MediaToolsState> =>
+    ipcRenderer.invoke('lenore:media-tool-clear-custom', tool),
+  clearDownloads: (): Promise<void> => ipcRenderer.invoke('lenore:downloads-clear'),
+  clearHistory: (sinceMs?: number): Promise<void> =>
+    ipcRenderer.invoke('lenore:history-clear', sinceMs),
+  clearSpaceData: (spaceId?: string): Promise<void> =>
+    ipcRenderer.invoke('lenore:privacy-clear-space-data', spaceId),
+  closePeek: (): void => ipcRenderer.send('lenore:close-peek'),
+  closeShieldsPopup: (): void => ipcRenderer.send('lenore:close-shields-popup'),
+  closeSplit: (): void => ipcRenderer.send('lenore:close-split'),
+  closeUblockPopup: (): void => ipcRenderer.send('lenore:close-ublock-popup'),
+  createSpace: (name: string, emoji: string, themePresetId?: string): Promise<Space> =>
+    ipcRenderer.invoke('lenore:create-space', { name, emoji, themePresetId }),
+  deleteAirTrafficRule: (ruleId: string): void => ipcRenderer.send('lenore:delete-atc', ruleId),
+  deleteBoost: (boostId: string): void => ipcRenderer.send('lenore:delete-boost', boostId),
+  deleteEasel: (easelId: string): void => ipcRenderer.send('lenore:delete-easel', easelId),
+
+  // History & Bookmarks
+  deleteHistoryEntry: (id: string): Promise<void> =>
+    ipcRenderer.invoke('lenore:history-delete', id),
+  deleteSavedWallpaper: (file: string): Promise<boolean> =>
+    ipcRenderer.invoke('lenore:delete-saved-wallpaper', file),
+  deleteSpace: (spaceId: string): void => ipcRenderer.send('lenore:delete-space', spaceId),
+  expandPeek: (): Promise<void> => ipcRenderer.invoke('lenore:expand-peek'),
+  getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('lenore:app-info'),
+  /** Pick an Arc StorableSidebar.json and import its Spaces, folders and tabs. */
+  importArcFromFile: (): Promise<ArcImportResult> =>
+    // Carried on the shell-only create-space invoke: the IPC role allowlist is
+    // frozen, so Arc import (which creates Spaces) shares that channel rather
+    // than adding a new one.
+    ipcRenderer.invoke('lenore:create-space', { importArc: true }),
+  getMediaStreams: (): Promise<DetectedStream[]> => ipcRenderer.invoke('lenore:media-streams'),
+  /** Managed yt-dlp / ffmpeg status (managed copy, custom override, PATH). */
+  getMediaToolsState: (refresh?: boolean): Promise<MediaToolsState> =>
+    ipcRenderer.invoke('lenore:media-tools-state', Boolean(refresh)),
+
+  // Privacy Transparency panel
+  getPrivacyState: (): Promise<PrivacyPanelState> =>
+    ipcRenderer.invoke('lenore:get-privacy-state'),
+  // getProcessStats lives in overlay.ts now (PERF-01): the shell bridge folds
+  // that module in, and the floating sidebar subscribes to stats too.
+  hibernateInactiveTabs: (): Promise<number> => ipcRenderer.invoke('lenore:hibernate-inactive'),
+  hibernateTab: (tabId: string): void => ipcRenderer.send('lenore:hibernate-tab', tabId),
+  installExtension: (
+    input: string
+  ): Promise<{ extension: InstalledExtension; extensions: InstalledExtension[] }> =>
+    ipcRenderer.invoke('lenore:extensions-install', input),
+  loadUnpackedExtension: (dir?: string): Promise<InstalledExtension | null> =>
+    ipcRenderer.invoke('lenore:extensions-load-unpacked', dir),
+  navigateTab: (tabId: string, url: string): void =>
+    ipcRenderer.send('lenore:navigate-tab', { tabId, url }),
+  openChromeWebStore: (query?: string): Promise<void> =>
+    ipcRenderer.invoke('lenore:extensions-open-store', query),
+  openLenoreMini: (url?: string, spaceId?: string): Promise<string> =>
+    ipcRenderer.invoke('lenore:open-mini', { url, spaceId }),
+
+  // Peek & Lenore Mini
+  openPeek: (url: string, sourceTabId?: string | null): Promise<void> =>
+    ipcRenderer.invoke('lenore:open-peek', { url, sourceTabId }),
+
+  // uBlock & Settings
+  openUblockPopup: (anchor?: {
+    x: number
+    y: number
+    width: number
+    height: number
+  }): Promise<void> => ipcRenderer.invoke('lenore:open-ublock-popup', anchor),
+  // Homepage wallpaper
+  pickHomeWallpaper: (): Promise<HomeWallpaper | null> =>
+    ipcRenderer.invoke('lenore:pick-home-wallpaper'),
+  /**
+   * Live glass preview: main relays these tokens to the shell and the floating
+   * sidebar overlay so `--glass-blur` / `--glass-alpha` / `--glass-saturate`
+   * update on every slider input event (no debounce, no reopen needed).
+   */
+  previewGlass: (vars: GlassPreviewVars): void =>
+    ipcRenderer.send('lenore:glass-preview', {
+      '--glass-blur': String(vars['--glass-blur'] ?? ''),
+      '--glass-alpha': String(vars['--glass-alpha'] ?? ''),
+      '--glass-saturate': String(vars['--glass-saturate'] ?? ''),
+      '--fp-glass-tint': vars['--fp-glass-tint'] !== undefined ? String(vars['--fp-glass-tint']) : undefined,
+      '--fp-glass-blur': vars['--fp-glass-blur'] !== undefined ? String(vars['--fp-glass-blur']) : undefined,
+      '--fp-glass-darken': vars['--fp-glass-darken'] !== undefined ? String(vars['--fp-glass-darken']) : undefined
+    }),
+  /** Re-runs palette extraction on the active wallpaper. */
+  reextractWallpaperColors: (): Promise<HomeWallpaper | null> =>
+    ipcRenderer.invoke('lenore:reextract-home-wallpaper'),
+  removeBookmark: (id: string): Promise<void> =>
+    ipcRenderer.invoke('lenore:bookmark-remove', id),
+  removeHomeWallpaper: (): Promise<void> => ipcRenderer.invoke('lenore:remove-home-wallpaper'),
+  /** Deletes Lenore's managed copy (custom override / PATH are untouched). */
+  removeMediaTool: (tool: MediaToolName): Promise<MediaToolsState> =>
+    ipcRenderer.invoke('lenore:media-tool-remove', tool),
+  resetSitePermissions: (tabId?: string | null): Promise<void> =>
+    ipcRenderer.invoke('lenore:shields-reset-permissions', tabId || undefined),
+  restoreArchivedTab: (archivedId: string): Promise<void> =>
+    ipcRenderer.invoke('lenore:restore-archived', archivedId),
+
+  // Air Traffic Control
+  routeIncomingUrl: (
+    url: string,
+    sourceApp?: string
+  ): Promise<{ spaceId: string; lenoreMini: boolean; ruleName?: string }> =>
+    ipcRenderer.invoke('lenore:route-incoming', { url, sourceApp }),
+  /** Saves the active wallpaper into the persistent Saved Wallpapers library. */
+  saveHomeWallpaper: (): Promise<HomeWallpaper | null> =>
+    ipcRenderer.invoke('lenore:save-home-wallpaper'),
+  setContentBounds: (bounds: { x: number; y: number; width: number; height: number }): void =>
+    ipcRenderer.send('lenore:set-content-bounds', bounds),
+  setDnsSettings: (patch: {
+    dnsMode?: 'system' | 'secure'
+    dnsProvider?: 'cloudflare' | 'quad9' | 'adguard' | 'custom'
+    dnsCustomServer?: string
+  }): Promise<PrivacyPanelState> => ipcRenderer.invoke('lenore:privacy-set-dns', patch),
+  setExtensionEnabled: (id: string, enabled: boolean): Promise<InstalledExtension[]> =>
+    ipcRenderer.invoke('lenore:extensions-set-enabled', { id, enabled }),
+  /** Keeps the floating sidebar overlay on screen while the Theme Studio is open. */
+  setFloatingSidebarPreview: (open: boolean): void =>
+    ipcRenderer.send('lenore:floating-sidebar-preview', Boolean(open)),
+  setHomeWallpaper: (filePath: string): Promise<HomeWallpaper | null> =>
+    ipcRenderer.invoke('lenore:set-home-wallpaper', filePath),
+  setOverlayOpen: (open: boolean): void => ipcRenderer.send('lenore:set-overlay-open', open),
+  /** A shell menu covers the page area: let the page view yield while open. */
+  setShellPopupOpen: (open: boolean): void =>
+    ipcRenderer.send('lenore:set-shell-popup-open', open === true),
+  setSpaceIsolation: (spaceId: string, isolation: SpaceIsolation): Promise<void> =>
+    ipcRenderer.invoke('lenore:privacy-set-space-isolation', { spaceId, isolation }),
+  /** Forces Light / Dark for websites in the active Space ('auto' follows the system). */
+  setWebsiteTheme: (mode: WebsiteTheme): void =>
+    ipcRenderer.send('lenore:set-website-theme', mode),
+  testAirTrafficRoute: (
+    url: string,
+    sourceApp?: string
+  ): Promise<{ spaceId: string; lenoreMini: boolean; ruleName?: string }> =>
+    ipcRenderer.invoke('lenore:test-air-traffic', { url, sourceApp }),
+  // Chrome-style Downloads popover (anchored overlay view)
+  toggleDownloadsPopup: (anchor?: {
+    x: number
+    y: number
+    width: number
+    height: number
+  }): Promise<void> => ipcRenderer.invoke('lenore:toggle-downloads-popup', anchor),
+
+  // Lenore Shields (Brave-style privacy / security controls)
+  toggleShieldsPopup: (anchor?: {
+    x: number
+    y: number
+    width: number
+    height: number
+  }): Promise<void> => ipcRenderer.invoke('lenore:toggle-shields-popup', anchor),
+  /** Split view: swap the left and right panes (focus follows the tab). */
+  swapSplit: (): void =>
+    // Split-view channels are frozen in the IPC allowlist; 'swap' rides the
+    // existing shell-only toggle-split channel (no argument = toggle).
+    ipcRenderer.send('lenore:toggle-split', 'swap'),
+  /** Split view: toggle with the last-used tab, add a tab beside the focused one, or close. */
+  toggleSplit: (): void => ipcRenderer.send('lenore:toggle-split'),
+  toggleZapMode: (): Promise<boolean> => ipcRenderer.invoke('lenore:toggle-zap'),
+  uninstallExtension: (id: string): Promise<InstalledExtension[]> =>
+    ipcRenderer.invoke('lenore:extensions-uninstall', id),
+  updateBookmark: (id: string, patch: { title?: string; url?: string }): Promise<void> =>
+    ipcRenderer.invoke('lenore:bookmark-update', { id, patch }),
+  updateEasel: (easel: Easel): void => ipcRenderer.send('lenore:update-easel', easel),
+  updateFilterListsNow: (): Promise<UblockUpdateResult> =>
+    ipcRenderer.invoke('lenore:privacy-update-ublock'),
+  upsertAirTrafficRule: (rule: AirTrafficRule): void =>
+    ipcRenderer.send('lenore:upsert-atc', rule),
+
+  // Boosts & Zap
+  upsertBoost: (boost: BoostRule): void => ipcRenderer.send('lenore:upsert-boost', boost),
+
+  // Window & Layout
+  windowAction: (action: 'minimize' | 'maximize' | 'close'): void =>
+    ipcRenderer.send('lenore:window-action', action),
+  endSplitDrag: (): void => ipcRenderer.send('lenore:split-drag-end'),
+  /** Success notices for managed tool installs/updates (shown as the shell toast). */
+  onMediaToolNotice: (cb: (text: string) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, payload: { text?: unknown } | null) => {
+      const text = payload?.text
+      if (typeof text === 'string' && text.trim()) cb(text)
+    }
+    ipcRenderer.on('lenore:media-tool-notice', handler)
+    return () => ipcRenderer.removeListener('lenore:media-tool-notice', handler)
+  },
+  /** Absolute path of a dropped File (for drag-and-drop wallpaper upload). */
+  getPathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file)
+    } catch {
+      return ''
+    }
+  }
+}

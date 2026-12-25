@@ -1,0 +1,1646 @@
+diff --git a/package.json b/package.json
+index 07fb014..402eecd 100644
+--- a/package.json
++++ b/package.json
+@@ -10,7 +10,7 @@
+     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
+     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
+     "typecheck": "npm run typecheck:node && npm run typecheck:web",
+-    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs tests/fullscreen-exit-overlay.test.mjs",
++    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs tests/fullscreen-exit-overlay.test.mjs tests/edge-to-edge.test.mjs tests/workspace-session.test.mjs",
+     "package": "electron-vite build && electron-builder --win"
+   },
+   "dependencies": {
+diff --git a/src/main/browserEngine.ts b/src/main/browserEngine.ts
+index 109b50f..10ec0a1 100644
+--- a/src/main/browserEngine.ts
++++ b/src/main/browserEngine.ts
+@@ -137,6 +137,19 @@ import { buildLoadErrorDataUrl } from './loadErrorPage'
+ import { normalizeUrlInput } from '../shared/urlInput'
+ import { normalizeMemoryBadgeThreshold } from '../shared/memoryFormat'
+ import { normalizeGrainIntensity, normalizeTransparency } from '../shared/appearance'
++import {
++  EDGE_KEEP_OPEN_SLACK_PX as EDGE_TOOLBAR_KEEP_OPEN_SLACK_PX,
++  EDGE_REVEAL_PX as EDGE_TOOLBAR_REVEAL_PX,
++  edgeHidesToolbar,
++  edgeSidebarAutoHide,
++  edgeSidebarFloating,
++  edgeToolbarChromeHeight,
++  normalizeEdgeToEdge
++} from '../shared/edgeToEdge'
++import {
++  legacyWorkspacePartitions,
++  workspaceSessionPartition
++} from '../shared/workspaceSession'
+ import { debugLog } from '../shared/debug'
+ import { registerSenderRole } from './senderGuard'
+ import {
+@@ -461,6 +474,9 @@ export class BrowserEngine {
+   } | null = null
+   private edgeHovered = false
+   private edgeLeaveTimestamp = 0
++  /** Top-edge hover: reveals the hidden top chrome in Edge-to-Edge hide-toolbar / hide-both. */
++  private toolbarEdgeHovered = false
++  private toolbarEdgeLeaveTimestamp = 0
+   private htmlFullscreenTabId: string | null = null
+   private peekHtmlFullscreen = false
+   private sidebarOverlayView: WebContentsView | null = null
+@@ -783,7 +799,16 @@ export class BrowserEngine {
+       if (live) return live
+       return `ephemeral:${space.id}-${(this.ephemeralCounter.get(space.id) || 0) + 1}`
+     }
+-    return space.partition
++    return this.persistedPartitionFor(space)
++  }
++
++  /**
++   * Canonical on-disk session partition for a persistent Space
++   * (`persist:workspace-<key>`). Every persistent lookup goes through this so
++   * a Space can never drift back to a legacy partition name at runtime.
++   */
++  private persistedPartitionFor(space: Space): string {
++    return workspaceSessionPartition(space.id)
+   }
+ 
+   private isEphemeralSpaceId(spaceId: string | undefined | null): boolean {
+@@ -793,7 +818,7 @@ export class BrowserEngine {
+ 
+   /** Allocates the in-memory session partition for an ephemeral Space once per visit. */
+   private ensureEphemeralPartition(space: Space): string {
+-    if (space.isolation !== 'ephemeral') return space.partition
++    if (space.isolation !== 'ephemeral') return this.persistedPartitionFor(space)
+     const live = this.ephemeralLive.get(space.id)
+     if (live) return live
+     const next = (this.ephemeralCounter.get(space.id) || 0) + 1
+@@ -1216,7 +1241,9 @@ export class BrowserEngine {
+   /** True when this Space's session is (or would be) the given Session object. */
+   private spaceUsesSession(space: Space, ses: Session): boolean {
+     const partition =
+-      space.isolation === 'ephemeral' ? this.ephemeralLive.get(space.id) : space.partition
++      space.isolation === 'ephemeral'
++        ? this.ephemeralLive.get(space.id)
++        : this.persistedPartitionFor(space)
+     if (!partition) return false
+     try {
+       return session.fromPartition(partition) === ses
+@@ -5159,8 +5186,12 @@ export class BrowserEngine {
+   private syncEdgeWatcher(): void {
+     this.stopEdgeWatcher()
+     const settings = storeManager.get().settings
+-    // Only the sidebar layout can auto-hide; horizontal layouts have no edge.
+-    if (!settings.sidebarAutoHide || (settings.tabLayout ?? 'sidebar') !== 'sidebar') return
++    // Left edge: the sidebar layout auto-hides on its own setting or when
++    // Edge-to-Edge hides the sidebar. Horizontal layouts have no sidebar.
++    const watchSidebar = edgeSidebarAutoHide(settings)
++    // Top edge: Edge-to-Edge hide-toolbar / hide-both reveal the top chrome.
++    const watchToolbar = edgeHidesToolbar(settings.edgeToEdge)
++    if (!watchSidebar && !watchToolbar) return
+     this.edgeWatcherTimer = setInterval(() => this.pollCursorEdge(), 120)
+     this.edgeWatcherTimer.unref?.()
+   }
+@@ -5170,9 +5201,14 @@ export class BrowserEngine {
+       clearInterval(this.edgeWatcherTimer)
+       this.edgeWatcherTimer = null
+     }
++    this.edgeLeaveTimestamp = 0
++    this.toolbarEdgeLeaveTimestamp = 0
+     if (this.edgeHovered) {
+       this.setEdgeHovered(false)
+     }
++    if (this.toolbarEdgeHovered) {
++      this.setToolbarEdgeHovered(false)
++    }
+   }
+ 
+   private setEdgeHovered(hovered: boolean): void {
+@@ -5181,54 +5217,87 @@ export class BrowserEngine {
+     this.syncFloatingSidebar()
+   }
+ 
++  private setToolbarEdgeHovered(hovered: boolean): void {
++    if (this.toolbarEdgeHovered === hovered) return
++    this.toolbarEdgeHovered = hovered
++    this.emitShellEvent('lenore:toolbar-edge-hover', hovered)
++  }
++
+   private pollCursorEdge(): void {
+     if (!this.mainWin || this.mainWin.isDestroyed() || this.mainWin.isMinimized()) return
+     const settings = storeManager.get().settings
+-    if (!settings.sidebarAutoHide || (settings.tabLayout ?? 'sidebar') !== 'sidebar') return
++    const watchSidebar = edgeSidebarAutoHide(settings)
++    const watchToolbar = edgeHidesToolbar(settings.edgeToEdge)
++    if (!watchSidebar && !watchToolbar) return
+ 
+-    // Nothing to do while another app has focus and the sidebar is tucked away:
+-    // skip the cursor query entirely instead of polling the OS every 120 ms.
++    // Nothing to do while another app has focus and every reveal is tucked
++    // away: skip the cursor query entirely instead of polling the OS every 120 ms.
+     const focused = this.mainWin.isFocused()
+-    if (!focused && !this.edgeHovered) return
++    if (!focused && !this.edgeHovered && !this.toolbarEdgeHovered) return
+     const pt = screen.getCursorScreenPoint()
+     const win = this.mainWin.getBounds()
+     const inVertically = pt.y >= win.y && pt.y <= win.y + win.height
++    const inHorizontally = pt.x >= win.x && pt.x <= win.x + win.width
+     const relX = pt.x - win.x
++    const relY = pt.y - win.y
+ 
+-    // Hot edge: reveal only when the cursor touches the left edge
+-    // of the focused window. The hidden sidebar no longer reserves a rail, so a
+-    // cursor simply resting near the left side while browsing must not reveal it.
+-    if (focused && inVertically && relX >= -8 && relX <= EDGE_REVEAL_PX) {
+-      this.edgeLeaveTimestamp = 0
+-      if (!this.edgeHovered) {
+-        this.setEdgeHovered(true)
++    if (watchSidebar) {
++      // Hot edge: reveal only when the cursor touches the left edge
++      // of the focused window. The hidden sidebar no longer reserves a rail, so a
++      // cursor simply resting near the left side while browsing must not reveal it.
++      if (focused && inVertically && relX >= -8 && relX <= EDGE_REVEAL_PX) {
++        this.edgeLeaveTimestamp = 0
++        if (!this.edgeHovered) {
++          this.setEdgeHovered(true)
++        }
++      } else if (this.edgeHovered) {
++        const sidebarWidth = getSidebarPanelWidth(settings)
++        const keepOpenLimit = sidebarWidth + EDGE_KEEP_OPEN_SLACK_PX
++        if (focused && inVertically && relX >= -8 && relX <= keepOpenLimit) {
++          this.edgeLeaveTimestamp = 0
++        } else {
++          const now = Date.now()
++          if (this.edgeLeaveTimestamp === 0) {
++            this.edgeLeaveTimestamp = now
++          } else if (now - this.edgeLeaveTimestamp >= 500) {
++            this.edgeLeaveTimestamp = 0
++            this.setEdgeHovered(false)
++          }
++        }
+       }
+-      return
+     }
+ 
+-    const sidebarWidth = getSidebarPanelWidth(settings)
+-    const keepOpenLimit = sidebarWidth + EDGE_KEEP_OPEN_SLACK_PX
+-    if (this.edgeHovered) {
+-      if (focused && inVertically && relX >= -8 && relX <= keepOpenLimit) {
+-        this.edgeLeaveTimestamp = 0
+-      } else {
+-        const now = Date.now()
+-        if (this.edgeLeaveTimestamp === 0) {
+-          this.edgeLeaveTimestamp = now
+-        } else if (now - this.edgeLeaveTimestamp >= 500) {
+-          this.edgeLeaveTimestamp = 0
+-          this.setEdgeHovered(false)
++    if (watchToolbar) {
++      // Hot edge: the top strip of the focused window drops the hidden top
++      // chrome (tab strip + toolbar) in. The keep-open band spans the revealed
++      // chrome plus a little slack so its controls stay usable while hovering.
++      const keepOpenLimit =
++        edgeToolbarChromeHeight(settings.tabLayout) + EDGE_TOOLBAR_KEEP_OPEN_SLACK_PX
++      if (focused && inHorizontally && relY >= -8 && relY <= EDGE_TOOLBAR_REVEAL_PX) {
++        this.toolbarEdgeLeaveTimestamp = 0
++        if (!this.toolbarEdgeHovered) {
++          this.setToolbarEdgeHovered(true)
++        }
++      } else if (this.toolbarEdgeHovered) {
++        if (focused && inHorizontally && relY >= -8 && relY <= keepOpenLimit) {
++          this.toolbarEdgeLeaveTimestamp = 0
++        } else {
++          const now = Date.now()
++          if (this.toolbarEdgeLeaveTimestamp === 0) {
++            this.toolbarEdgeLeaveTimestamp = now
++          } else if (now - this.toolbarEdgeLeaveTimestamp >= 500) {
++            this.toolbarEdgeLeaveTimestamp = 0
++            this.setToolbarEdgeHovered(false)
++          }
+         }
+       }
+     }
+   }
+ 
+   private isFloatingSidebarEnabled(): boolean {
+-    const settings = storeManager.get().settings
+-    return (
+-      (settings.sidebarMode ?? 'docked') === 'floating' &&
+-      (settings.tabLayout ?? 'sidebar') === 'sidebar'
+-    )
++    // Floating sidebar mode or an Edge-to-Edge mode that hides the sidebar
++    // (both only exist in the vertical Sidebar tab layout).
++    return edgeSidebarFloating(storeManager.get().settings)
+   }
+ 
+   // ---------------------------------------------------------------------------
+@@ -6420,7 +6489,8 @@ export class BrowserEngine {
+     const view = this.ensureSidebarOverlayView()
+     if (!view) return
+     const settings = storeManager.get().settings
+-    const autoHide = Boolean(settings.sidebarAutoHide)
++    // Edge-to-Edge hide-sidebar / hide-both auto-hide the floating overlay too.
++    const autoHide = edgeSidebarAutoHide(settings)
+     const revealed = !autoHide || this.edgeHovered
+     // A modal (`overlayOpen`) normally hides the overlay too; the Theme Studio
+     // is the exception so the Blur & tint slider previews live on the sidebar.
+@@ -7343,7 +7413,7 @@ export class BrowserEngine {
+       id,
+       name: name.trim() || 'New Space',
+       emoji: emoji || '✨',
+-      partition: `persist:${id}`,
++      partition: workspaceSessionPartition(id),
+       theme: { ...preset },
+       isolation: 'persistent',
+       pinnedExtensionIds: [],
+@@ -7437,10 +7507,16 @@ export class BrowserEngine {
+     // Collect every partition this Space ever used: its persistent one and
+     // the live per-visit partition if it is currently ephemeral.
+     const partitions = new Set<string>()
+-    if (space) partitions.add(space.partition)
++    if (space) {
++      partitions.add(this.persistedPartitionFor(space))
++      // Also sweep any legacy partition name this Space may still have data under.
++      for (const legacy of legacyWorkspacePartitions(space.id, space.partition)) {
++        partitions.add(legacy)
++      }
++    }
+     const liveEphemeral = this.ephemeralLive.get(spaceId)
+     if (liveEphemeral) partitions.add(liveEphemeral)
+-    const persistedPartition = space?.partition
++    const persistedPartition = space ? this.persistedPartitionFor(space) : undefined
+ 
+     store.spaces = store.spaces.filter((s) => s.id !== spaceId)
+     for (const tab of store.tabs) {
+@@ -7511,7 +7587,7 @@ export class BrowserEngine {
+     if (isolation === 'ephemeral') {
+       // Persistent -> Ephemeral: end every live view in the persisted session,
+       // tear down uBlock, wipe its data and remove its on-disk folder.
+-      const partition = space.partition
++      const partition = this.persistedPartitionFor(space)
+       for (const entry of [...this.views.values()]) {
+         if (entry.partition === partition) this.hibernateTab(entry.tabId)
+       }
+@@ -7528,6 +7604,9 @@ export class BrowserEngine {
+       this.ublockStatsCache.delete(partition)
+       this.spaceUserAgents.delete(partition)
+       this.removePersistedPartitionDir(partition)
++      for (const legacy of legacyWorkspacePartitions(spaceId, space.partition)) {
++        this.removePersistedPartitionDir(legacy)
++      }
+       this.ephemeralLive.delete(spaceId)
+     } else {
+       // Ephemeral -> Persistent: discard the in-memory visit.
+@@ -7890,7 +7969,7 @@ export class BrowserEngine {
+         id: spaceId,
+         name,
+         emoji: arcSpace.emoji || '🗂️',
+-        partition: `persist:${spaceId}`,
++        partition: workspaceSessionPartition(spaceId),
+         theme: { ...preset },
+         isolation: 'persistent',
+         pinnedExtensionIds: [],
+@@ -10039,7 +10118,7 @@ export class BrowserEngine {
+     if (applied.mode !== 'system' || applied.requestedMode === 'system') {
+       const partitions = new Set<string>()
+       for (const space of store.spaces) {
+-        partitions.add(space.partition)
++        partitions.add(this.persistedPartitionFor(space))
+         const live = this.ephemeralLive.get(space.id)
+         if (live) partitions.add(live)
+       }
+@@ -11653,7 +11732,7 @@ export class BrowserEngine {
+       // each Space plus the live in-memory partition of any ephemeral Space.
+       const partitions = new Set<string>()
+       for (const space of store.spaces) {
+-        partitions.add(space.partition)
++        partitions.add(this.persistedPartitionFor(space))
+         const live = this.ephemeralLive.get(space.id)
+         if (live) partitions.add(live)
+       }
+@@ -11825,6 +11904,11 @@ export class BrowserEngine {
+       // previous style must not keep extra overlay slack alive.
+       this.sidebarOverlayFlyoutOpen = false
+     }
++    if (patch.edgeToEdge !== undefined) {
++      // Edge-to-Edge / Compact Mode: unknown or malformed values fall back to
++      // 'off' so the shell chrome is never left in an undefined layout.
++      store.settings.edgeToEdge = normalizeEdgeToEdge(patch.edgeToEdge)
++    }
+     if (patch.liquidGlass !== undefined) {
+       // Liquid Glass tuning: merge partial patches and clamp every field so a
+       // bad value can never produce an invalid SVG filter or radius.
+@@ -11938,7 +12022,13 @@ export class BrowserEngine {
+       // global defaults with per-site overrides).
+       this.resyncShieldTabs()
+     }
+-    if (patch.sidebarAutoHide !== undefined || patch.tabLayout !== undefined) {
++    if (
++      patch.sidebarAutoHide !== undefined ||
++      patch.tabLayout !== undefined ||
++      patch.edgeToEdge !== undefined ||
++      patch.sidebarMode !== undefined
++    ) {
++      // Left-edge (sidebar) and top-edge (toolbar) reveals are driven by these.
+       this.syncEdgeWatcher()
+       if (patch.tabLayout !== undefined) {
+         // Entering or leaving Sidebar changes whether the shell's RAM sampler
+diff --git a/src/main/store.ts b/src/main/store.ts
+index 68076f4..967e941 100644
+--- a/src/main/store.ts
++++ b/src/main/store.ts
+@@ -38,6 +38,14 @@ import {
+   normalizeSidebarStyle
+ } from '../shared/sidebarStyle'
+ import { createStarterCaseHub } from '../shared/caseFiles'
++import { normalizeEdgeToEdge } from '../shared/edgeToEdge'
++import {
++  legacyWorkspacePartitions,
++  partitionDirName,
++  remapShieldSiteRules,
++  workspaceSessionPartition,
++  type LegacyPartitionRename
++} from '../shared/workspaceSession'
+ import type {
+   AirTrafficRule,
+   ArchivedTab,
+@@ -112,6 +120,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
+   experimentalJournalUi: false,
+   journalStickers: 'auto',
+   sidebarAutoHide: false,
++  edgeToEdge: 'off',
+   sidebarMode: 'docked',
+   sidebarStyle: 'classic',
+   liquidGlass: { ...LIQUID_GLASS_DEFAULTS },
+@@ -135,6 +144,40 @@ const DEFAULT_SETTINGS: BrowserSettings = {
+   savedWallpapers: []
+ }
+ 
++/**
++ * Moves a Space's persisted session folder from the legacy partition name
++ * (`persist:space-*` / `persist:<spaceId>`) to the canonical
++ * `persist:workspace-<key>` folder, so existing logins and site data carry
++ * over. A folder that already exists under the canonical name is never
++ * overwritten. Returns the legacy -> canonical partition renames so shield
++ * site rules can be re-keyed the same way.
++ */
++function migrateLegacyPartitionDirs(
++  spaceId: string,
++  storedPartition: unknown
++): LegacyPartitionRename[] {
++  const canonical = workspaceSessionPartition(spaceId)
++  const toName = partitionDirName(canonical)
++  const renames: LegacyPartitionRename[] = []
++  for (const legacy of legacyWorkspacePartitions(spaceId, storedPartition)) {
++    renames.push({ from: legacy, to: canonical })
++    const fromName = partitionDirName(legacy)
++    if (!fromName || !toName || fromName === toName) continue
++    try {
++      const root = join(app.getPath('userData'), 'Partitions')
++      const fromDir = join(root, fromName)
++      const toDir = join(root, toName)
++      if (existsSync(fromDir) && !existsSync(toDir)) {
++        mkdirSync(root, { recursive: true })
++        renameSync(fromDir, toDir)
++      }
++    } catch (err) {
++      console.warn(`[Store] Could not migrate partition folder ${fromName} -> ${toName}:`, err)
++    }
++  }
++  return renames
++}
++
+ /** SHA-1 of a stored wallpaper file's bytes (null when unreadable). */
+ function storedWallpaperHash(file: string): string | null {
+   if (!file || /[\\/]/.test(file) || file.includes('..')) return null
+@@ -316,7 +359,7 @@ function createInitialStore(): PersistedStore {
+       id: personalId,
+       name: 'Personal',
+       emoji: '🌿',
+-      partition: 'persist:space-personal',
++      partition: 'persist:workspace-personal',
+       theme: { ...THEME_PRESETS.find((t) => t.id === 'lenore-nebula')! },
+       pinnedExtensionIds: [],
+       createdAt: now
+@@ -325,7 +368,7 @@ function createInitialStore(): PersistedStore {
+       id: workId,
+       name: 'Work',
+       emoji: '💼',
+-      partition: 'persist:space-work',
++      partition: 'persist:workspace-work',
+       theme: { ...THEME_PRESETS.find((t) => t.id === 'lenore-nord')! },
+       pinnedExtensionIds: [],
+       createdAt: now
+@@ -334,7 +377,7 @@ function createInitialStore(): PersistedStore {
+       id: schoolId,
+       name: 'School',
+       emoji: '📚',
+-      partition: 'persist:space-school',
++      partition: 'persist:workspace-school',
+       theme: { ...THEME_PRESETS.find((t) => t.id === 'lenore-mint')! },
+       pinnedExtensionIds: [],
+       createdAt: now
+@@ -616,15 +659,29 @@ class StoreManager {
+               (x): x is string => typeof x === 'string'
+             )
+           : []
+-        const loadedSpaces = (raw.spaces?.length ? raw.spaces : fallback.spaces).map((space) => ({
+-          ...space,
++        // Per-Workspace isolated sessions: every Space is canonicalized to its
++        // own `persist:workspace-<key>` partition. Persistent Spaces that stored
++        // their session under the older `persist:space-*` / `persist:<spaceId>`
++        // names have their on-disk folder moved across once, and the shield
++        // site rules keyed by the old partition names are re-keyed to match.
++        const partitionRenames: LegacyPartitionRename[] = []
++        const loadedSpaces = (raw.spaces?.length ? raw.spaces : fallback.spaces).map((space) => {
+           // Spaces saved before ephemeral mode existed stay persistent.
+-          isolation: space.isolation === 'ephemeral' ? ('ephemeral' as const) : ('persistent' as const),
+-          theme: withWallpaperPalette(normalizeStoredTheme(space.theme), wallpaperPalette),
+-          pinnedExtensionIds: Array.isArray(space.pinnedExtensionIds)
+-            ? space.pinnedExtensionIds.filter((x): x is string => typeof x === 'string')
+-            : [...legacyPinned]
+-        }))
++          const isolation =
++            space.isolation === 'ephemeral' ? ('ephemeral' as const) : ('persistent' as const)
++          if (isolation === 'persistent') {
++            partitionRenames.push(...migrateLegacyPartitionDirs(space.id, space.partition))
++          }
++          return {
++            ...space,
++            partition: workspaceSessionPartition(space.id),
++            isolation,
++            theme: withWallpaperPalette(normalizeStoredTheme(space.theme), wallpaperPalette),
++            pinnedExtensionIds: Array.isArray(space.pinnedExtensionIds)
++              ? space.pinnedExtensionIds.filter((x): x is string => typeof x === 'string')
++              : [...legacyPinned]
++          }
++        })
+         const loadedSpaceId = raw.activeSpaceId || fallback.activeSpaceId
+         // Settings keys renamed in the Lenore naming pass. The old keys are
+         // read once and then dropped.
+@@ -754,12 +811,10 @@ class StoreManager {
+             pinnedExtensions: Array.isArray(rawSettings.pinnedExtensions)
+               ? (rawSettings.pinnedExtensions as string[])
+               : [],
+-            shieldSiteRules:
+-              rawSettings.shieldSiteRules &&
+-              typeof rawSettings.shieldSiteRules === 'object' &&
+-              !Array.isArray(rawSettings.shieldSiteRules)
+-                ? (rawSettings.shieldSiteRules as BrowserSettings['shieldSiteRules'])
+-                : {},
++            shieldSiteRules: remapShieldSiteRules(
++              rawSettings.shieldSiteRules as Record<string, unknown> | undefined,
++              partitionRenames
++            ) as BrowserSettings['shieldSiteRules'],
+             // DNS: System DNS unless the user explicitly picked Secure DoH.
+             dnsMode: normalizeDnsMode(rawSettings.dnsMode),
+             dnsProvider: normalizeDnsProvider(rawSettings.dnsProvider),
+@@ -786,6 +841,9 @@ class StoreManager {
+             // Sidebar style: an unknown/missing value falls back to Classic so
+             // existing profiles keep the original sidebar untouched.
+             sidebarStyle: normalizeSidebarStyle(rawSettings.sidebarStyle),
++            // Edge-to-Edge / Compact Mode: unknown or missing values (older
++            // profiles) fall back to 'off' so the existing chrome is untouched.
++            edgeToEdge: normalizeEdgeToEdge(rawSettings.edgeToEdge),
+             // Global corner radius: missing (older profiles) or bad values fall
+             // back to the 17px default, everything else is clamped to 0-40px.
+             cornerRadius: normalizeCornerRadius(rawSettings.cornerRadius),
+diff --git a/src/renderer/src/App.tsx b/src/renderer/src/App.tsx
+index b114756..e686661 100644
+--- a/src/renderer/src/App.tsx
++++ b/src/renderer/src/App.tsx
+@@ -40,6 +40,13 @@ import { useJournalSeason, useJournalSkin } from './uiSkin'
+ import { JournalSheetDecor } from './components/JournalStickers'
+ import { setPageViewportRect } from './shellPopup'
+ import { isHomeUrl } from '../../shared/internalPages'
++import {
++  edgeHidesSidebar,
++  edgeSidebarAutoHide,
++  edgeSidebarFloating,
++  edgeToEdgeEnabled,
++  edgeToolbarCollapsed
++} from '../../shared/edgeToEdge'
+ import {
+   FROSTED_BORDER,
+   FROSTED_INSET_HIGHLIGHT,
+@@ -254,6 +261,8 @@ const MainBrowserShell: React.FC = () => {
+   const toggleBookmarkRef = useRef<() => void>(() => {})
+   const [sidebarHovered, setSidebarHovered] = useState(false)
+   const [edgeRevealed, setEdgeRevealed] = useState(false)
++  // Top-edge hover in Edge-to-Edge hide-toolbar / hide-both: reveals the top chrome.
++  const [toolbarHovered, setToolbarHovered] = useState(false)
+   const [isDraggingSidebar, setIsDraggingSidebar] = useState(false)
+   // Which edge of the page area an in-flight tab drag is hovering (arms a split).
+   const [tabDragSide, setTabDragSide] = useState<'left' | 'right' | null>(null)
+@@ -347,6 +356,11 @@ const MainBrowserShell: React.FC = () => {
+       // the hover latch as well (otherwise the sidebar can stay stuck open).
+       if (hovered !== true) setSidebarHovered(false)
+     })
++    // Edge-to-Edge (hide-toolbar / hide-both): the main process watches the top
++    // edge of the window and tells the shell when to drop the top chrome in.
++    const unsubToolbarEdge = window.lenore.onShellEvent('lenore:toolbar-edge-hover', (hovered) => {
++      setToolbarHovered(hovered === true)
++    })
+     // The floating sidebar lives in its own overlay view; it asks the shell to
+     // open modals through this relay.
+     const unsubFloating = window.lenore.onShellEvent('lenore:floating-action', (payload) => {
+@@ -381,6 +395,7 @@ const MainBrowserShell: React.FC = () => {
+       unsubZap()
+       unsubTabDrag()
+       unsubEdge()
++      unsubToolbarEdge()
+       unsubFloating()
+       unsubExtNotice()
+       unsubToolNotice()
+@@ -431,7 +446,9 @@ const MainBrowserShell: React.FC = () => {
+     snapshot?.settings.sidebarMode,
+     snapshot?.settings.sidebarAutoHide,
+     snapshot?.settings.tabLayout,
++    snapshot?.settings.edgeToEdge,
+     sidebarHovered,
++    toolbarHovered,
+     isDraggingSidebar
+   ])
+ 
+@@ -616,8 +633,15 @@ const MainBrowserShell: React.FC = () => {
+   // Floating mode: the sidebar is a frosted-glass overlay view managed by the
+   // main process, so the shell leaves no column for it and the page keeps its
+   // full width (no content is rearranged when it opens or hides).
+-  const floatingSidebar = !isTopBar && (snapshot.settings.sidebarMode ?? 'docked') === 'floating'
+-  const autoHideEnabled = !isTopBar && Boolean(snapshot.settings.sidebarAutoHide)
++  // Edge-to-Edge / Compact Mode: 'hide-sidebar' / 'hide-both' turn on the same
++  // floating overlay + auto-hide path as Floating / Auto-hide, and
++  // 'hide-toolbar' / 'hide-both' collapse the top chrome behind a top-edge reveal.
++  const edgeToEdgeMode = snapshot.settings.edgeToEdge ?? 'off'
++  const edgeEnabled = edgeToEdgeEnabled(edgeToEdgeMode)
++  const edgeHidesSidebarMode = !isTopBar && edgeHidesSidebar(edgeToEdgeMode)
++  const toolbarCollapsed = edgeToolbarCollapsed(edgeToEdgeMode, toolbarHovered)
++  const floatingSidebar = edgeSidebarFloating(snapshot.settings)
++  const autoHideEnabled = edgeSidebarAutoHide(snapshot.settings)
+   // Auto-hide: when hidden, the sidebar takes zero width and the
+   // page extends to the window edge. Touching the left edge slides it back in.
+   const sidebarShown = !autoHideEnabled || sidebarHovered || edgeRevealed || isDraggingSidebar
+@@ -912,9 +936,12 @@ const MainBrowserShell: React.FC = () => {
+       data-appearance={isLightBg ? 'light' : 'dark'}
+       data-oled={isOled ? 'true' : undefined}
+       data-sidebar-mode={floatingSidebar ? 'floating' : 'docked'}
++      data-edge-to-edge={edgeEnabled ? edgeToEdgeMode : undefined}
+       data-grain-intensity={grainIntensitySetting}
+       data-transparency={transparencySetting}
+-      className="relative w-full h-full flex overflow-hidden p-1.5 gap-1.5"
++      className={`relative w-full h-full flex overflow-hidden ${
++        edgeEnabled ? 'p-0 gap-0' : 'p-1.5 gap-1.5'
++      }`}
+       style={
+         {
+           background: themeBackground,
+@@ -979,7 +1006,7 @@ const MainBrowserShell: React.FC = () => {
+                   snapshot={snapshot}
+                   activeSpace={displaySpace}
+                   collapsed={snapshot.settings.sidebarCollapsed}
+-                  autoHideEnabled={autoHideEnabled}
++                  autoHideEnabled={Boolean(snapshot.settings.sidebarAutoHide)}
+                   surfaceLight={isLightBg}
+                   onOpenCommandBar={() => setCommandBarOpen(true)}
+                   onOpenThemeStudio={() => setThemeStudioOpen(true)}
+@@ -1027,7 +1054,7 @@ const MainBrowserShell: React.FC = () => {
+                 snapshot={snapshot}
+                 activeSpace={displaySpace}
+                 collapsed={snapshot.settings.sidebarCollapsed}
+-                autoHideEnabled={autoHideEnabled}
++                autoHideEnabled={Boolean(snapshot.settings.sidebarAutoHide)}
+                 onDraggingChange={setIsDraggingSidebar}
+                 onOpenCommandBar={() => setCommandBarOpen(true)}
+                 onOpenThemeStudio={() => setThemeStudioOpen(true)}
+@@ -1045,6 +1072,7 @@ const MainBrowserShell: React.FC = () => {
+       <div
+         data-glass-chrome={frostedChrome ? 'frosted' : undefined}
+         data-shell-frame
++        data-edge-to-edge={edgeEnabled ? 'true' : undefined}
+         className={`lenore-surface relative z-10 flex-1 flex flex-col min-w-0 h-full overflow-hidden border ${
+           frostedChrome
+             ? 'lenore-frosted-chrome'
+@@ -1057,7 +1085,10 @@ const MainBrowserShell: React.FC = () => {
+           backdropFilter: glassBlur,
+           WebkitBackdropFilter: glassBlur,
+           boxShadow: frameShadow,
+-          ...(frostedChrome ? { borderColor: FROSTED_BORDER } : { borderColor: frameHairline })
++          ...(frostedChrome ? { borderColor: FROSTED_BORDER } : { borderColor: frameHairline }),
++          // Edge-to-Edge: the page frame fills the window with square corners
++          // and no border/rim (inline so it also beats the Journal skin).
++          ...(edgeEnabled ? { borderWidth: 0, borderRadius: 0, boxShadow: 'none' } : {})
+         }}
+       >
+         {/* Mica micro-grain: a 3% cached noise tile painted between the frosted
+@@ -1075,6 +1106,20 @@ const MainBrowserShell: React.FC = () => {
+             }}
+           />
+         )}
++        {/* Top chrome: horizontal tab strip (optional layouts) + the slim
++            toolbar. Edge-to-Edge hide-toolbar / hide-both collapse this whole
++            block to 0 height while the top edge is not hovered, so the page
++            viewport fills the window; the real header (window controls,
++            Shields, extensions, downloads…) drops back in on top-edge hover. */}
++        <div
++          data-top-chrome
++          data-collapsed={toolbarCollapsed ? 'true' : undefined}
++          className="lnr-top-chrome grid shrink-0"
++          style={{ gridTemplateRows: toolbarCollapsed ? '0fr' : '1fr' }}
++          inert={toolbarCollapsed}
++          aria-hidden={toolbarCollapsed}
++        >
++          <div className="lnr-top-chrome-inner min-h-0 overflow-hidden">
+         {/* Horizontal tab bar (optional layouts): Classic full-width tabs or the
+             Compact favicon strip with its attached hover notch */}
+         {tabLayout === 'topbar' && (
+@@ -1375,6 +1420,8 @@ const MainBrowserShell: React.FC = () => {
+             )}
+           </div>
+         </header>
++          </div>
++        </div>
+ 
+         {/* Browser Content Viewport (WebContentsView sits over this div, or Easel/Homepage renders inside it).
+             No opaque backdrop while a native page view covers this area: it is
+diff --git a/src/renderer/src/components/FtSpacePopover.tsx b/src/renderer/src/components/FtSpacePopover.tsx
+index b38da32..c2e8aed 100644
+--- a/src/renderer/src/components/FtSpacePopover.tsx
++++ b/src/renderer/src/components/FtSpacePopover.tsx
+@@ -79,8 +79,9 @@ export const FtSpacePopover: React.FC<FtSpacePopoverProps> = ({
+ 
+   // Inline profile editor: swapped in place of the menu list so it works in
+   // every placement (including the docked rail's separate flyout view, where
+-  // a document-level portal would be clipped). Left-clicking the current
+-  // profile row, or the pencil on any row, opens it.
++  // a document-level portal would be clipped). Left-clicking a row switches to
++  // that Space (and closes the menu); right-clicking a row, or the pencil on
++  // any row, opens the editor.
+   const [editingId, setEditingId] = useState<string | null>(null)
+   const editingSpace = editingId
+     ? snapshot.spaces.find((sp) => sp.id === editingId) || null
+@@ -136,17 +137,18 @@ export const FtSpacePopover: React.FC<FtSpacePopoverProps> = ({
+                 role="menuitem"
+                 data-ft-space={sp.id}
+                 onClick={() => {
+-                  if (isCurrent) {
+-                    setEditingId(sp.id)
+-                    return
+-                  }
+                   onClose()
+-                  void window.lenore.switchSpace(sp.id)
++                  if (!isCurrent) void window.lenore.switchSpace(sp.id)
++                }}
++                onContextMenu={(e) => {
++                  e.preventDefault()
++                  e.stopPropagation()
++                  setEditingId(sp.id)
+                 }}
+                 title={
+                   isCurrent
+-                    ? `${sp.name} — click to edit name & icon`
+-                    : `${sp.name} — switch to this profile`
++                    ? `${sp.name} — current Space (right-click to edit name & icon)`
++                    : `${sp.name} — click to switch, right-click to edit name & icon`
+                 }
+                 className="ft-popover-item flex min-w-0 flex-1 items-center gap-2 rounded-[9px] px-2 py-[6px] text-left text-[12px] transition-colors"
+               >
+diff --git a/src/renderer/src/components/NotchTabStrip.tsx b/src/renderer/src/components/NotchTabStrip.tsx
+index 5cea261..842ddb5 100644
+--- a/src/renderer/src/components/NotchTabStrip.tsx
++++ b/src/renderer/src/components/NotchTabStrip.tsx
+@@ -104,18 +104,26 @@ export const NotchTabStrip: React.FC<NotchTabStripProps> = ({
+   // tabs / group chips is painted by main in its own overlay view above the
+   // page views, so opening it never hides the active page.)
+   const [groupDrop, setGroupDrop] = useState<string | null>(null)
+-  // Left-click profile editor (name + icon) anchored to the Space chip clicked.
++  // Right-click profile editor (name + icon) anchored to the Space chip clicked.
+   const [spaceEditor, setSpaceEditor] = useState<{
+     spaceId: string
+     anchor: SpaceEditorAnchor
+   } | null>(null)
+ 
+-  // Left-clicking a Space (profile) chip opens the name + icon editor anchored
+-  // to that chip; clicking the same chip again toggles it closed.
++  // Left-clicking a Space chip switches to that Space immediately. Right-click
++  // opens the name + icon editor anchored to the chip (clicking the same chip
++  // again toggles it closed); the OS context menu is suppressed.
+   const openSpaceEditor = (e: React.MouseEvent<HTMLElement>, spaceId: string): void => {
++    e.preventDefault()
++    e.stopPropagation()
+     const anchorRect = anchorFromRect(e.currentTarget.getBoundingClientRect())
+     setSpaceEditor((cur) => (cur?.spaceId === spaceId ? null : { spaceId, anchor: anchorRect }))
+   }
++  const switchToSpace = (spaceId: string): void => {
++    setSpaceEditor(null)
++    if (spaceId === activeSpace.id) return
++    void window.lenore.switchSpace(spaceId)
++  }
+   const editedSpace = spaceEditor
+     ? snapshot.spaces.find((sp) => sp.id === spaceEditor.spaceId) || null
+     : null
+@@ -689,12 +697,13 @@ export const NotchTabStrip: React.FC<NotchTabStripProps> = ({
+               type="button"
+               data-space-chip={sp.id}
+               data-space-editor-trigger={sp.id}
+-              onClick={(e) => openSpaceEditor(e, sp.id)}
++              onClick={() => switchToSpace(sp.id)}
++              onContextMenu={(e) => openSpaceEditor(e, sp.id)}
+               className={`lenore-surface h-6 min-w-6 px-1 text-[13px] flex items-center justify-center transition ${
+                 isCurrent ? activeTileBg : `opacity-55 hover:opacity-100 ${iconHover}`
+               }`}
+-              title={`${sp.name} (Isolated Profile & Cookies) — click to edit name & icon`}
+-              aria-label={`${sp.name} profile — edit name and icon`}
++              title={`${sp.name} (Isolated Workspace Session) — click to switch, right-click to edit name & icon`}
++              aria-label={`${sp.name} — switch Space (right-click to edit name and icon)`}
+               aria-pressed={isCurrent}
+             >
+               {sp.emoji}
+diff --git a/src/renderer/src/components/SettingsModal.tsx b/src/renderer/src/components/SettingsModal.tsx
+index 34ef210..7b56378 100644
+--- a/src/renderer/src/components/SettingsModal.tsx
++++ b/src/renderer/src/components/SettingsModal.tsx
+@@ -70,6 +70,7 @@ import type {
+   BrowserTab,
+   DetectedStream,
+   DownloadEntry,
++  EdgeToEdgeMode,
+   ExternalMediaTools,
+   HistoryEntry,
+   JournalStickers,
+@@ -81,6 +82,7 @@ import type {
+   SettingsTab,
+   Space
+ } from '../../../shared/types'
++import { normalizeEdgeToEdge } from '../../../shared/edgeToEdge'
+ import { ExtensionsPanel } from './ExtensionsPanel'
+ import watermarkUrl from '../assets/lenore-watermark.png'
+ 
+@@ -536,6 +538,33 @@ const AppearanceSection: React.FC<{
+               onChange={(v) => window.lenore.updateSettings({ sidebarAutoHide: v })}
+             />
+           </Row>
++          <div data-edge-to-edge-row className="px-4 py-3.5 space-y-2.5">
++            <div>
++              <div className="text-xs font-semibold text-zinc-100">
++                Edge-to-Edge / Compact Mode
++              </div>
++              <div className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
++                Zen-style full-window canvas: removes the outer chrome gap so the page reaches every
++                window edge, and hides browser chrome behind hover reveals. Off keeps the current
++                layout. Hide sidebar slides the sidebar in from the left edge. Hide toolbar drops
++                the top bar (and tab strip) in from the top edge. Hide both combines the two.
++                Sidebar hiding applies to the Vertical Sidebar layout; the toolbar reveal works in
++                every layout.
++              </div>
++            </div>
++            <div className="flex">
++              <Segmented<EdgeToEdgeMode>
++                value={normalizeEdgeToEdge(settings.edgeToEdge)}
++                onChange={(next) => window.lenore.updateSettings({ edgeToEdge: next })}
++                options={[
++                  { value: 'off', label: 'Off' },
++                  { value: 'hide-sidebar', label: 'Hide sidebar' },
++                  { value: 'hide-toolbar', label: 'Hide toolbar' },
++                  { value: 'hide-both', label: 'Hide both' }
++                ]}
++              />
++            </div>
++          </div>
+           <RangeRow
+             title="Sidebar width"
+             valueLabel={`${settings.sidebarWidth}px`}
+diff --git a/src/renderer/src/components/Sidebar.tsx b/src/renderer/src/components/Sidebar.tsx
+index 2d1212b..29dfd16 100644
+--- a/src/renderer/src/components/Sidebar.tsx
++++ b/src/renderer/src/components/Sidebar.tsx
+@@ -192,12 +192,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
+       }
+     : undefined
+ 
+-  // Left-clicking a Space (profile) chip opens the name + icon editor anchored
+-  // to that chip; clicking the same chip again toggles it closed.
++  // Left-clicking a Space (profile) chip switches to that Space immediately.
++  // Right-clicking opens the name + icon editor anchored to the chip (clicking
++  // the same chip again toggles it closed); the OS context menu is suppressed.
+   const openSpaceEditor = (e: React.MouseEvent<HTMLElement>, spaceId: string): void => {
++    e.preventDefault()
++    e.stopPropagation()
+     const anchor = anchorFromRect(e.currentTarget.getBoundingClientRect())
+     setSpaceEditor((cur) => (cur?.spaceId === spaceId ? null : { spaceId, anchor }))
+   }
++  const switchToSpace = (spaceId: string): void => {
++    setSpaceEditor(null)
++    if (spaceId === activeSpace.id) return
++    void window.lenore.switchSpace(spaceId)
++  }
+   const editedSpace = spaceEditor
+     ? snapshot.spaces.find((sp) => sp.id === spaceEditor.spaceId) || null
+     : null
+@@ -791,11 +799,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
+       >
+         <button
+           type="button"
+-          onClick={(e) => openSpaceEditor(e, activeSpace.id)}
++          onClick={() => switchToSpace(activeSpace.id)}
++          onContextMenu={(e) => openSpaceEditor(e, activeSpace.id)}
+           data-space-editor-trigger={activeSpace.id}
+           className="text-lg cursor-pointer rounded-lg px-1 leading-none transition hover:bg-white/10"
+-          title={`${activeSpace.name} — click to edit profile name & icon`}
+-          aria-label={`Edit profile ${activeSpace.name}`}
++          title={`${activeSpace.name} — right-click to edit profile name & icon`}
++          aria-label={`${activeSpace.name} — current Space (right-click to edit profile)`}
+         >
+           {activeSpace.emoji}
+         </button>
+@@ -841,7 +850,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
+             <button
+               key={sp.id}
+               type="button"
+-              onClick={(e) => openSpaceEditor(e, sp.id)}
++              onClick={() => switchToSpace(sp.id)}
++              onContextMenu={(e) => openSpaceEditor(e, sp.id)}
+               data-space-editor-trigger={sp.id}
+               data-space-chip={sp.id}
+               data-jn-tone={String(i % 5)}
+@@ -849,8 +859,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
+               className={`w-8 h-8 rounded-lg flex items-center justify-center text-sm transition ${
+                 sp.id === activeSpace.id ? activeTileBg : 'opacity-60 hover:opacity-100'
+               }`}
+-              title={`${sp.name} — click to edit profile name & icon`}
+-              aria-label={`${sp.name} profile — edit name and icon`}
++              title={`${sp.name} — click to switch, right-click to edit name & icon`}
++              aria-label={`${sp.name} — switch Space (right-click to edit name and icon)`}
+               aria-pressed={sp.id === activeSpace.id}
+             >
+               {sp.emoji}
+@@ -923,14 +933,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
+       style={{ width: `${snapshot.settings.sidebarWidth}px` }}
+       className={`relative z-[1] shrink-0 flex flex-col h-full px-2.5 pt-2 pb-2.5 ${textPrimary} no-drag select-none transition-colors duration-300`}
+     >
+-      {/* Space Header — click the profile to edit its name and icon */}
++      {/* Space Header — right-click the profile to edit its name and icon */}
+       <div className="flex items-center justify-between px-1 mb-2">
+         <button
+           type="button"
+-          onClick={(e) => openSpaceEditor(e, activeSpace.id)}
++          onClick={() => switchToSpace(activeSpace.id)}
++          onContextMenu={(e) => openSpaceEditor(e, activeSpace.id)}
+           data-space-editor-trigger={activeSpace.id}
+           className="flex items-center gap-2 min-w-0 flex-1 rounded-lg px-1 -mx-1 py-0.5 text-left transition hover:bg-current/[0.06]"
+-          title={`${activeSpace.name} — click to edit profile name & icon`}
++          title={`${activeSpace.name} — right-click to edit profile name & icon`}
+         >
+           <span className="text-base leading-none">{activeSpace.emoji}</span>
+           <span className="font-semibold text-[13.5px] truncate">{activeSpace.name}</span>
+@@ -1212,7 +1223,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
+                 <button
+                   key={sp.id}
+                   type="button"
+-                  onClick={(e) => openSpaceEditor(e, sp.id)}
++                  onClick={() => switchToSpace(sp.id)}
++                  onContextMenu={(e) => openSpaceEditor(e, sp.id)}
+                   data-space-editor-trigger={sp.id}
+                   data-space-chip={sp.id}
+                   data-jn-tone={String(i % 5)}
+@@ -1224,10 +1236,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
+                   }`}
+                   title={
+                     sp.isolation === 'ephemeral'
+-                      ? `${sp.name} (Ephemeral — cleared when you leave) — click to edit name & icon`
+-                      : `${sp.name} (Isolated Profile & Cookies) — click to edit name & icon`
++                      ? `${sp.name} (Ephemeral — cleared when you leave) — click to switch, right-click to edit name & icon`
++                      : `${sp.name} (Isolated Workspace Session) — click to switch, right-click to edit name & icon`
+                   }
+-                  aria-label={`${sp.name} profile — edit name and icon`}
++                  aria-label={`${sp.name} — switch Space (right-click to edit name and icon)`}
++                  aria-pressed={isCurrent}
+                 >
+                   <span>{sp.emoji}</span>
+                   {isCurrent && <span className="font-medium text-[11px]">{sp.name}</span>}
+diff --git a/src/renderer/src/components/TopBarTabs.tsx b/src/renderer/src/components/TopBarTabs.tsx
+index 45c2b04..5d70446 100644
+--- a/src/renderer/src/components/TopBarTabs.tsx
++++ b/src/renderer/src/components/TopBarTabs.tsx
+@@ -49,18 +49,26 @@ export const TopBarTabs: React.FC<TopBarTabsProps> = ({
+ }) => {
+   const [dragTabId, setDragTabId] = useState<string | null>(null)
+   const [groupDrop, setGroupDrop] = useState<string | null>(null)
+-  // Left-click profile editor (name + icon) anchored to the Space chip clicked.
++  // Right-click profile editor (name + icon) anchored to the Space chip clicked.
+   const [spaceEditor, setSpaceEditor] = useState<{
+     spaceId: string
+     anchor: SpaceEditorAnchor
+   } | null>(null)
+ 
+-  // Left-clicking a Space (profile) chip opens the name + icon editor anchored
+-  // to that chip; clicking the same chip again toggles it closed.
++  // Left-clicking a Space chip switches to that Space immediately. Right-click
++  // opens the name + icon editor anchored to the chip (clicking the same chip
++  // again toggles it closed); the OS context menu is suppressed.
+   const openSpaceEditor = (e: React.MouseEvent<HTMLElement>, spaceId: string): void => {
++    e.preventDefault()
++    e.stopPropagation()
+     const anchor = anchorFromRect(e.currentTarget.getBoundingClientRect())
+     setSpaceEditor((cur) => (cur?.spaceId === spaceId ? null : { spaceId, anchor }))
+   }
++  const switchToSpace = (spaceId: string): void => {
++    setSpaceEditor(null)
++    if (spaceId === activeSpace.id) return
++    void window.lenore.switchSpace(spaceId)
++  }
+   const editedSpace = spaceEditor
+     ? snapshot.spaces.find((sp) => sp.id === spaceEditor.spaceId) || null
+     : null
+@@ -412,12 +420,13 @@ export const TopBarTabs: React.FC<TopBarTabsProps> = ({
+                 data-space-chip={sp.id}
+                 data-space-editor-trigger={sp.id}
+                 data-jn-tone={String(i % 5)}
+-                onClick={(e) => openSpaceEditor(e, sp.id)}
++                onClick={() => switchToSpace(sp.id)}
++                onContextMenu={(e) => openSpaceEditor(e, sp.id)}
+                 className={`h-6 min-w-6 px-1 rounded-md text-[13px] flex items-center justify-center transition ${
+                   isCurrent ? activeTileBg : `opacity-60 hover:opacity-100 ${iconHover}`
+                 }`}
+-                title={`${sp.name} (Isolated Profile & Cookies) — click to edit name & icon`}
+-                aria-label={`${sp.name} profile — edit name and icon`}
++                title={`${sp.name} (Isolated Workspace Session) — click to switch, right-click to edit name & icon`}
++                aria-label={`${sp.name} — switch Space (right-click to edit name and icon)`}
+                 aria-pressed={isCurrent}
+               >
+                 {sp.emoji}
+diff --git a/src/renderer/src/index.css b/src/renderer/src/index.css
+index 4907d30..8df6275 100644
+--- a/src/renderer/src/index.css
++++ b/src/renderer/src/index.css
+@@ -10571,3 +10571,49 @@ select.lenore-field option {
+   box-shadow: inset 0 0 0 2px var(--jn-ink, #2a180d), inset 0 1px 0 rgba(255, 255, 255, 0.55);
+ }
+ 
++
++/* ===========================================================================
++   Edge-to-Edge / Compact Mode (Zen-style hover-reveal chrome)
++   ===========================================================================
++   When [data-lenore-shell][data-edge-to-edge] is present the shell drops its
++   outer gutter and the page frame fills the window with square corners, no
++   border and no rim shadow. The same holds under the Journal skin, whose
++   frame rules (hand-drawn radius, ink border, offset shadow) are overridden
++   with higher specificity. The top chrome block collapses/expands smoothly
++   while the page viewport (and the native WebContentsView bounds) follows. */
++
++/* Collapsible top chrome: tab strip (horizontal layouts) + toolbar. */
++.lnr-top-chrome {
++  transition: grid-template-rows 180ms cubic-bezier(0.32, 0.72, 0, 1);
++}
++.lnr-top-chrome[data-collapsed='true'] {
++  pointer-events: none;
++}
++.lnr-top-chrome-inner {
++  min-height: 0;
++}
++
++/* Zero outer gutter + gap. */
++[data-lenore-shell][data-edge-to-edge] {
++  padding: 0 !important;
++  gap: 0 !important;
++}
++
++/* Square, borderless page frame — also under the Journal skin. */
++[data-lenore-shell][data-edge-to-edge] [data-shell-frame],
++[data-ui-skin='journal'] [data-lenore-shell][data-edge-to-edge] [data-shell-frame],
++[data-ui-skin='journal'] [data-shell-frame][data-edge-to-edge] {
++  border-width: 0 !important;
++  border-color: transparent !important;
++  border-radius: 0 !important;
++  box-shadow: none !important;
++}
++
++/* A docked sidebar that stays visible in Edge-to-Edge (e.g. Hide toolbar)
++   squares its corners so sidebar and page read as one edge-to-edge canvas.
++   The floating sidebar overlay is a separate document and keeps its rounded
++   glass card. */
++[data-lenore-shell][data-edge-to-edge] .sidebar-panel {
++  border-radius: 0 !important;
++}
++
+diff --git a/src/shared/edgeToEdge.ts b/src/shared/edgeToEdge.ts
+new file mode 100644
+index 0000000..e73b19e
+--- /dev/null
++++ b/src/shared/edgeToEdge.ts
+@@ -0,0 +1,101 @@
++import type { EdgeToEdgeMode } from './types'
++
++/** The three tab-layout values stored in BrowserSettings.tabLayout. */
++export type EdgeTabLayout = 'sidebar' | 'topbar' | 'notch'
++
++/** Edge-to-Edge / Compact Mode choices, in Settings display order. */
++export const EDGE_TO_EDGE_MODES: readonly EdgeToEdgeMode[] = [
++  'off',
++  'hide-sidebar',
++  'hide-toolbar',
++  'hide-both'
++]
++
++/** Normalizes a stored / patched Edge-to-Edge mode; anything unknown is Off. */
++export function normalizeEdgeToEdge(value: unknown): EdgeToEdgeMode {
++  return value === 'hide-sidebar' || value === 'hide-toolbar' || value === 'hide-both'
++    ? value
++    : 'off'
++}
++
++/** True for any mode that turns on the zero-gap frame. */
++export function edgeToEdgeEnabled(mode: unknown): boolean {
++  return normalizeEdgeToEdge(mode) !== 'off'
++}
++
++/** True when the mode hides the sidebar behind the left-edge hover reveal. */
++export function edgeHidesSidebar(mode: unknown): boolean {
++  const m = normalizeEdgeToEdge(mode)
++  return m === 'hide-sidebar' || m === 'hide-both'
++}
++
++/** True when the mode hides the top chrome (tab strip + toolbar) behind the top-edge hover reveal. */
++export function edgeHidesToolbar(mode: unknown): boolean {
++  const m = normalizeEdgeToEdge(mode)
++  return m === 'hide-toolbar' || m === 'hide-both'
++}
++
++/** Hot edge thickness (px) at the left and top window borders that reveals hidden chrome. */
++export const EDGE_REVEAL_PX = 12
++/** Extra keep-open slack (px) past the revealed chrome before it hides again. */
++export const EDGE_KEEP_OPEN_SLACK_PX = 48
++/** Shell toolbar height (px): Tailwind h-11 on [data-shell-header]. */
++export const SHELL_HEADER_HEIGHT = 44
++/** Horizontal Classic strip height (px): Tailwind h-10 on .topbar-tabs. */
++export const TOPBAR_STRIP_HEIGHT = 40
++/** Horizontal Compact strip height (px): NOTCH_BAR_H in shared/notchShelf. */
++export const NOTCH_STRIP_HEIGHT = 36
++
++/**
++ * Height (px) of the hidden top chrome for a tab layout: the tab strip (when
++ * horizontal) plus the shell toolbar. The top-edge keep-open band uses this so
++ * the revealed chrome stays open while the cursor is over it.
++ */
++export function edgeToolbarChromeHeight(tabLayout: EdgeTabLayout | undefined): number {
++  if (tabLayout === 'topbar') return SHELL_HEADER_HEIGHT + TOPBAR_STRIP_HEIGHT
++  if (tabLayout === 'notch') return SHELL_HEADER_HEIGHT + NOTCH_STRIP_HEIGHT
++  return SHELL_HEADER_HEIGHT
++}
++
++/**
++ * Whether the top chrome should render collapsed (hidden) right now. Only the
++ * hide-toolbar / hide-both modes collapse it, and only while the top edge is
++ * not hovered.
++ */
++export function edgeToolbarCollapsed(
++  mode: unknown,
++  toolbarHovered: boolean
++): boolean {
++  return edgeHidesToolbar(mode) && !toolbarHovered
++}
++
++/**
++ * Edge-aware auto-hide for the sidebar: either the user's own Auto-hide
++ * setting or an Edge-to-Edge mode that hides the sidebar. Horizontal tab
++ * layouts have no sidebar, so this is always false for them.
++ */
++export function edgeSidebarAutoHide(
++  settings:
++    | { sidebarAutoHide?: boolean; edgeToEdge?: unknown; tabLayout?: EdgeTabLayout }
++    | null
++    | undefined
++): boolean {
++  if (!settings) return false
++  if ((settings.tabLayout ?? 'sidebar') !== 'sidebar') return false
++  return Boolean(settings.sidebarAutoHide) || edgeHidesSidebar(settings.edgeToEdge)
++}
++
++/**
++ * Whether the sidebar should use the floating overlay presentation: either the
++ * user's Floating sidebar mode or an Edge-to-Edge mode that hides the sidebar.
++ */
++export function edgeSidebarFloating(
++  settings:
++    | { sidebarMode?: 'docked' | 'floating'; edgeToEdge?: unknown; tabLayout?: EdgeTabLayout }
++    | null
++    | undefined
++): boolean {
++  if (!settings) return false
++  if ((settings.tabLayout ?? 'sidebar') !== 'sidebar') return false
++  return (settings.sidebarMode ?? 'docked') === 'floating' || edgeHidesSidebar(settings.edgeToEdge)
++}
+diff --git a/src/shared/types.ts b/src/shared/types.ts
+index d37e85d..6f512ab 100644
+--- a/src/shared/types.ts
++++ b/src/shared/types.ts
+@@ -58,6 +58,16 @@ export type SidebarStyle = 'classic' | 'futuristic'
+  */
+ export type JournalStickers = 'auto' | 'spring' | 'summer' | 'autumn' | 'winter'
+ 
++/**
++ * Edge-to-Edge / Compact Mode (Zen-style): whether the browser chrome is
++ * allowed to hide behind hover-reveal edges so the page fills the window.
++ * - off (default): current chrome — sidebar/toolbar as configured
++ * - hide-sidebar: page reaches the window edges; sidebar floats in on left-edge hover
++ * - hide-toolbar: page reaches the window edges; top chrome drops in on top-edge hover
++ * - hide-both: full edge-to-edge canvas with both edge reveals
++ */
++export type EdgeToEdgeMode = 'off' | 'hide-sidebar' | 'hide-toolbar' | 'hide-both'
++
+ /** Tint painted on top of the refracted Liquid Glass surface. */
+ export type LiquidGlassTint = 'transparent' | 'white' | 'black'
+ 
+@@ -275,7 +285,7 @@ export interface Space {
+   id: string
+   name: string
+   emoji: string
+-  /** Isolated Chromium session partition, e.g. 'persist:space-work' */
++  /** Isolated Chromium session partition, e.g. 'persist:workspace-work' */
+   partition: string
+   theme: SpaceTheme
+   /**
+@@ -838,6 +848,12 @@ export interface BrowserSettings {
+   journalStickers?: JournalStickers
+   /** Auto-hide the sidebar while browsing (slides in from the left edge) */
+   sidebarAutoHide: boolean
++  /**
++   * Edge-to-Edge / Compact Mode (default 'off'): hides the sidebar and/or the
++   * top toolbar behind edge hover reveals and removes the outer chrome gap so
++   * the page fills the window.
++   */
++  edgeToEdge: EdgeToEdgeMode
+   /**
+    * Sidebar presentation in Sidebar tab layout:
+    * - docked: sidebar sits beside the page and the page reflows around it
+diff --git a/src/shared/workspaceSession.ts b/src/shared/workspaceSession.ts
+new file mode 100644
+index 0000000..0609604
+--- /dev/null
++++ b/src/shared/workspaceSession.ts
+@@ -0,0 +1,108 @@
++/**
++ * Per-Workspace (Space) isolated session naming.
++ *
++ * Every Space owns its own Chromium session partition so cookies, logins and
++ * site storage never leak between Workspaces. Persistent sessions are always
++ * named `persist:workspace-<key>` (also the on-disk folder name under
++ * `<userData>/Partitions/workspace-<key>`); ephemeral Spaces keep their
++ * in-memory `ephemeral:<spaceId>-<visit>` partitions.
++ *
++ * Older builds named the partitions `persist:space-<key>` (or, for Spaces
++ * created by the Arc importer, `persist:<spaceId>`). The helpers below
++ * canonicalize those names so existing profiles migrate without losing logins.
++ */
++
++export const WORKSPACE_PARTITION_PREFIX = 'persist:workspace-'
++
++/** Stable, folder-safe key derived from a Space id (`space-personal` -> `personal`). */
++export function workspacePartitionKey(spaceId: string): string {
++  let key = String(spaceId || '').trim()
++  if (key.startsWith('space-')) key = key.slice('space-'.length)
++  key = key.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
++  return key || 'default'
++}
++
++/** Canonical persistent partition for a Space: `persist:workspace-<key>`. */
++export function workspaceSessionPartition(spaceId: string): string {
++  return `${WORKSPACE_PARTITION_PREFIX}${workspacePartitionKey(spaceId)}`
++}
++
++/** True when a partition name is a persistent (on-disk) session partition. */
++export function isPersistedPartition(partition: unknown): partition is string {
++  return typeof partition === 'string' && partition.startsWith('persist:')
++}
++
++/** On-disk folder name (under `<userData>/Partitions`) for a persisted partition. */
++export function partitionDirName(partition: string): string | null {
++  if (!isPersistedPartition(partition)) return null
++  const name = partition.slice('persist:'.length)
++  return /^[\w.-]+$/.test(name) ? name : null
++}
++
++/**
++ * Older partition names a Space may have stored its data under before the
++ * `persist:workspace-*` naming pass. Used once at load time to move the
++ * on-disk folder and re-key site rules, and by Space deletion to make sure no
++ * stale legacy folder is left behind.
++ */
++export function legacyWorkspacePartitions(spaceId: string, storedPartition?: unknown): string[] {
++  const canonical = workspaceSessionPartition(spaceId)
++  const out: string[] = []
++  const add = (candidate: unknown): void => {
++    if (!isPersistedPartition(candidate)) return
++    if (candidate === canonical) return
++    if (!out.includes(candidate)) out.push(candidate)
++  }
++  add(storedPartition)
++  add(`persist:${spaceId}`)
++  add(`persist:space-${workspacePartitionKey(spaceId)}`)
++  return out
++}
++
++/**
++ * Canonical partition for a stored Space record. Persistent Spaces always map
++ * to `persist:workspace-<key>`; ephemeral Spaces keep their stored marker
++ * partition (their live sessions are allocated in memory by the engine).
++ */
++export function canonicalSpacePartition(space: { id: string; partition?: unknown }): string {
++  return workspaceSessionPartition(space.id)
++}
++
++export interface LegacyPartitionRename {
++  from: string
++  to: string
++}
++
++/**
++ * Re-keys shield site rules (`<partition>|<domain>`) from legacy partition
++ * names to the canonical ones. When both an old and a new rule exist for the
++ * same host, the newer (canonical) rule wins.
++ */
++export function remapShieldSiteRules(
++  rules: Record<string, unknown> | null | undefined,
++  renames: ReadonlyArray<LegacyPartitionRename>
++): Record<string, unknown> {
++  if (!rules || typeof rules !== 'object' || Array.isArray(rules)) return {}
++  if (renames.length === 0) return { ...rules }
++  const lookup = new Map<string, string>()
++  for (const r of renames) {
++    if (r.from && r.to && r.from !== r.to) lookup.set(`${r.from}|`, `${r.to}|`)
++  }
++  const out: Record<string, unknown> = {}
++  const pending: Array<[string, unknown]> = []
++  for (const [key, value] of Object.entries(rules)) {
++    const sep = key.indexOf('|')
++    if (sep > 0) {
++      const mapped = lookup.get(key.slice(0, sep + 1))
++      if (mapped) {
++        pending.push([`${mapped}${key.slice(sep + 1)}`, value])
++        continue
++      }
++    }
++    out[key] = value
++  }
++  for (const [key, value] of pending) {
++    if (!(key in out)) out[key] = value
++  }
++  return out
++}
+diff --git a/tests/edge-to-edge.test.mjs b/tests/edge-to-edge.test.mjs
+new file mode 100644
+index 0000000..5900244
+--- /dev/null
++++ b/tests/edge-to-edge.test.mjs
+@@ -0,0 +1,172 @@
++// Edge-to-Edge / Compact Mode (Zen-style hover-reveal chrome): pure helpers
++// used by the main-process edge watcher and the shell, plus static wiring
++// checks so the renderer / engine / stylesheet keep agreeing on the contract.
++// Run with: npm run test:unit  (tests/edge-to-edge.test.mjs)
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  EDGE_KEEP_OPEN_SLACK_PX,
++  EDGE_REVEAL_PX,
++  EDGE_TO_EDGE_MODES,
++  NOTCH_STRIP_HEIGHT,
++  SHELL_HEADER_HEIGHT,
++  TOPBAR_STRIP_HEIGHT,
++  edgeHidesSidebar,
++  edgeHidesToolbar,
++  edgeSidebarAutoHide,
++  edgeSidebarFloating,
++  edgeToEdgeEnabled,
++  edgeToolbarChromeHeight,
++  edgeToolbarCollapsed,
++  normalizeEdgeToEdge
++} from '../src/shared/edgeToEdge.ts'
++
++const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
++
++test('normalizeEdgeToEdge accepts the four modes and falls back to off', () => {
++  assert.deepEqual([...EDGE_TO_EDGE_MODES], ['off', 'hide-sidebar', 'hide-toolbar', 'hide-both'])
++  for (const mode of EDGE_TO_EDGE_MODES) assert.equal(normalizeEdgeToEdge(mode), mode)
++  for (const bad of [undefined, null, '', 'edge', 'HIDE-BOTH', 1, {}, []]) {
++    assert.equal(normalizeEdgeToEdge(bad), 'off', `bad value ${JSON.stringify(bad)}`)
++  }
++})
++
++test('mode predicates split sidebar vs toolbar hiding', () => {
++  // off: nothing hidden, no zero-gap frame
++  assert.equal(edgeToEdgeEnabled('off'), false)
++  assert.equal(edgeHidesSidebar('off'), false)
++  assert.equal(edgeHidesToolbar('off'), false)
++  // hide-sidebar
++  assert.equal(edgeToEdgeEnabled('hide-sidebar'), true)
++  assert.equal(edgeHidesSidebar('hide-sidebar'), true)
++  assert.equal(edgeHidesToolbar('hide-sidebar'), false)
++  // hide-toolbar
++  assert.equal(edgeToEdgeEnabled('hide-toolbar'), true)
++  assert.equal(edgeHidesSidebar('hide-toolbar'), false)
++  assert.equal(edgeHidesToolbar('hide-toolbar'), true)
++  // hide-both
++  assert.equal(edgeToEdgeEnabled('hide-both'), true)
++  assert.equal(edgeHidesSidebar('hide-both'), true)
++  assert.equal(edgeHidesToolbar('hide-both'), true)
++  // unknown behaves like off
++  assert.equal(edgeHidesSidebar('nope'), false)
++  assert.equal(edgeHidesToolbar(undefined), false)
++})
++
++test('toolbar chrome height covers strip + header per tab layout', () => {
++  assert.equal(SHELL_HEADER_HEIGHT, 44)
++  assert.equal(TOPBAR_STRIP_HEIGHT, 40)
++  assert.equal(NOTCH_STRIP_HEIGHT, 36)
++  assert.equal(edgeToolbarChromeHeight('sidebar'), 44)
++  assert.equal(edgeToolbarChromeHeight('topbar'), 84)
++  assert.equal(edgeToolbarChromeHeight('notch'), 80)
++  assert.equal(edgeToolbarChromeHeight(undefined), 44)
++  // Hot edge + keep-open slack stay usable but modest.
++  assert.ok(EDGE_REVEAL_PX >= 4 && EDGE_REVEAL_PX <= 24)
++  assert.ok(EDGE_KEEP_OPEN_SLACK_PX >= 16 && EDGE_KEEP_OPEN_SLACK_PX <= 96)
++})
++
++test('top chrome collapses only for hide-toolbar modes and only while not hovered', () => {
++  assert.equal(edgeToolbarCollapsed('off', false), false)
++  assert.equal(edgeToolbarCollapsed('hide-sidebar', false), false)
++  assert.equal(edgeToolbarCollapsed('hide-toolbar', false), true)
++  assert.equal(edgeToolbarCollapsed('hide-toolbar', true), false)
++  assert.equal(edgeToolbarCollapsed('hide-both', false), true)
++  assert.equal(edgeToolbarCollapsed('hide-both', true), false)
++})
++
++test('edge-aware sidebar auto-hide / floating derivation', () => {
++  const base = { sidebarAutoHide: false, sidebarMode: 'docked', tabLayout: 'sidebar', edgeToEdge: 'off' }
++  assert.equal(edgeSidebarAutoHide(base), false)
++  assert.equal(edgeSidebarFloating(base), false)
++
++  // User's own settings still work with Edge-to-Edge off.
++  assert.equal(edgeSidebarAutoHide({ ...base, sidebarAutoHide: true }), true)
++  assert.equal(edgeSidebarFloating({ ...base, sidebarMode: 'floating' }), true)
++
++  // hide-sidebar / hide-both switch on the floating overlay + auto-hide.
++  for (const mode of ['hide-sidebar', 'hide-both']) {
++    const s = { ...base, edgeToEdge: mode }
++    assert.equal(edgeSidebarAutoHide(s), true, `${mode} auto-hides the sidebar`)
++    assert.equal(edgeSidebarFloating(s), true, `${mode} uses the floating overlay`)
++  }
++  // hide-toolbar leaves the sidebar alone.
++  const hideToolbar = { ...base, edgeToEdge: 'hide-toolbar' }
++  assert.equal(edgeSidebarAutoHide(hideToolbar), false)
++  assert.equal(edgeSidebarFloating(hideToolbar), false)
++
++  // Horizontal layouts have no sidebar: never floating, never auto-hidden.
++  for (const tabLayout of ['topbar', 'notch']) {
++    const s = { ...base, tabLayout, edgeToEdge: 'hide-both', sidebarAutoHide: true, sidebarMode: 'floating' }
++    assert.equal(edgeSidebarAutoHide(s), false)
++    assert.equal(edgeSidebarFloating(s), false)
++  }
++  // Floating stays independent of auto-hide: floating without auto-hide is shown.
++  assert.equal(edgeSidebarAutoHide({ ...base, sidebarMode: 'floating' }), false)
++})
++
++test('shell wiring: top-edge event, zero-gap root, collapsible real header', () => {
++  const app = read('../src/renderer/src/App.tsx')
++  // Top-edge hover subscription from the main-process edge watcher.
++  assert.match(app, /onShellEvent\('lenore:toolbar-edge-hover'/)
++  assert.match(app, /unsubToolbarEdge\(\)/)
++  // Edge-derived flags drive the existing floating/auto-hide sidebar path.
++  assert.match(app, /edgeSidebarFloating\(snapshot\.settings\)/)
++  assert.match(app, /edgeSidebarAutoHide\(snapshot\.settings\)/)
++  assert.match(app, /edgeToolbarCollapsed\(edgeToEdgeMode, toolbarHovered\)/)
++  // Root drops its outer gutter and exposes the mode attribute.
++  assert.match(app, /data-edge-to-edge=\{edgeEnabled \? edgeToEdgeMode : undefined\}/)
++  assert.match(app, /edgeEnabled \? 'p-0 gap-0' : 'p-1\.5 gap-1\.5'/)
++  // The real header (window controls, Shields, extensions, downloads) lives
++  // inside the collapsible top-chrome wrapper; no cloned overlay toolbar.
++  const chromeIdx = app.indexOf('data-top-chrome')
++  const headerIdx = app.indexOf('data-shell-header')
++  assert.ok(chromeIdx > 0 && headerIdx > chromeIdx, 'header sits inside the top chrome wrapper')
++  assert.match(app, /gridTemplateRows: toolbarCollapsed \? '0fr' : '1fr'/)
++  assert.match(app, /inert=\{toolbarCollapsed\}/)
++  // Viewport bounds re-measure when the top chrome collapses/expands.
++  assert.match(app, /snapshot\?\.settings\.edgeToEdge,\s*sidebarHovered,\s*toolbarHovered/)
++})
++
++test('main-process wiring: unified edge watcher, canonical sessions, normalized setting', () => {
++  const eng = read('../src/main/browserEngine.ts')
++  // Watcher starts for either edge need and always clears both hovers.
++  assert.match(eng, /const watchSidebar = edgeSidebarAutoHide\(settings\)/)
++  assert.match(eng, /const watchToolbar = edgeHidesToolbar\(settings\.edgeToEdge\)/)
++  assert.match(eng, /emitShellEvent\('lenore:toolbar-edge-hover', hovered\)/)
++  assert.match(eng, /edgeToolbarChromeHeight\(settings\.tabLayout\) \+ EDGE_TOOLBAR_KEEP_OPEN_SLACK_PX/)
++  assert.match(eng, /if \(this\.toolbarEdgeHovered\) \{\s*this\.setToolbarEdgeHovered\(false\)/)
++  // Floating sidebar / auto-hide are edge-aware.
++  assert.match(eng, /private isFloatingSidebarEnabled\(\): boolean \{\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*return edgeSidebarFloating\(storeManager\.get\(\)\.settings\)/)
++  assert.match(eng, /const autoHide = edgeSidebarAutoHide\(settings\)/)
++  // Setting normalization + watcher restart on every edge-affecting key.
++  assert.match(eng, /store\.settings\.edgeToEdge = normalizeEdgeToEdge\(patch\.edgeToEdge\)/)
++  assert.match(eng, /patch\.edgeToEdge !== undefined \|\|\s*patch\.sidebarMode !== undefined/)
++  // No hard-coded legacy partition literals remain in the engine.
++  assert.ok(!eng.includes('persist:${id}'), 'createSpace uses the shared canonical helper')
++  assert.ok(!eng.includes('persist:${spaceId}'), 'Arc import uses the shared canonical helper')
++  assert.match(eng, /return workspaceSessionPartition\(space\.id\)/)
++})
++
++test('settings + stylesheet wiring', () => {
++  const modal = read('../src/renderer/src/components/SettingsModal.tsx')
++  assert.match(modal, /Edge-to-Edge \/ Compact Mode/)
++  assert.match(modal, /normalizeEdgeToEdge\(settings\.edgeToEdge\)/)
++  assert.match(modal, /window\.lenore\.updateSettings\(\{ edgeToEdge: next \}\)/)
++  for (const label of ['Off', 'Hide sidebar', 'Hide toolbar', 'Hide both']) {
++    assert.ok(modal.includes(`label: '${label}'`), `option ${label}`)
++  }
++
++  const css = read('../src/renderer/src/index.css')
++  assert.match(css, /\[data-lenore-shell\]\[data-edge-to-edge\] \{\s*padding: 0 !important;\s*gap: 0 !important;/)
++  assert.match(css, /\.lnr-top-chrome \{\s*transition: grid-template-rows/)
++  // Journal skin override wins by specificity for the square borderless frame.
++  assert.ok(css.includes("[data-ui-skin='journal'] [data-lenore-shell][data-edge-to-edge] [data-shell-frame]"))
++})
++
++test('types keep the setting on BrowserSettings', () => {
++  const types = read('../src/shared/types.ts')
++  assert.match(types, /export type EdgeToEdgeMode = 'off' \| 'hide-sidebar' \| 'hide-toolbar' \| 'hide-both'/)
++  assert.match(types, /edgeToEdge: EdgeToEdgeMode/)
++})
+diff --git a/tests/workspace-session.test.mjs b/tests/workspace-session.test.mjs
+new file mode 100644
+index 0000000..43b6923
+--- /dev/null
++++ b/tests/workspace-session.test.mjs
+@@ -0,0 +1,178 @@
++// Per-Workspace isolated sessions: canonical `persist:workspace-<key>`
++// partition naming, legacy partition/folder migration helpers, shield rule
++// re-keying, and the workspace button click contract (left = switch,
++// right = edit) across the sidebar, top bar, notch strip and Futuristic menu.
++// Run with: npm run test:unit  (tests/workspace-session.test.mjs)
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  WORKSPACE_PARTITION_PREFIX,
++  canonicalSpacePartition,
++  isPersistedPartition,
++  legacyWorkspacePartitions,
++  partitionDirName,
++  remapShieldSiteRules,
++  workspacePartitionKey,
++  workspaceSessionPartition
++} from '../src/shared/workspaceSession.ts'
++
++const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
++
++test('canonical partition is persist:workspace-<key> derived from the Space id', () => {
++  assert.equal(WORKSPACE_PARTITION_PREFIX, 'persist:workspace-')
++  assert.equal(workspacePartitionKey('space-personal'), 'personal')
++  assert.equal(workspaceSessionPartition('space-personal'), 'persist:workspace-personal')
++  assert.equal(workspaceSessionPartition('space-work'), 'persist:workspace-work')
++  assert.equal(workspaceSessionPartition('space-school'), 'persist:workspace-school')
++  assert.equal(workspaceSessionPartition('space-1a2b3c4d'), 'persist:workspace-1a2b3c4d')
++  assert.equal(canonicalSpacePartition({ id: 'space-1a2b3c4d', partition: 'persist:space-1a2b3c4d' }), 'persist:workspace-1a2b3c4d')
++})
++
++test('keys are folder-safe: sanitized and never empty', () => {
++  assert.equal(workspacePartitionKey('space-a b/c:d'), 'a-b-c-d')
++  assert.equal(workspacePartitionKey('space-'), 'default')
++  assert.equal(workspacePartitionKey(''), 'default')
++  assert.equal(workspacePartitionKey('space-__x__'), '__x__')
++  for (const id of ['space-a b', 'space-/../evil', 'space-..', 'space-é']) {
++    const key = workspacePartitionKey(id)
++    assert.match(key, /^[A-Za-z0-9_-]+$/, `safe key for ${id}: ${key}`)
++    assert.match(workspaceSessionPartition(id), /^persist:workspace-[A-Za-z0-9_-]+$/)
++  }
++})
++
++test('every Space gets its own isolated partition (no shared session)', () => {
++  const ids = ['space-personal', 'space-work', 'space-school', 'space-1a2b3c4d', 'space-9f8e7d6c']
++  const partitions = ids.map(workspaceSessionPartition)
++  assert.equal(new Set(partitions).size, ids.length)
++  for (const p of partitions) {
++    assert.ok(p.startsWith('persist:workspace-'))
++    assert.ok(!p.startsWith('persist:space-'), 'never the legacy shared prefix')
++  }
++})
++
++test('legacy partition candidates cover the old naming schemes', () => {
++  // Built-in Spaces stored `persist:space-<name>`.
++  assert.deepEqual(legacyWorkspacePartitions('space-personal', 'persist:space-personal'), [
++    'persist:space-personal'
++  ])
++  // Arc-imported / created Spaces stored `persist:space-<8hex>`.
++  assert.deepEqual(legacyWorkspacePartitions('space-1a2b3c4d', 'persist:space-1a2b3c4d'), [
++    'persist:space-1a2b3c4d',
++    'persist:space-1a2b3c4d'
++  ].filter((v, i, a) => a.indexOf(v) === i))
++  // Stored partition variant `persist:<spaceId>` is picked up as well.
++  const candidates = legacyWorkspacePartitions('space-1a2b3c4d', 'persist:space-1a2b3c4d')
++  assert.ok(candidates.includes('persist:space-1a2b3c4d'))
++  assert.ok(!candidates.includes('persist:workspace-1a2b3c4d'), 'canonical is never a legacy source')
++  // Already-canonical spaces have nothing left to migrate.
++  assert.deepEqual(legacyWorkspacePartitions('space-personal', 'persist:workspace-personal'), ['persist:space-personal'])
++  // Non-persistent / empty partitions are ignored.
++  assert.deepEqual(legacyWorkspacePartitions('space-x', 'ephemeral:space-x-1'), ['persist:space-x'])
++  assert.deepEqual(legacyWorkspacePartitions('space-x', undefined), ['persist:space-x'])
++  assert.deepEqual(legacyWorkspacePartitions('space-x', 'bogus'), ['persist:space-x'])
++})
++
++test('partitionDirName maps persist partitions to Electron Partitions folder names', () => {
++  assert.equal(isPersistedPartition('persist:workspace-work'), true)
++  assert.equal(isPersistedPartition('ephemeral:space-work-1'), false)
++  assert.equal(partitionDirName('persist:workspace-work'), 'workspace-work')
++  assert.equal(partitionDirName('persist:space-personal'), 'space-personal')
++  assert.equal(partitionDirName('persist:bad/name'), null)
++  assert.equal(partitionDirName('persist:'), null)
++  assert.equal(partitionDirName('ephemeral:space-work-1'), null)
++  // Legacy and canonical folder names differ, so the load-time folder rename
++  // actually moves the Chromium session across.
++  assert.notEqual(partitionDirName('persist:space-personal'), partitionDirName('persist:workspace-personal'))
++})
++
++test('shield site rules are re-keyed from legacy to canonical partitions', () => {
++  const renames = [{ from: 'persist:space-personal', to: 'persist:workspace-personal' }]
++  const rules = {
++    'persist:space-personal|example.com': { shields: false },
++    'persist:workspace-work|news.test': { scripts: false },
++    'malformed-key': { x: 1 }
++  }
++  const out = remapShieldSiteRules(rules, renames)
++  assert.deepEqual(Object.keys(out).sort(), [
++    'malformed-key',
++    'persist:workspace-personal|example.com',
++    'persist:workspace-work|news.test'
++  ])
++  assert.deepEqual(out['persist:workspace-personal|example.com'], { shields: false })
++  // Existing canonical rule wins over a colliding legacy rule.
++  const collision = {
++    'persist:space-personal|example.com': { shields: false },
++    'persist:workspace-personal|example.com': { scripts: true }
++  }
++  assert.deepEqual(remapShieldSiteRules(collision, renames), {
++    'persist:workspace-personal|example.com': { scripts: true }
++  })
++  // Bad/empty input never throws.
++  assert.deepEqual(remapShieldSiteRules(null, renames), {})
++  assert.deepEqual(remapShieldSiteRules(undefined, renames), {})
++  assert.deepEqual(remapShieldSiteRules([], renames), {})
++  assert.deepEqual(remapShieldSiteRules({ a: 1 }, []), { a: 1 })
++})
++
++test('store: canonical defaults, load-time folder migration and setting default', () => {
++  const store = read('../src/main/store.ts')
++  for (const name of ['personal', 'work', 'school']) {
++    assert.ok(store.includes(`partition: 'persist:workspace-${name}'`), `initial ${name} partition`)
++    assert.ok(!store.includes(`partition: 'persist:space-${name}'`), `no legacy ${name} literal`)
++  }
++  assert.match(store, /edgeToEdge: 'off',/)
++  assert.match(store, /edgeToEdge: normalizeEdgeToEdge\(rawSettings\.edgeToEdge\)/)
++  // Load-time canonicalization + one-time partition folder move + rule re-key.
++  assert.match(store, /partition: workspaceSessionPartition\(space\.id\),/)
++  assert.match(store, /migrateLegacyPartitionDirs\(space\.id, space\.partition\)/)
++  assert.match(store, /if \(existsSync\(fromDir\) && !existsSync\(toDir\)\) \{\s*mkdirSync\(root, \{ recursive: true \}\)\s*renameSync\(fromDir, toDir\)/)
++  assert.match(store, /join\(app\.getPath\('userData'\), 'Partitions'\)/)
++  assert.match(store, /remapShieldSiteRules\(\s*rawSettings\.shieldSiteRules/)
++  // Ephemeral Spaces are not folder-migrated (their old data was wiped).
++  assert.match(store, /if \(isolation === 'persistent'\) \{\s*partitionRenames\.push\(\.\.\.migrateLegacyPartitionDirs/)
++})
++
++test('workspace buttons: left-click switches, right-click opens the editor without OS menu', () => {
++  const surfaces = [
++    ['../src/renderer/src/components/Sidebar.tsx', 'sidebar'],
++    ['../src/renderer/src/components/TopBarTabs.tsx', 'top bar'],
++    ['../src/renderer/src/components/NotchTabStrip.tsx', 'notch strip']
++  ]
++  for (const [rel, label] of surfaces) {
++    const src = read(rel)
++    // Right-click handler suppresses the native menu before toggling the editor.
++    const editorFn = src.slice(src.indexOf('const openSpaceEditor ='), src.indexOf('const editedSpace'))
++    assert.ok(editorFn.length > 0, `${label}: openSpaceEditor found`)
++    assert.match(editorFn, /e\.preventDefault\(\)/, `${label}: prevents OS context menu`)
++    assert.match(editorFn, /e\.stopPropagation\(\)/, `${label}: stops bubbling`)
++    assert.match(editorFn, /anchorFromRect\(e\.currentTarget\.getBoundingClientRect\(\)\)/)
++    // Left-click helper switches Space immediately and closes any open editor.
++    const switchFn = src.slice(src.indexOf('const switchToSpace ='), src.indexOf('const editedSpace'))
++    assert.match(switchFn, /setSpaceEditor\(null\)/)
++    assert.match(switchFn, /if \(spaceId === activeSpace\.id\) return/)
++    assert.match(switchFn, /void window\.lenore\.switchSpace\(spaceId\)/)
++    // Every Space chip uses the new contract; none still opens the editor on left-click.
++    assert.ok(!/onClick=\{\(e\) => openSpaceEditor/.test(src), `${label}: no left-click editor`)
++    assert.ok(src.includes('onContextMenu={(e) => openSpaceEditor(e, '), `${label}: contextmenu editor`)
++    assert.ok(src.includes('onClick={() => switchToSpace('), `${label}: click switch`)
++    // Accessibility labels describe the new click/right-click behaviour.
++    assert.ok(!src.includes('— click to edit'), `${label}: stale click-to-edit titles`)
++  }
++  // Sidebar covers all four chip sites: collapsed avatar, rail chips, expanded
++  // header trigger and the bottom switcher.
++  const sidebar = read('../src/renderer/src/components/Sidebar.tsx')
++  assert.equal((sidebar.match(/onContextMenu=\{\(e\) => openSpaceEditor\(e, /g) || []).length, 4)
++  assert.ok(sidebar.includes('onClick={() => switchToSpace(activeSpace.id)}'))
++  assert.ok(sidebar.includes('onClick={() => switchToSpace(sp.id)}'))
++})
++
++test('Futuristic Space popover: left-click switches, right-click edits in place', () => {
++  const src = read('../src/renderer/src/components/FtSpacePopover.tsx')
++  const row = src.slice(src.indexOf('data-ft-space={sp.id}'), src.indexOf('data-ft-space-edit={sp.id}'))
++  assert.match(row, /onClick=\{\(\) => \{\s*onClose\(\)\s*if \(!isCurrent\) void window\.lenore\.switchSpace\(sp\.id\)/)
++  assert.match(row, /onContextMenu=\{\(e\) => \{\s*e\.preventDefault\(\)\s*e\.stopPropagation\(\)\s*setEditingId\(sp\.id\)/)
++  // The pencil button remains a direct editor entry point.
++  assert.match(src, /data-ft-space-edit=\{sp\.id\}[\s\S]{0,160}onClick=\{\(\) => setEditingId\(sp\.id\)\}/)
++  assert.ok(!src.includes('if (isCurrent) {'), 'current row no longer opens the editor on left-click')
++})

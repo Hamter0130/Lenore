@@ -1,0 +1,857 @@
+import { app, BrowserWindow, clipboard, components, ipcMain, nativeTheme, net, protocol } from 'electron'
+import { release } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { getAppIcon } from './appIcon'
+import { BrowserEngine } from './browserEngine'
+import { applyShieldLaunchSwitches } from './shields'
+import { ASSET_SCHEME, registerAssetProtocol } from './assets'
+import { applyDnsSettings } from './dns'
+import { storeManager } from './store'
+import { IPC_ROLE_POLICIES } from './ipcPolicies'
+import { assertSenderRole, requireSenderRole, resolveSenderRole } from './senderGuard'
+import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigationGuard'
+import { WALLPAPER_SCHEME, resolveWallpaperPath } from './wallpaper'
+import { normalizeWebsiteTheme, websiteThemeToSource } from './websiteTheme'
+import type { BrowserSettings, GlassPreviewVars, MediaToolName, ShieldSiteRule } from '../shared/types'
+import { shortcutActionFor } from '../shared/shortcuts'
+import { scopeSettingsPatch } from '../shared/settingsScope'
+import { EXIT_FULLSCREEN_ACTION } from '../shared/fullscreenExitOverlay'
+import {
+  OVERLAY_SCROLLBAR_RELAUNCH_ENV,
+  overlayScrollbarRelaunchArgs
+} from '../shared/chromiumFlags'
+
+// Scrollbar parity with Chrome/Helium: the native `OverlayScrollbar` feature
+// (auto-hiding overlay scrollbars that follow the OS preference, zero layout
+// gutter) is read by Chromium before this script runs in Electron 44+, so
+// `app.commandLine.appendSwitch('enable-features', ...)` cannot enable it
+// (electron/electron#53350). Relaunch once with the switch merged onto the
+// real command line. Explicit `--enable-features=OverlayScrollbar:mode/...` or
+// `--disable-features=OverlayScrollbar` arguments are respected and skip this.
+// `app.exit(0)` terminates the process immediately, so nothing below runs in
+// the instance that requested the relaunch.
+if (!process.env[OVERLAY_SCROLLBAR_RELAUNCH_ENV]) {
+  const relaunchArgs = overlayScrollbarRelaunchArgs(process.argv.slice(1), process.platform)
+  if (relaunchArgs) {
+    process.env[OVERLAY_SCROLLBAR_RELAUNCH_ENV] = '1'
+    app.relaunch({ args: relaunchArgs })
+    app.exit(0)
+  }
+}
+
+// Serve the homepage wallpaper through a private, secure scheme so the
+// sandboxed shell renderer can draw local images without file:// access.
+// `lenore-asset://` serves favicons and media artwork that the main process
+// fetched through the owning Space's session, keeping the shell's default
+// session free of page-driven network requests.
+protocol.registerSchemesAsPrivileged([
+  {
+    // corsEnabled lets the shell read wallpaper pixels for the logo ink
+    // sampler; the handler below only grants CORS to the shell's own origin.
+    scheme: WALLPAPER_SCHEME,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true }
+  },
+  {
+    scheme: ASSET_SCHEME,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true }
+  }
+])
+
+// Debloating. Electron 45 still loads the unpacked MV2
+// uBlock Origin build even though Chrome's MV2 feature gates are gone.
+app.commandLine.appendSwitch(
+  'disable-features',
+  [
+    'OptimizationHints',
+    'MediaRouter',
+    'Translate',
+    'InterestFeedContentSuggestions',
+    'AutofillServerCommunication',
+    'CalculateNativeWinOcclusion',
+    // Network-time queries (used for certificate/clock checks) are not needed.
+    'NetworkTimeServiceQuerying'
+  ].join(',')
+)
+app.commandLine.appendSwitch('disable-background-networking')
+// The Chromium component updater stays ON: castlabs ECS uses it to install and
+// keep the Widevine CDM current (DRM playback). --disable-component-update
+// would prevent the CDM from ever being installed.
+app.commandLine.appendSwitch('disable-domain-reliability')
+app.commandLine.appendSwitch('disable-sync')
+app.commandLine.appendSwitch('disable-breakpad')
+app.commandLine.appendSwitch('disable-field-trial-config')
+app.commandLine.appendSwitch('disable-client-side-phishing-detection')
+app.commandLine.appendSwitch('dns-prefetch-disable')
+app.commandLine.appendSwitch('no-first-run')
+app.commandLine.appendSwitch('no-default-browser-check')
+app.commandLine.appendSwitch('metrics-recording-only')
+app.commandLine.appendSwitch('no-pings')
+app.commandLine.appendSwitch('enable-quic')
+
+let mainWindow: BrowserWindow | null = null
+let engine: BrowserEngine | null = null
+
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.exit(0)
+} else {
+  bootstrapApp()
+}
+
+function bootstrapApp(): void {
+  // Match the AppUserModelID baked into the Start-menu/desktop shortcuts so
+  // Windows groups and badges the taskbar button under Lenore's own icon.
+  if (process.platform === 'win32') app.setAppUserModelId('com.lenore.browser')
+
+  // Lenore Shields launch switches (Global Privacy Control + third-party
+  // cookie blocking) must be applied before Chromium initializes.
+  const bootStore = storeManager.load()
+  applyShieldLaunchSwitches(bootStore.settings)
+  // App-wide WebRTC IP handling policy (public interfaces only) must be set
+  // before Chromium starts. It cannot be overridden per site; the Privacy
+  // panel can switch it off for the next launch and applies "default" to
+  // live views immediately.
+  if (bootStore.settings.webrtcLeakProtection !== false) {
+    app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'default_public_interface_only')
+  }
+
+  app.on('second-instance', (_event, argv) => {
+    const url = extractUrlFromArgv(argv)
+    if (url && engine) {
+      void engine.routeIncomingUrl(url, 'External')
+    } else if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
+    }
+  })
+
+  let quitting = false
+
+  app.whenReady().then(async () => {
+    // Widevine (castlabs ECS): wait a bounded time for the CDM so DRM sites
+    // (e.g. Spotify) can play, but never hold the browser hostage on it - if
+    // the download fails or times out the browser still opens.
+    try {
+      await Promise.race([
+        components.whenReady(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('CDM timeout')), 20000))
+      ])
+    } catch (e) {
+      console.warn('[widevine]', e)
+    }
+    try {
+      console.log('[widevine] components:', JSON.stringify(components.status()))
+    } catch (e) {
+      console.warn('[widevine] status', e)
+    }
+    const bootStore = storeManager.load()
+    // Restore the forced website appearance before any window or page view
+    // exists, so the first Chromium loads already see the saved preference.
+    const bootSpace =
+      bootStore.spaces.find((s) => s.id === bootStore.activeSpaceId) || bootStore.spaces[0]
+    nativeTheme.themeSource = websiteThemeToSource(
+      normalizeWebsiteTheme(bootSpace?.theme.websiteAppearance ?? bootStore.settings.websiteTheme)
+    )
+    // Origins that may read wallpaper bytes through CORS: the packaged shell
+    // (loaded from file://, which sends Origin: null) and, during development,
+    // the Vite dev server. Anything else gets the plain no-CORS response.
+    const wallpaperCorsOrigins = new Set<string>(['null'])
+    const devRendererUrl = process.env['ELECTRON_RENDERER_URL']
+    if (devRendererUrl) {
+      try {
+        wallpaperCorsOrigins.add(new URL(devRendererUrl).origin)
+      } catch {
+        // ignore a malformed dev URL
+      }
+    }
+    protocol.handle(WALLPAPER_SCHEME, async (request) => {
+      try {
+        const url = new URL(request.url)
+        // lenore-wallpaper://home/<encoded file name>
+        const file = decodeURIComponent(url.pathname.replace(/^\/+/, ''))
+        const imagePath = url.hostname === 'home' ? resolveWallpaperPath(file) : null
+        if (!imagePath) return new Response('Not found', { status: 404 })
+        const response = await net.fetch(pathToFileURL(imagePath).toString())
+        const origin = request.headers.get('origin')
+        if (!origin || !wallpaperCorsOrigins.has(origin)) return response
+        const headers = new Headers(response.headers)
+        headers.set('Access-Control-Allow-Origin', origin)
+        headers.append('Vary', 'Origin')
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers
+        })
+      } catch {
+        return new Response('Bad request', { status: 400 })
+      }
+    })
+    registerAssetProtocol()
+    // DNS mode (System DNS by default, or Secure DoH only) applies to new
+    // host lookups from here on; must be called after `ready`.
+    try {
+      applyDnsSettings(bootStore.settings)
+    } catch (err) {
+      console.warn('[DNS] Could not configure host resolver:', err)
+    }
+    mainWindow = createMainWindow()
+    engine = new BrowserEngine(
+      process.env['ELECTRON_RENDERER_URL'],
+      join(__dirname, '../renderer/index.html')
+    )
+    registerIpc(engine)
+    // Closing the main window ends the browser: quit explicitly rather than
+    // relying only on `window-all-closed`, so no helper window or background
+    // page can keep the process tree alive after the user closed the browser.
+    mainWindow.on('closed', () => {
+      mainWindow = null
+      if (process.platform !== 'darwin' && !quitting) app.quit()
+    })
+    await engine.init(mainWindow)
+
+    const initialUrl = extractUrlFromArgv(process.argv)
+    if (initialUrl) {
+      void engine.routeIncomingUrl(initialUrl, 'External')
+    }
+  })
+
+  let forgetFlushed = false
+  app.on('before-quit', (event) => {
+    quitting = true
+    if (!forgetFlushed && engine) {
+      // "Forget me when I close this site": clear marked sites before exit,
+      // but never hold shutdown hostage for more than a moment.
+      event.preventDefault()
+      forgetFlushed = true
+      const finish = (): void => {
+        storeManager.saveImmediate()
+        engine?.destroy()
+        app.quit()
+      }
+      const timeout = new Promise<void>((resolve) => setTimeout(resolve, 1200))
+      void Promise.race([engine.flushForgetOnClose(), timeout]).then(finish, finish)
+      return
+    }
+    storeManager.saveImmediate()
+    engine?.destroy()
+  })
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit()
+    }
+  })
+}
+
+function extractUrlFromArgv(argv: string[]): string | null {
+  for (const arg of argv.slice(1)) {
+    if (arg.startsWith('http://') || arg.startsWith('https://')) {
+      return arg
+    }
+  }
+  return null
+}
+
+/**
+ * Windows 11 22H2 (build 22621)+ can paint the DWM Mica backdrop behind the
+ * window. With a transparent window background colour the shell's translucent
+ * theme tint then lets the OS Mica glass (desktop wallpaper, blurred and
+ * hue-shifted by DWM) breathe through the whole browser. Older Windows builds
+ * keep the solid #0e0e14 fallback.
+ */
+function osMicaAvailable(): boolean {
+  if (process.platform !== 'win32') return false
+  const build = Number(release().split('.')[2] ?? 0)
+  return Number.isFinite(build) && build >= 22621
+}
+
+function createMainWindow(): BrowserWindow {
+  // Note: the backdrop material needs `backgroundColor: '#00000000'` with
+  // `backgroundMaterial`, never `transparent: true` (layered windows disable
+  // the DWM material). Acrylic (DWMSBT_TRANSIENTWINDOW) is used instead of
+  // Mica because it blurs the actual desktop wallpaper behind the window and
+  // keeps updating as windows move - that is the see-through Zen look the
+  // translucent shell, homepage and docked sidebar are built to sit on. Mica
+  // is only a dim, system-tinted derivative of the wallpaper and reads almost
+  // opaque under any theme tint.
+  const useOsMica = osMicaAvailable()
+  const win = new BrowserWindow({
+    width: 1420,
+    height: 900,
+    minWidth: 920,
+    minHeight: 620,
+    frame: false,
+    titleBarStyle: 'hidden',
+    backgroundColor: useOsMica ? '#00000000' : '#0e0e14',
+    ...(useOsMica ? { backgroundMaterial: 'acrylic' as const } : {}),
+    icon: getAppIcon(),
+    show: false,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false
+    }
+  })
+  // SEC-01 Phase 2: the main browser window is the only `shell`-role sender,
+  // and it may only ever navigate to the bundled renderer (or dev server URL).
+  // Any other top-level navigation is blocked and revokes the shell role.
+  const devRendererUrl = process.env['ELECTRON_RENDERER_URL']
+  hardenPrivilegedWebContents(win.webContents, {
+    role: 'shell',
+    isAllowedUrl: createRendererUrlGuard(join(__dirname, '../renderer/index.html'), devRendererUrl)
+  })
+
+  win.once('ready-to-show', () => {
+    win.show()
+  })
+
+  // Shell keyboard shortcuts (shared table in shared/shortcuts.ts). The same
+  // actions are reachable from a focused page through the webview preload
+  // relay below, and from the floating sidebar overlay in browserEngine.
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return
+    const action = shortcutActionFor({
+      key: input.key,
+      ctrl: input.control,
+      meta: input.meta,
+      alt: input.alt,
+      shift: input.shift
+    })
+    if (action && engine?.runShortcut(action)) event.preventDefault()
+  })
+
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (devUrl) {
+    void win.loadURL(devUrl)
+  } else {
+    void win.loadFile(join(__dirname, '../renderer/index.html'))
+  }
+
+  return win
+}
+
+/** Rate-limited warning for settings keys stripped from a scoped role. */
+const settingsScopeWarnAt = new Map<string, number>()
+function warnSettingsScope(role: string, rejected: string[]): void {
+  const key = `${role}|${[...rejected].sort().join(',')}`
+  const now = Date.now()
+  const previous = settingsScopeWarnAt.get(key)
+  if (previous !== undefined && now - previous < 5000) return
+  if (settingsScopeWarnAt.size > 200) settingsScopeWarnAt.clear()
+  settingsScopeWarnAt.set(key, now)
+  console.warn(`[ipc-guard] ${role} update-settings stripped key(s): ${rejected.join(', ')}`)
+}
+
+function registerIpc(eng: BrowserEngine): void {
+  // SEC-01: deny-by-default sender-role guard around every ipcMain channel.
+  // The allowlist for each channel lives in src/main/ipcPolicies.ts; a channel
+  // with no policy entry is blocked (never reachable) and logged, so adding a
+  // new IPC handler without a role entry fails closed. `handle` rejections
+  // throw so invoke() rejects explicitly; `on` rejections drop the message.
+  const handle = (
+    channel: string,
+    listener: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown
+  ): void => {
+    const allowed = IPC_ROLE_POLICIES[channel]
+    if (!allowed) {
+      ipcMain.handle(channel, (event) => {
+        requireSenderRole(event, channel, [])
+      })
+      return
+    }
+    ipcMain.handle(channel, (event, ...args) => {
+      requireSenderRole(event, channel, allowed)
+      return listener(event, ...args)
+    })
+  }
+  const on = (
+    channel: string,
+    listener: (event: Electron.IpcMainEvent, ...args: any[]) => void
+  ): void => {
+    const allowed = IPC_ROLE_POLICIES[channel]
+    if (!allowed) {
+      ipcMain.on(channel, (event) => {
+        assertSenderRole(event, channel, [])
+      })
+      return
+    }
+    ipcMain.on(channel, (event, ...args) => {
+      if (!assertSenderRole(event, channel, allowed)) return
+      listener(event, ...args)
+    })
+  }
+
+  handle('lenore:get-snapshot', () => eng.getSnapshot())
+  // Initial fetch for resolved theme tokens (accent + surfaces); live updates
+  // arrive on the `lenore:theme-tokens` channel via broadcastThemeTokens().
+  handle('lenore:get-theme-tokens', () => eng.getThemeTokens())
+  handle('lenore:get-stats', () => eng.getProcessStats())
+  // PERF-01: counters and collections are fetched on their own channels; live
+  // updates arrive via `lenore:stats-updated`, `lenore:shields-updated`,
+  // `lenore:history-delta` and `lenore:downloads-delta` (main -> renderer).
+  handle('lenore:get-shields-state', () => eng.getShieldsSnapshot())
+  handle('lenore:get-history', () => eng.getHistoryCollection())
+  handle('lenore:get-downloads', () => eng.getDownloadsCollection())
+
+  // Memory monitor: on-demand sample, visibility watch, per-tab sleep/wake.
+  handle('lenore:get-memory-snapshot', () => eng.getMemorySnapshot())
+  on('lenore:set-memory-watch', (_e, payload) => {
+    const source = payload?.source === 'floating' ? 'floating' : 'shell'
+    eng.setMemoryWatch(source, Boolean(payload?.visible))
+  })
+  handle('lenore:sleep-tab', (_e, tabId: string) => eng.sleepTab(tabId))
+  handle('lenore:wake-tab', (_e, tabId: string) => eng.wakeTabById(tabId))
+
+  on('lenore:window-action', (event, action: 'minimize' | 'maximize' | 'close') => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win) return
+    if (action === 'minimize') win.minimize()
+    else if (action === 'maximize') {
+      if (win.isMaximized()) win.unmaximize()
+      else win.maximize()
+    } else if (action === 'close') win.close()
+  })
+
+  on('lenore:set-content-bounds', (_e, bounds) => eng.setContentBounds(bounds))
+  on('lenore:set-overlay-open', (_e, open: boolean) => eng.setOverlayOpen(open))
+  on('lenore:set-shell-popup-open', (_e, open: boolean) => eng.setShellPopupOpen(open === true))
+
+  // Tabs
+  handle('lenore:activate-tab', (_e, tabId: string) => eng.activateTab(tabId))
+  handle('lenore:create-tab', (_e, opts) => eng.createTab(opts))
+  handle('lenore:close-tab', (_e, tabId: string) => eng.closeTab(tabId))
+  on('lenore:navigate-tab', (_e, { tabId, url }) => eng.navigateTab(tabId, url))
+  on('lenore:tab-action', (_e, { tabId, action }) => eng.tabAction(tabId, action))
+  on('lenore:update-tab-meta', (_e, { tabId, patch }) => eng.updateTabMeta(tabId, patch))
+  on('lenore:move-tab', (_e, { tabId, target }) => eng.moveTab(tabId, target))
+  on('lenore:clear-today', (_e, spaceId: string) => eng.clearTodayTabs(spaceId))
+  // 'swap' (from the divider button) rides this shell-only channel because the
+  // IPC role allowlist is frozen; no argument keeps the toggle behaviour.
+  on('lenore:toggle-split', (_e, op?: unknown) => {
+    if (op === 'swap') eng.swapSplit()
+    else void eng.toggleSplit()
+  })
+  on('lenore:split-with-tab', (_e, tabId: string) => void eng.splitWithTab(tabId))
+  on('lenore:close-split', () => eng.closeSplit())
+  on('lenore:split-drag-start', () => eng.beginSplitDrag())
+  on('lenore:split-drag-end', () => eng.endSplitDrag())
+  on('lenore:tab-drag-start', (_e, tabId: string) => eng.beginTabDrag(tabId))
+  on('lenore:tab-drag-end', () => eng.endTabDrag())
+  handle('lenore:restore-archived', (_e, id: string) => eng.restoreArchivedTab(id))
+  handle('lenore:hibernate-inactive', () => eng.hibernateInactiveTabs())
+  on('lenore:hibernate-tab', (_e, tabId: string) => eng.hibernateTab(tabId))
+
+  // Spaces
+  handle('lenore:switch-space', (_e, spaceId: string) => eng.switchSpace(spaceId))
+  handle('lenore:create-space', (_e, payload) => {
+    // Arc import (Settings > General) creates Spaces from a StorableSidebar.json
+    // export. It rides this shell-only invoke because the IPC role allowlist is
+    // frozen and a new channel would be rejected by the sender guard.
+    if (payload && typeof payload === 'object' && payload.importArc === true) {
+      return eng.importArcFromFile()
+    }
+    const { name, emoji, themePresetId } = (payload || {}) as {
+      name?: string
+      emoji?: string
+      themePresetId?: string
+    }
+    return eng.createSpace(name || '', emoji || '', themePresetId)
+  })
+  on('lenore:update-space', (_e, { spaceId, patch }) => eng.updateSpace(spaceId, patch))
+  on('lenore:delete-space', (_e, spaceId: string) => eng.deleteSpace(spaceId))
+
+  // Folders
+  handle('lenore:create-folder', (_e, { spaceId, name, emoji, parentId }) =>
+    eng.createFolder(spaceId, name, emoji, parentId)
+  )
+  on('lenore:update-folder', (_e, { folderId, patch }) => eng.updateFolder(folderId, patch))
+  on('lenore:delete-folder', (_e, folderId: string) => eng.deleteFolder(folderId))
+  on('lenore:move-folder', (_e, { folderId, target }) => eng.moveFolder(folderId, target))
+
+  // Peek & Lenore Mini
+  handle('lenore:open-peek', (_e, { url, sourceTabId }) => eng.openPeek(url, sourceTabId))
+  on('lenore:close-peek', () => eng.closePeek())
+  handle('lenore:expand-peek', () => eng.expandPeekToTab())
+  handle('lenore:open-mini', (_e, opts) => eng.openLenoreMini(opts?.url, opts?.spaceId))
+  handle('lenore:get-mini-state', (_e, id: string) => eng.getLenoreMiniState(id))
+  on('lenore:mini-action', (_e, { id, action, url }) =>
+    eng.lenoreMiniAction(id, action, url)
+  )
+
+  // WebView preload relays
+  on('lenore:webview-peek', (_e, url: string) => {
+    if (typeof url !== 'string' || !url) return
+    const store = storeManager.get()
+    if (store.settings.linkPeekEnabled === false) {
+      // Peek turned off: Shift+Click on a page link opens it in a background
+      // Today tab in the active Space instead of the Peek overlay.
+      void eng.createTab({
+        url,
+        tier: 'today',
+        spaceId: store.activeSpaceId,
+        activate: false
+      })
+      return
+    }
+    void eng.openPeek(url, store.activeTabId)
+  })
+  on('lenore:webview-shortcut', (_e, action: string) => {
+    eng.runShortcut(String(action || ''))
+  })
+
+  // Sidebar media controller (tab preload -> main -> shell/sidebar)
+  on('lenore:media-report', (e, payload) => eng.handleMediaReport(e.sender.id, payload))
+  handle('lenore:get-media-state', () => eng.getMediaState())
+  on('lenore:media-command', (_e, payload: { action?: string; value?: number }) => {
+    if (!payload || typeof payload !== 'object') return
+    eng.mediaCommand(String(payload.action || ''), payload.value)
+  })
+
+  // Air Traffic Control
+  handle('lenore:route-incoming', (_e, { url, sourceApp }) =>
+    eng.routeIncomingUrl(url, sourceApp)
+  )
+  handle('lenore:test-air-traffic', (_e, { url, sourceApp }) =>
+    eng.testIncomingUrl(url, sourceApp)
+  )
+  on('lenore:upsert-atc', (_e, rule) => eng.upsertAirTrafficRule(rule))
+  on('lenore:delete-atc', (_e, ruleId: string) => eng.deleteAirTrafficRule(ruleId))
+
+  // Boosts & Zap
+  on('lenore:upsert-boost', (_e, boost) => eng.upsertBoost(boost))
+  on('lenore:delete-boost', (_e, boostId: string) => eng.deleteBoost(boostId))
+  handle('lenore:toggle-zap', () => eng.toggleZapMode())
+
+  // Easels
+  handle('lenore:create-easel', (_e, { spaceId, title }) =>
+    eng.createEasel(spaceId, title)
+  )
+  on('lenore:update-easel', (_e, easel) => eng.updateEasel(easel))
+  on('lenore:delete-easel', (_e, easelId: string) => eng.deleteEasel(easelId))
+  handle('lenore:capture-easel', (_e, { easelId, url, itemId }) =>
+    eng.captureWebForEasel(easelId, url, itemId)
+  )
+
+  // uBlock & Settings
+  handle('lenore:open-ublock-popup', (_e, anchor) =>
+    eng.openUblockPopupWindow(anchor)
+  )
+  on('lenore:close-ublock-popup', () => eng.closeExtensionPopup())
+  handle('lenore:open-ublock-dashboard', () => eng.openUblockDashboard())
+
+  // Lenore Shields (Brave-style privacy controls)
+  on('lenore:shield-frame-config', (event, payload) => {
+    event.returnValue = eng.getShieldFrameConfig(event.sender.id, payload)
+  })
+  handle('lenore:toggle-shields-popup', (_e, anchor) => eng.toggleShieldsPopup(anchor))
+  on('lenore:close-shields-popup', () => eng.closeShieldsPopup())
+  handle(
+    'lenore:shields-set-rule',
+    (_e, payload: { tabId?: string; patch?: Partial<ShieldSiteRule> }) =>
+      eng.setShieldRule(payload?.tabId, payload?.patch ?? {})
+  )
+  handle('lenore:shields-reset-rule', (_e, tabId?: string) =>
+    eng.resetShieldRule(tabId)
+  )
+  handle('lenore:shields-clear-site-data', (_e, tabId?: string) =>
+    eng.clearShieldSiteData(tabId)
+  )
+  handle(
+    'lenore:shields-compat',
+    (_e, payload: { tabId?: string; enabled?: boolean }) =>
+      eng.setShieldCompatibilityMode(payload?.tabId, Boolean(payload?.enabled))
+  )
+  handle(
+    'lenore:shields-set-permission',
+    (
+      _e,
+      payload: { tabId?: string; permission?: string; action?: string }
+    ) => {
+      const permission = payload?.permission as
+        | 'camera'
+        | 'microphone'
+        | 'geolocation'
+        | 'notifications'
+        | 'screen-capture'
+        | 'clipboard-read'
+      const action =
+        payload?.action === 'allow' || payload?.action === 'block' ? payload.action : 'reset'
+      return eng.setSitePermission(payload?.tabId, permission, action)
+    }
+  )
+  handle('lenore:shields-reset-permissions', (_e, tabId?: string) =>
+    eng.resetSitePermissions(tabId)
+  )
+
+  // Privacy Transparency panel
+  handle('lenore:get-privacy-state', () => eng.getPrivacyStateFresh())
+  handle('lenore:privacy-update-ublock', () => eng.updateFilterListsNow())
+  handle(
+    'lenore:privacy-set-space-isolation',
+    (_e, payload: { spaceId?: string; isolation?: string }) =>
+      eng.setSpaceIsolation(
+        payload?.spaceId || storeManager.get().activeSpaceId,
+        payload?.isolation === 'ephemeral' ? 'ephemeral' : 'persistent'
+      )
+  )
+  handle('lenore:privacy-clear-space-data', (_e, spaceId?: string) =>
+    eng.clearSpaceData(spaceId)
+  )
+  handle(
+    'lenore:privacy-set-dns',
+    (
+      _e,
+      patch: { dnsMode?: unknown; dnsProvider?: unknown; dnsCustomServer?: unknown }
+    ) => eng.setDnsSettings(patch && typeof patch === 'object' ? patch : {})
+  )
+  on('lenore:shields-popup-size', (_e, size: { width?: number; height?: number }) => {
+    if (size && typeof size.width === 'number' && typeof size.height === 'number') {
+      eng.setShieldsPopupSize(size.width, size.height)
+    }
+  })
+  handle('lenore:relaunch-app', async () => {
+    try {
+      await engine?.flushForgetOnClose()
+    } catch {
+      // ignore
+    }
+    storeManager.saveImmediate()
+    app.relaunch()
+    app.exit(0)
+  })
+
+  // Chrome Web Store extensions
+  handle('lenore:extensions-list', () => eng.getExtensions())
+  handle('lenore:extensions-install', (_e, input: string) =>
+    eng.installStoreExtension(input)
+  )
+  handle('lenore:extensions-uninstall', (_e, id: string) => eng.uninstallExtension(id))
+  handle('lenore:extensions-set-enabled', (_e, payload: { id: string; enabled: boolean }) =>
+    eng.setExtensionEnabled(payload.id, Boolean(payload.enabled))
+  )
+  handle('lenore:extensions-load-unpacked', (_e, dir?: string) =>
+    eng.loadUnpackedExtension(dir)
+  )
+  handle('lenore:extensions-open-store', (_e, query?: string) =>
+    eng.openChromeWebStore(query)
+  )
+  handle(
+    'lenore:extensions-open-popup',
+    (
+      _e,
+      payload: {
+        id: string
+        anchor?: { x: number; y: number; width: number; height: number }
+        floating?: boolean
+      }
+    ) => eng.openStoreExtensionPopup(payload.id, payload.anchor, Boolean(payload.floating))
+  )
+  handle('lenore:extensions-open-options', (_e, id: string) =>
+    eng.openStoreExtensionOptions(id)
+  )
+  handle('lenore:extensions-action-info', (_e, id: string) =>
+    eng.getExtensionActionInfo(id)
+  )
+  handle('lenore:extensions-set-pinned', (_e, payload: { spaceId?: string; ids?: unknown }) => {
+    if (payload && typeof payload.spaceId === 'string') eng.setPinnedExtensions(payload.spaceId, payload.ids)
+  })
+  handle('lenore:extensions-context-menu', (_e, id: string) =>
+    eng.showExtensionContextMenu(id)
+  )
+  handle('lenore:extensions-open-manager', () => eng.openExtensionsManager())
+  handle('lenore:toggle-extensions-menu', (_e, anchor) => eng.toggleExtensionsMenu(anchor))
+  on('lenore:close-extensions-menu', () => eng.closeExtensionsMenu())
+  on('lenore:extensions-menu-size', (_e, size: { width?: number; height?: number }) => {
+    if (size && typeof size.width === 'number' && typeof size.height === 'number') {
+      eng.setExtensionsMenuSize(size.width, size.height)
+    }
+  })
+
+  // History & Bookmarks
+  handle('lenore:history-delete', (_e, id: string) => eng.deleteHistoryEntry(id))
+  handle('lenore:history-clear', (_e, since?: number) => eng.clearHistory(since))
+  handle(
+    'lenore:bookmark-add',
+    (_e, input: { url: string; title?: string; favicon?: string; spaceId?: string }) =>
+      eng.addBookmark(input)
+  )
+  handle('lenore:bookmark-remove', (_e, id: string) => eng.removeBookmark(id))
+  handle(
+    'lenore:bookmark-update',
+    (_e, payload: { id: string; patch: { title?: string; url?: string } }) =>
+      eng.updateBookmark(payload.id, payload.patch)
+  )
+
+  // Downloads & browsing data
+  handle('lenore:download-open', (_e, id: string) => eng.openDownload(id))
+  handle('lenore:download-show', (_e, id: string) => eng.showDownloadInFolder(id))
+  handle('lenore:download-remove', (_e, id: string) => eng.removeDownload(id))
+  handle('lenore:downloads-clear', () => eng.clearDownloads())
+  handle('lenore:downloads-clear-completed', () => eng.clearCompletedDownloads())
+  handle('lenore:downloads-open-settings', () => eng.openDownloadsSettings())
+  handle('lenore:toggle-downloads-popup', (_e, anchor) => eng.toggleDownloadsPopup(anchor))
+  on('lenore:close-downloads-popup', () => eng.closeDownloadsPopup())
+  on('lenore:downloads-popup-size', (_e, size: { width?: number; height?: number }) => {
+    if (size && typeof size.width === 'number' && typeof size.height === 'number') {
+      eng.setDownloadsPopupSize(size.width, size.height)
+    }
+  })
+  // Find in page bar (Ctrl+F) + interstitial buttons (certificate / load error)
+  on('lenore:find-query', (_e, text: string) => eng.findQuery(String(text ?? '')))
+  on('lenore:find-step', (_e, payload: { forward?: boolean }) =>
+    eng.findStep(Boolean(payload?.forward))
+  )
+  on('lenore:close-find-bar', () => eng.closeFindBar())
+  on('lenore:cert-action', (e, action: string) =>
+    eng.handleCertAction(e.sender, String(action ?? ''))
+  )
+  handle('lenore:downloads-open-folder', () => eng.openDownloadsFolder())
+  handle('lenore:downloads-choose-dir', () => eng.chooseDownloadDirectory())
+  handle('lenore:download-pause', (_e, id: string) => eng.pauseDownload(id))
+  handle('lenore:download-resume', (_e, id: string) => eng.resumeDownload(id))
+  handle('lenore:download-retry', (_e, id: string) => eng.retryDownload(id))
+  handle('lenore:media-streams', () => eng.getMediaStreams())
+  handle('lenore:media-streams-clear', () => eng.clearMediaStreams())
+  handle('lenore:media-download', (_e, id: string) => eng.downloadMediaStream(id))
+  handle('lenore:ytdlp-download', (_e, url: string, opts?: { titleHint?: string }) =>
+    eng.startYtDlpDownload(url, opts || {})
+  )
+  handle('lenore:media-tools', (_e, refresh?: boolean) =>
+    eng.getExternalMediaTools(Boolean(refresh))
+  )
+  // Managed yt-dlp / ffmpeg: status, in-app install/update, remove, overrides.
+  handle('lenore:media-tools-state', (_e, refresh?: boolean) =>
+    eng.readMediaToolsState(Boolean(refresh))
+  )
+  handle('lenore:media-tool-install', (_e, tool: MediaToolName) =>
+    eng.installMediaTool(tool)
+  )
+  handle('lenore:media-tool-remove', (_e, tool: MediaToolName) =>
+    eng.removeMediaTool(tool)
+  )
+  handle('lenore:media-tool-choose', (_e, tool: MediaToolName) =>
+    eng.chooseCustomMediaTool(tool)
+  )
+  handle('lenore:media-tool-clear-custom', (_e, tool: MediaToolName) =>
+    eng.clearCustomMediaTool(tool)
+  )
+  handle('lenore:copy-text', (_e, text: string) => {
+    if (typeof text === 'string' && text.length > 0) clipboard.writeText(text.slice(0, 8192))
+  })
+
+  // Homepage wallpaper
+  handle('lenore:pick-home-wallpaper', () => eng.pickHomeWallpaper())
+  handle('lenore:set-home-wallpaper', (_e, filePath: string) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) return null
+    return eng.setHomeWallpaper(filePath)
+  })
+  handle('lenore:remove-home-wallpaper', () => eng.removeHomeWallpaper())
+  handle('lenore:save-home-wallpaper', () => eng.saveHomeWallpaper())
+  handle('lenore:apply-saved-wallpaper', (_e, file: string) => {
+    if (typeof file !== 'string' || !file.trim()) return null
+    return eng.applySavedWallpaper(file)
+  })
+  handle('lenore:delete-saved-wallpaper', (_e, file: string) => {
+    if (typeof file !== 'string' || !file.trim()) return false
+    return eng.deleteSavedWallpaper(file)
+  })
+  handle('lenore:reextract-home-wallpaper', () => eng.reextractHomeWallpaper())
+  handle(
+    'lenore:clear-browsing-data',
+    (
+      _e,
+      options: { history?: boolean; cookies?: boolean; cache?: boolean; downloads?: boolean; since?: number }
+    ) => eng.clearBrowsingData(options || {})
+  )
+  handle('lenore:app-info', () => eng.getAppInfo())
+
+  // SEC-01 Phase 2: `update-settings` is scoped per role. The shell keeps full
+  // settings writes; overlays (sidebar collapse / auto-hide / tab layout) and
+  // popups (Shields third-party cookie toggle) may patch only their own keys.
+  // Anything outside the role's set is stripped and logged, never applied.
+  on('lenore:update-settings', (event, patch) => {
+    const role = resolveSenderRole(event.sender)
+    if (role !== 'shell' && role !== 'overlay' && role !== 'popup') return
+    const { patch: scoped, rejected } = scopeSettingsPatch<Partial<BrowserSettings>>(role, patch)
+    if (rejected.length > 0) warnSettingsScope(role, rejected)
+    if (Object.keys(scoped).length > 0) eng.updateSettings(scoped)
+  })
+
+  // Theme Engine → forced Light / Dark for websites.
+  on('lenore:set-website-theme', (_e, mode) => {
+    if (engine) engine.setWebsiteTheme(normalizeWebsiteTheme(mode))
+  })
+
+  // Floating sidebar overlay relays modal requests to the main shell renderer.
+  on('lenore:floating-sidebar-action', (_e, payload) => {
+    if (!payload || typeof payload !== 'object') return
+    const action = typeof payload.action === 'string' ? payload.action : ''
+    // Fullscreen exit overlay button (top-centre pill): leave HTML fullscreen
+    // directly instead of relaying to the shell. Reuses this existing overlay
+    // channel so no new IPC channel / preload method is needed.
+    if (action === EXIT_FULLSCREEN_ACTION) {
+      eng.exitHtmlFullscreen()
+      return
+    }
+    eng.emitShellEvent('lenore:floating-action', {
+      action,
+      tab: typeof payload.tab === 'string' ? payload.tab : undefined
+    })
+  })
+
+  // Theme Studio Blur & tint slider: relay live glass tokens to the sidebars on
+  // every input event, and keep the floating sidebar visible while it is open.
+  on('lenore:glass-preview', (_e, vars) => {
+    if (!vars || typeof vars !== 'object') return
+    const relayed: GlassPreviewVars = {
+      '--glass-blur': String(vars['--glass-blur'] ?? ''),
+      '--glass-alpha': String(vars['--glass-alpha'] ?? ''),
+      '--glass-saturate': String(vars['--glass-saturate'] ?? '')
+    }
+    // Frostpane tokens (Frosted only): forwarded as-is so the overlay can update
+    // the ::before blur and the ::after theme-color tint strength live while
+    // either slider is dragged.
+    if (vars['--fp-glass-tint'] !== undefined) {
+      relayed['--fp-glass-tint'] = String(vars['--fp-glass-tint'])
+    }
+    if (vars['--fp-glass-blur'] !== undefined) {
+      relayed['--fp-glass-blur'] = String(vars['--fp-glass-blur'])
+    }
+    if (vars['--fp-glass-darken'] !== undefined) {
+      relayed['--fp-glass-darken'] = String(vars['--fp-glass-darken'])
+    }
+    eng.previewGlassVars(relayed)
+  })
+  on('lenore:floating-sidebar-preview', (_e, open: boolean) => {
+    eng.setFloatingSidebarPreview(Boolean(open))
+  })
+  on('lenore:floating-sidebar-flyout', (_e, open: boolean) => {
+    eng.setFloatingSidebarFlyout(Boolean(open))
+  })
+  // Docked Futuristic rail: shell hands its hover tooltip / footer popover to
+  // main, which paints it in a transparent popup view above the page view.
+  on('lenore:docked-sidebar-flyout', (_e, state: unknown) => {
+    eng.setDockedSidebarFlyout(state)
+  })
+  on('lenore:docked-sidebar-flyout-dismiss', (_e, kind: unknown) => {
+    eng.dismissDockedSidebarFlyout(kind === 'tooltip' || kind === 'popover' ? kind : undefined)
+  })
+  on('lenore:docked-sidebar-flyout-size', (_e, size: unknown) => {
+    if (size && typeof size === 'object') {
+      eng.setDockedSidebarFlyoutSize(size as { kind?: unknown; width?: unknown; height?: unknown })
+    }
+  })
+  // Tab / tab-group context menu: the shell asks main to open (or dismiss) the
+  // menu in its own transparent overlay view above the page views.
+  on('lenore:open-tab-group-menu', (_e, target: unknown) => {
+    eng.openTabGroupMenu(target)
+  })
+  on('lenore:close-tab-group-menu', (_e, seq: unknown) => {
+    eng.closeTabGroupMenu(true, typeof seq === 'number' ? seq : undefined)
+  })
+
+}
+
+

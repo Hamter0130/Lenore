@@ -1,0 +1,3531 @@
+/* ============================================================================
+   Case Files — Noir Evidence Board (Easel, schemaVersion 2)
+   Every rule is scoped under .cf-root (or .cf-modal-backdrop / .cf-portal),
+   so nothing here leaks into the rest of the shell. Fonts (Caveat, Patrick
+   Hand) are bundled locally in index.css; no remote URLs are referenced.
+   ========================================================================== */
+
+.cf-root,
+.cf-portal {
+  --cf-bg-noir: #1a1614;
+  --cf-bg-cork: #231c18;
+  --cf-cream: #e8dcc8;
+  --cf-sticky: #dfd39b;
+  --cf-crimson: #b83227;
+  --cf-brass: #c59b49;
+  --cf-spring: cubic-bezier(0.22, 1.35, 0.36, 1);
+  --cf-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cf-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--cf-bg-noir);
+  color: var(--cf-cream);
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', system-ui, sans-serif;
+  user-select: none;
+  isolation: isolate;
+  line-height: 1.35;
+}
+
+.cf-root *,
+.cf-root *::before,
+.cf-root *::after,
+.cf-portal *,
+.cf-portal *::before,
+.cf-portal *::after {
+  box-sizing: border-box;
+}
+
+.cf-root button,
+.cf-portal button {
+  font-family: inherit;
+}
+
+.cf-hand {
+  font-family: 'Caveat', 'Segoe Print', 'Bradley Hand', cursive;
+}
+
+.cf-note {
+  font-family: 'Patrick Hand', 'Segoe Print', cursive;
+}
+
+.cf-root ::-webkit-scrollbar,
+.cf-portal ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.cf-root ::-webkit-scrollbar-track,
+.cf-portal ::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.2);
+}
+.cf-root ::-webkit-scrollbar-thumb,
+.cf-portal ::-webkit-scrollbar-thumb {
+  background: rgba(232, 220, 200, 0.2);
+  border-radius: 999px;
+}
+.cf-root ::-webkit-scrollbar-thumb:hover,
+.cf-portal ::-webkit-scrollbar-thumb:hover {
+  background: rgba(232, 220, 200, 0.35);
+}
+
+/* ---------- Paper grain overlay ---------- */
+.cf-grain {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 90;
+  opacity: 0.045;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)'/%3E%3C/svg%3E");
+}
+
+.cf-vignette-bg {
+  background: radial-gradient(
+    circle at 50% 42%,
+    rgba(74, 58, 46, 0.32) 0%,
+    rgba(26, 22, 20, 0.92) 62%,
+    rgba(12, 10, 9, 0.98) 100%
+  );
+}
+
+/* ============================================================================
+   HOME / HUB VIEW
+   ========================================================================== */
+.cf-home {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  /* flex-start + auto margins on .cf-stack-wrap: safely centered when there
+     is room, top-aligned and fully scrollable when folders overflow. */
+  justify-content: flex-start;
+  padding: 40px 16px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  animation: cfFadeIn 0.45s var(--cf-smooth) both;
+  /* Own stacking context: the sticker layer (z 0) can never slip above the
+     folder stack (z 1), brand/calendar (z 40) or the action bar (z 50). */
+  isolation: isolate;
+}
+
+.cf-brand {
+  position: absolute;
+  top: 20px;
+  left: 24px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 46%;
+}
+
+.cf-brand-icon {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border-radius: 8px;
+  background: #2b221c;
+  border: 1px solid rgba(232, 220, 200, 0.15);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--cf-brass);
+  box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.35);
+}
+
+.cf-brand-text {
+  min-width: 0;
+}
+
+.cf-brand-title {
+  display: block;
+  width: 260px;
+  max-width: 100%;
+  margin: 0;
+  padding: 0 0 1px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid transparent;
+  outline: none;
+  color: var(--cf-cream);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  text-overflow: ellipsis;
+  transition: border-color 0.2s;
+}
+
+.cf-brand-title:hover {
+  border-bottom-color: rgba(232, 220, 200, 0.25);
+}
+.cf-brand-title:focus {
+  border-bottom-color: rgba(197, 155, 73, 0.7);
+}
+
+.cf-brand-sub {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: rgba(232, 220, 200, 0.5);
+}
+
+/* ---------- Hand-drawn calendar ---------- */
+.cf-cal {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 40;
+  width: 268px;
+}
+
+.cf-cal-card {
+  position: relative;
+  border-radius: 12px;
+  padding: 14px;
+  color: var(--cf-cream);
+  background: rgba(24, 20, 17, 0.88);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
+}
+
+.cf-cal-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.cf-cal-inner {
+  position: relative;
+  z-index: 1;
+}
+
+.cf-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px dashed rgba(232, 220, 200, 0.25);
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+}
+
+.cf-cal-month {
+  margin: 0;
+  font-family: 'Caveat', 'Segoe Print', cursive;
+  font-size: 24px;
+  line-height: 1;
+  font-weight: 700;
+  color: var(--cf-sticky);
+}
+
+.cf-cal-sub {
+  margin: 3px 0 0;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(232, 220, 200, 0.5);
+}
+
+.cf-cal-btn {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: rgba(197, 155, 73, 0.15);
+  border: 1px solid rgba(197, 155, 73, 0.4);
+  color: var(--cf-sticky);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.cf-cal-btn:hover {
+  background: rgba(197, 155, 73, 0.3);
+}
+
+.cf-cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  text-align: center;
+  font-family: 'Caveat', 'Segoe Print', cursive;
+  font-size: 12px;
+  color: rgba(232, 220, 200, 0.5);
+  margin-bottom: 4px;
+}
+
+.cf-cal-days {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  row-gap: 4px;
+  text-align: center;
+  font-family: 'Caveat', 'Segoe Print', cursive;
+  font-size: 14px;
+  margin-bottom: 10px;
+}
+
+.cf-cal-blank {
+  padding: 2px 0;
+  color: rgba(232, 220, 200, 0.2);
+}
+
+.cf-cal-day {
+  padding: 2px 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(232, 220, 200, 0.8);
+  font-family: inherit;
+  font-size: inherit;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.cf-cal-day:hover {
+  background: rgba(197, 155, 73, 0.2);
+  color: var(--cf-sticky);
+}
+.cf-cal-day.is-today {
+  background: var(--cf-crimson);
+  color: #fff3e6;
+  font-weight: 700;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.cf-cal-day.is-today:hover {
+  background: var(--cf-crimson);
+  color: #fff3e6;
+}
+
+.cf-cal-events-wrap {
+  border-top: 1px dashed rgba(232, 220, 200, 0.2);
+  padding-top: 8px;
+}
+
+.cf-cal-events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 80px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: 'Patrick Hand', 'Segoe Print', cursive;
+  font-size: 13px;
+}
+
+.cf-cal-empty {
+  color: rgba(232, 220, 200, 0.35);
+  font-style: italic;
+  font-size: 12px;
+}
+
+.cf-event {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(232, 220, 200, 0.85);
+}
+
+.cf-event-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-event-del {
+  flex: 0 0 auto;
+  border: none;
+  background: none;
+  padding: 0 2px;
+  color: rgba(232, 220, 200, 0.35);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.cf-event-del:hover {
+  color: #ff5b4f;
+}
+
+/* ---------- Stacked folders ---------- */
+.cf-stack-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  max-width: 672px;
+  /* Auto margins center the stack when it fits and collapse to 0 when the
+     folder stack is taller than the page, so the first folder is never cut
+     off above the scroll area. */
+  margin-top: auto;
+  margin-bottom: auto;
+  flex: 0 0 auto;
+  /* Sits above the table sticker layer (z 0) in the hub stacking context. */
+  position: relative;
+  z-index: 1;
+}
+
+.cf-folder-stack {
+  position: relative;
+  width: min(94vw, 520px);
+  padding-top: 24px;
+  transition: transform 0.5s var(--cf-smooth);
+}
+
+.cf-folder-item {
+  position: relative;
+  width: 100%;
+  cursor: pointer;
+  transition: transform 0.5s var(--cf-spring), filter 0.35s var(--cf-smooth),
+    box-shadow 0.35s var(--cf-smooth);
+  transform-origin: center bottom;
+  will-change: transform;
+  outline: none;
+}
+
+.cf-folder-item:focus-visible .cf-folder-body {
+  outline: 2px solid var(--cf-sticky);
+  outline-offset: 2px;
+}
+
+.cf-folder-tab-row {
+  display: flex;
+  align-items: flex-end;
+}
+
+.cf-folder-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 92%;
+  padding: 8px 20px 10px 22px;
+  border-radius: 14px 14px 0 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: none;
+  position: relative;
+  top: 1px;
+  z-index: 2;
+}
+
+.cf-folder-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-folder-tab-count {
+  opacity: 0.55;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+.cf-folder-edit {
+  margin-left: 6px;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(0, 0, 0, 0.2);
+  color: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.7;
+  cursor: pointer;
+  transition: opacity 0.15s, background 0.15s;
+}
+.cf-folder-edit:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.cf-folder-body {
+  position: relative;
+  border-radius: 0 16px 16px 16px;
+  height: 360px;
+  box-shadow: 0 -8px 22px rgba(0, 0, 0, 0.52), 0 24px 44px rgba(0, 0, 0, 0.75),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2), inset 0 2px 10px rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 24px;
+}
+
+.cf-folder-body::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.09) 0%, transparent 40%, rgba(0, 0, 0, 0.28) 100%),
+    url("data:image/svg+xml,%3Csvg viewBox='0 0 120 120' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.06'/%3E%3C/svg%3E");
+  pointer-events: none;
+}
+
+.cf-folder-moves {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2;
+  display: flex;
+  gap: 4px;
+  opacity: 0.45;
+  transition: opacity 0.2s;
+}
+.cf-folder-body:hover .cf-folder-moves,
+.cf-folder-moves:focus-within {
+  opacity: 1;
+}
+
+.cf-folder-move {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.2);
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.cf-folder-move:hover:not(:disabled) {
+  background: rgba(0, 0, 0, 0.45);
+}
+.cf-folder-move:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.cf-folder-meta {
+  position: relative;
+  z-index: 1;
+  margin-top: auto;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  opacity: 0.75;
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  font-weight: 500;
+}
+
+.cf-folder-meta svg {
+  flex: 0 0 auto;
+  opacity: 0.65;
+}
+
+.cf-folder-items {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.45;
+}
+
+/* Dynamic pull-out physics driven by JS hover classes */
+.cf-folder-stack.has-hover .cf-folder-item {
+  filter: brightness(0.72) saturate(0.86);
+}
+
+/* --cf-pull is set by CaseFilesHome so the lifted folder never leaves the
+   visible scroll area (the top folder lifts less when it sits near the top). */
+.cf-folder-stack .cf-folder-item.is-pulled {
+  transform: translateY(calc(-1 * var(--cf-pull, 86px))) scale(1.032) rotate(-0.35deg);
+  filter: brightness(1.08) saturate(1.08);
+  z-index: 50;
+}
+
+.cf-folder-stack .cf-folder-item.is-pulled .cf-folder-body {
+  box-shadow: 0 -14px 30px rgba(0, 0, 0, 0.62), 0 34px 64px rgba(0, 0, 0, 0.88),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26);
+}
+
+.cf-folder-stack .cf-folder-item.is-pushed-down {
+  transform: translateY(20px) scale(0.995);
+}
+
+.cf-home-actions {
+  margin-top: 30px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  z-index: 50;
+}
+
+.cf-home-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(232, 220, 200, 0.2);
+  background: #2a221d;
+  color: var(--cf-cream);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.4);
+  transition: background 0.15s;
+}
+.cf-home-btn:hover {
+  background: #382d26;
+}
+.cf-home-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.cf-home-btn svg {
+  color: var(--cf-brass);
+}
+
+.cf-home-btn--mobile-cal {
+  display: none;
+}
+
+.cf-home-hint {
+  margin: 12px 0 0;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  color: rgba(232, 220, 200, 0.4);
+  text-align: center;
+}
+
+/* ============================================================================
+   EVIDENCE BOARD VIEW
+   ========================================================================== */
+.cf-board {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: #211a16;
+  background-image: radial-gradient(circle at 50% 35%, rgba(110, 82, 58, 0.25) 0%, rgba(24, 19, 16, 0.92) 72%),
+    radial-gradient(rgba(255, 232, 200, 0.04) 1px, transparent 1px),
+    radial-gradient(rgba(0, 0, 0, 0.28) 1.5px, transparent 1.5px);
+  background-size: 100% 100%, 18px 18px, 11px 11px;
+  background-position: 0 0, 0 0, 5px 5px;
+  animation: cfFadeIn 0.35s var(--cf-smooth) both;
+}
+
+.cf-header {
+  position: relative;
+  z-index: 40;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: rgba(22, 18, 16, 0.9);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(232, 220, 200, 0.1);
+  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.35);
+  flex: 0 0 auto;
+}
+
+.cf-header-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cf-header-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.cf-vsep {
+  width: 1px;
+  height: 20px;
+  background: rgba(232, 220, 200, 0.15);
+  margin: 0 2px;
+  flex: 0 0 auto;
+}
+
+.cf-hbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.cf-hbtn--back {
+  background: #28201b;
+  border-color: rgba(232, 220, 200, 0.15);
+  color: var(--cf-cream);
+}
+.cf-hbtn--back:hover {
+  background: #362b24;
+}
+.cf-hbtn--back svg {
+  color: var(--cf-brass);
+}
+
+.cf-hbtn--sticky {
+  background: rgba(223, 211, 155, 0.15);
+  border-color: rgba(223, 211, 155, 0.35);
+  color: #dfd39b;
+}
+.cf-hbtn--sticky:hover {
+  background: rgba(223, 211, 155, 0.25);
+}
+
+.cf-hbtn--note {
+  background: rgba(232, 220, 200, 0.1);
+  border-color: rgba(232, 220, 200, 0.25);
+  color: var(--cf-cream);
+}
+.cf-hbtn--note:hover {
+  background: rgba(232, 220, 200, 0.2);
+}
+
+.cf-hbtn--link {
+  background: rgba(46, 63, 74, 0.5);
+  border-color: rgba(108, 160, 190, 0.35);
+  color: #b5d6e8;
+}
+.cf-hbtn--link:hover {
+  background: rgba(46, 63, 74, 0.8);
+}
+
+.cf-hbtn--web {
+  background: rgba(59, 51, 79, 0.55);
+  border-color: rgba(159, 138, 212, 0.4);
+  color: #d6cbef;
+}
+.cf-hbtn--web:hover {
+  background: rgba(59, 51, 79, 0.85);
+}
+
+.cf-hbtn--image {
+  background: rgba(115, 62, 41, 0.45);
+  border-color: rgba(214, 133, 101, 0.35);
+  color: #f0c5b3;
+}
+.cf-hbtn--image:hover {
+  background: rgba(115, 62, 41, 0.75);
+}
+
+.cf-hbtn--pdf {
+  background: rgba(63, 77, 59, 0.5);
+  border-color: rgba(143, 176, 133, 0.35);
+  color: #c8e0c0;
+}
+.cf-hbtn--pdf:hover {
+  background: rgba(63, 77, 59, 0.8);
+}
+
+.cf-hbtn--capture {
+  background: rgba(184, 50, 39, 0.22);
+  border-color: rgba(184, 50, 39, 0.5);
+  color: #f3b6b0;
+}
+.cf-hbtn--capture:hover {
+  background: rgba(184, 50, 39, 0.36);
+}
+
+.cf-hbtn--sticker {
+  background: rgba(197, 155, 73, 0.14);
+  border-color: rgba(197, 155, 73, 0.42);
+  color: #e9cf96;
+}
+.cf-hbtn--sticker:hover {
+  background: rgba(197, 155, 73, 0.28);
+  color: #f6e3b8;
+}
+
+.cf-hbtn--hier {
+  padding: 5px 11px;
+  background: rgba(184, 50, 39, 0.25);
+  border-color: rgba(184, 50, 39, 0.5);
+  color: #f3b6b0;
+}
+.cf-hbtn--hier:hover,
+.cf-hbtn--hier.is-active {
+  background: rgba(184, 50, 39, 0.42);
+}
+
+.cf-folder-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cf-folder-dot {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+  border-radius: 999px;
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.4);
+}
+
+.cf-folder-name {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--cf-cream);
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-folder-pen {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(232, 220, 200, 0.15);
+  color: rgba(232, 220, 200, 0.65);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.cf-folder-pen:hover {
+  background: rgba(255, 255, 255, 0.15);
+  color: var(--cf-sticky);
+}
+
+.cf-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.cf-search-icon {
+  position: absolute;
+  left: 10px;
+  color: rgba(232, 220, 200, 0.45);
+  pointer-events: none;
+}
+
+.cf-search-input {
+  width: 156px;
+  padding: 5px 26px 5px 28px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid rgba(232, 220, 200, 0.15);
+  color: var(--cf-cream);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.cf-search-input::placeholder {
+  color: rgba(232, 220, 200, 0.35);
+}
+.cf-search-input:focus {
+  border-color: var(--cf-brass);
+}
+
+.cf-search-clear {
+  position: absolute;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: rgba(232, 220, 200, 0.45);
+  cursor: pointer;
+}
+.cf-search-clear:hover {
+  color: var(--cf-sticky);
+}
+
+/* ---------- Canvas / world ---------- */
+.cf-main {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.cf-canvas {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  background-color: #1a1614;
+  background-image: radial-gradient(rgba(255, 232, 200, 0.045) 1px, transparent 1px),
+    radial-gradient(rgba(0, 0, 0, 0.34) 1.5px, transparent 1.5px);
+  background-size: 24px 24px, 14px 14px;
+  background-position: 0 0, 6px 6px;
+}
+
+.cf-canvas.is-panning {
+  cursor: grabbing;
+}
+
+/* Iframe drag-lock guard: while a card, pin or pan gesture is active the
+   webpage embeds must not swallow pointer events. */
+.cf-canvas.cf-drag-lock iframe {
+  pointer-events: none;
+}
+
+.cf-board-vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 25;
+  background: radial-gradient(circle at 50% 42%, transparent 35%, rgba(12, 10, 9, 0.68) 100%);
+}
+
+.cf-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  transform-origin: 0 0;
+}
+/* Compositing hint only while the camera is actually moving. A persistent
+   will-change: transform makes Chromium pin the layer's raster scale to the
+   device scale (cc::PictureLayerImpl::ShouldAdjustRasterScale() skips
+   re-rasterizing hinted layers when the CSS transform scale changes), so
+   zoomed-in evidence stayed soft until some unrelated repaint forced a fresh
+   raster — the "gets sharp on pin hover, then blurs again" symptom. The board
+   adds .cf-world--moving while panning/zooming and drops it once the gesture
+   settles, letting the compositor re-rasterize at the final zoom. */
+.cf-world.cf-world--moving {
+  will-change: transform;
+}
+
+.cf-strings {
+  position: absolute;
+  top: -5000px;
+  left: -5000px;
+  width: 10000px;
+  height: 10000px;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.cf-cards {
+  position: relative;
+  z-index: 20;
+}
+
+/* ---------- Floating zoom controls ---------- */
+.cf-zoom {
+  position: absolute;
+  bottom: 16px;
+  left: 16px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 12px;
+  background: rgba(22, 18, 16, 0.9);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(232, 220, 200, 0.15);
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6);
+}
+
+.cf-zoom-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--cf-cream);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.cf-zoom-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.cf-zoom-readout {
+  width: 44px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--cf-sticky);
+  user-select: none;
+}
+
+.cf-zoom-reset {
+  width: auto;
+  padding: 0 8px;
+  font-size: 10px;
+  font-weight: 500;
+  color: rgba(232, 220, 200, 0.8);
+}
+.cf-zoom-reset:hover {
+  color: var(--cf-cream);
+}
+
+.cf-board-hint {
+  position: absolute;
+  bottom: 16px;
+  left: 188px;
+  z-index: 30;
+  font-size: 10px;
+  color: rgba(232, 220, 200, 0.4);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* ---------- Cards ---------- */
+.cf-card {
+  position: absolute;
+  min-width: 195px;
+  max-width: 265px;
+  border-radius: 6px;
+  padding: 12px;
+  padding-top: 16px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.62), 0 2px 6px rgba(0, 0, 0, 0.45);
+  transition: box-shadow 0.2s ease, opacity 0.2s ease, filter 0.2s ease;
+  cursor: grab;
+}
+
+.cf-card:active {
+  cursor: grabbing;
+}
+
+.cf-card.is-dragging {
+  cursor: grabbing;
+  box-shadow: 0 22px 44px rgba(0, 0, 0, 0.82);
+  z-index: 40;
+}
+
+.cf-card.is-selected {
+  box-shadow: 0 0 0 2.5px var(--cf-sticky), 0 18px 36px rgba(0, 0, 0, 0.8);
+}
+
+.cf-card.is-dim {
+  opacity: 0.22;
+  filter: grayscale(0.6);
+}
+
+.cf-card.is-match {
+  box-shadow: 0 0 0 2.5px var(--cf-sticky), 0 18px 36px rgba(0, 0, 0, 0.8);
+}
+
+.cf-card.is-flash {
+  animation: cfFlash 0.9s ease;
+}
+
+/* Sidebar row hover sync: the hovered card lifts with a warm ring, linked
+   neighbours stay lit, and every unrelated card steps back. */
+.cf-card.is-hover {
+  z-index: 35;
+  box-shadow: 0 0 0 2.5px var(--cf-sticky), 0 0 0 6px rgba(197, 155, 73, 0.22),
+    0 20px 40px rgba(0, 0, 0, 0.85);
+}
+.cf-card.is-hover-rel:not(.is-hover) {
+  box-shadow: 0 0 0 1.5px rgba(197, 155, 73, 0.55), 0 14px 30px rgba(0, 0, 0, 0.7);
+}
+.cf-card.is-hover-dim {
+  opacity: 0.28;
+  filter: saturate(0.55) brightness(0.82);
+}
+
+.cf-card--sticky {
+  background-color: #dfd39b;
+  background-image: radial-gradient(120% 100% at 14% 0%, rgba(255, 252, 232, 0.55) 0%, rgba(255, 252, 232, 0) 58%),
+    radial-gradient(110% 100% at 100% 100%, rgba(122, 96, 38, 0.24) 0%, rgba(122, 96, 38, 0) 62%),
+    linear-gradient(168deg, rgba(255, 250, 226, 0.25) 0%, rgba(120, 92, 30, 0.10) 100%);
+  color: #241e14;
+}
+.cf-card--note {
+  /* Torn sheet: the paper itself is painted by ::before (a deckled, clipped
+     silhouette with an exposed fibre fringe) so the card box has no fill,
+     border or rectangular shadow — the drop-shadow filter follows the ragged
+     outline instead. --cf-torn / --cf-torn-paper / --cf-torn-tears are filled
+     in by the note block below the wear rules. */
+  background: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  filter: drop-shadow(0 10px 14px rgba(0, 0, 0, 0.62)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.5));
+  color: #1e1915;
+  min-width: 270px;
+  max-width: 340px;
+  --cf-torn: polygon(2.5px 2.5px, 5% 1.5px, 10% 2px, 15% 2px, 20% 0.5px, 25% 1px, 30% 1px, 35% 1px, 40% 1px, 45% 1.5px, 50% 1px, 55% 0.5px, 60% 0.5px, 65% 0.5px, 70% 1.5px, 75% 0.5px, 80% 1px, 85% 1.5px, 90% 1px, 95% 1px, calc(100% - 1.5px) calc(1px), calc(100% - 1.5px) 6%, calc(100% - 1px) 13%, calc(100% - 0.5px) 19%, calc(100% - 0.5px) 25%, calc(100% - 2px) 31%, calc(100% - 2px) 38%, calc(100% - 1.5px) 44%, calc(100% - 1.5px) 50%, calc(100% - 1px) 56%, calc(100% - 1.5px) 63%, calc(100% - 1px) 69%, calc(100% - 0.5px) 75%, calc(100% - 0.5px) 81%, calc(100% - 0.5px) 88%, calc(100% - 1.5px) 94%, calc(100% - 4.5px) calc(100% - 1px), 95% calc(100% - 1.5px), 90% calc(100% - 0.5px), 85% calc(100% - 0.5px), 80% calc(100% - 1.5px), 75% calc(100% - 2px), 70% calc(100% - 2px), 65% calc(100% - 0.5px), 60% calc(100% - 0.5px), 55% calc(100% - 1px), 50% calc(100% - 0.5px), 45% calc(100% - 1px), 40% calc(100% - 2px), 35% calc(100% - 1.5px), 30% calc(100% - 3px), 25% calc(100% - 3.5px), 20% calc(100% - 1.5px), 15% calc(100% - 0.5px), 10% calc(100% - 1.5px), 5% calc(100% - 2px), 1.5px calc(100% - 2.5px), 1px 94%, 2px 88%, 2.5px 81%, 2.5px 75%, 1.5px 69%, 1px 63%, 0.5px 56%, 1.5px 50%, 2px 44%, 1.5px 38%, 1.5px 31%, 0.5px 25%, 1px 19%, 2px 13%, 1px 6%);
+  --cf-torn-paper: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 300' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='p' x1='0' y1='0' x2='0.85' y2='1'%3E%3Cstop offset='0' stop-color='%23f3ebda'/%3E%3Cstop offset='0.5' stop-color='%23ecdfc8'/%3E%3Cstop offset='1' stop-color='%23e0d0b2'/%3E%3C/linearGradient%3E%3CradialGradient id='l' cx='0.18' cy='0.06' r='0.85'%3E%3Cstop offset='0' stop-color='%23fbf5e6' stop-opacity='0.75'/%3E%3Cstop offset='0.55' stop-color='%23fbf5e6' stop-opacity='0'/%3E%3C/radialGradient%3E%3Cfilter id='t' x='-8%25' y='-8%25' width='116%25' height='116%25' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.07 0.075' numOctaves='2' seed='7' result='n1'/%3E%3CfeDisplacementMap in='SourceGraphic' in2='n1' scale='6.5' xChannelSelector='R' yChannelSelector='G' result='d1'/%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.5' numOctaves='1' seed='3' result='n2'/%3E%3CfeDisplacementMap in='d1' in2='n2' scale='1.9' xChannelSelector='R' yChannelSelector='G'/%3E%3C/filter%3E%3C/defs%3E%3Cg filter='url(%23t)'%3E%3Crect x='5' y='4' width='291' height='293' rx='2' fill='url(%23p)'/%3E%3Crect x='5' y='4' width='291' height='293' rx='2' fill='url(%23l)'/%3E%3C/g%3E%3Cpath d='M 5 293.484 L 296 289.968 L 296 297 L 5 297 Z' fill='%23a08a66' opacity='0.22'/%3E%3C/svg%3E");
+  --cf-torn-tears: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 300' preserveAspectRatio='none'%3E%3Cdefs%3E%3Cfilter id='c' x='-4%25' y='-4%25' width='108%25' height='108%25' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.12' numOctaves='2' seed='5' result='n'/%3E%3CfeDisplacementMap in='SourceGraphic' in2='n' scale='3' xChannelSelector='R' yChannelSelector='G'/%3E%3C/filter%3E%3C/defs%3E%3Cg filter='url(%23c)'%3E%3Cpath d='M302 146 L291 151 L295 156 L289 161 L294 166 L302 170 Z' fill='%233e2b15' opacity='0.34'/%3E%3Cpath d='M291 151 L295 156 L289 161 L294 166' fill='none' stroke='%23fdf8ea' stroke-width='1.4' stroke-linejoin='round' stroke-linecap='round' opacity='0.42'/%3E%3Cpath d='M-2 250 L6 254 L3 259 L7 263 L-2 267 Z' fill='%233e2b15' opacity='0.34'/%3E%3Cpath d='M6 254 L3 259 L7 263' fill='none' stroke='%23fdf8ea' stroke-width='1.4' stroke-linejoin='round' stroke-linecap='round' opacity='0.42'/%3E%3Cpath d='M249 -2 L245 9 L250 17 L246 26' fill='none' stroke='%233a2812' stroke-width='1.3' stroke-linejoin='round' stroke-linecap='round' opacity='0.4'/%3E%3Cpath d='M249 -2 L245 9 L250 17 L246 26' fill='none' stroke='%23fdf8ea' stroke-width='0.7150000000000001' stroke-linejoin='round' stroke-linecap='round' opacity='0.28' transform='translate(1.1 0.4)'/%3E%3Cpath d='M119 302 L123 290 L119 282 L124 273' fill='none' stroke='%233a2812' stroke-width='1.2' stroke-linejoin='round' stroke-linecap='round' opacity='0.4'/%3E%3Cpath d='M119 302 L123 290 L119 282 L124 273' fill='none' stroke='%23fdf8ea' stroke-width='0.66' stroke-linejoin='round' stroke-linecap='round' opacity='0.28' transform='translate(1.1 0.4)'/%3E%3Cpath d='M302 92 L293 96 L296 103 L302 105' fill='none' stroke='%233a2812' stroke-width='1.1' stroke-linejoin='round' stroke-linecap='round' opacity='0.4'/%3E%3Cpath d='M302 92 L293 96 L296 103 L302 105' fill='none' stroke='%23fdf8ea' stroke-width='0.6050000000000001' stroke-linejoin='round' stroke-linecap='round' opacity='0.28' transform='translate(1.1 0.4)'/%3E%3C/g%3E%3C/svg%3E");
+}
+.cf-card--note[data-wear='1'],
+.cf-card--note[data-wear='3'] {
+  --cf-torn: polygon(2.5px 2px, 5% 2px, 10% 1px, 15% 0.5px, 20% 0.5px, 25% 1px, 30% 1.5px, 35% 2px, 40% 2px, 45% 1.5px, 50% 1px, 55% 1px, 60% 1px, 65% 1.5px, 70% 1px, 75% 1px, 80% 1.5px, 85% 0.5px, 90% 0.5px, 95% 0.5px, calc(100% - 1px) calc(1.5px), calc(100% - 0.5px) 6%, calc(100% - 0.5px) 13%, calc(100% - 0.5px) 19%, calc(100% - 0.5px) 25%, calc(100% - 0.5px) 31%, calc(100% - 0.5px) 38%, calc(100% - 1.5px) 44%, calc(100% - 1.5px) 50%, calc(100% - 2px) 56%, calc(100% - 2.5px) 63%, calc(100% - 1.5px) 69%, calc(100% - 1px) 75%, calc(100% - 1px) 81%, calc(100% - 1px) 88%, calc(100% - 1px) 94%, calc(100% - 5.5px) calc(100% - 2px), 95% calc(100% - 0.5px), 90% calc(100% - 0.5px), 85% calc(100% - 1px), 80% calc(100% - 1px), 75% calc(100% - 2px), 70% calc(100% - 3px), 65% calc(100% - 2px), 60% calc(100% - 0.5px), 55% calc(100% - 0.5px), 50% calc(100% - 1px), 45% calc(100% - 1px), 40% calc(100% - 0.5px), 35% calc(100% - 1px), 30% calc(100% - 0.5px), 25% calc(100% - 1.5px), 20% calc(100% - 1.5px), 15% calc(100% - 1px), 10% calc(100% - 0.5px), 5% calc(100% - 1.5px), 1.5px calc(100% - 2.5px), 0.5px 94%, 1px 88%, 0.5px 81%, 0.5px 75%, 0.5px 69%, 0.5px 63%, 1px 56%, 1px 50%, 1px 44%, 1px 38%, 1px 31%, 1.5px 25%, 1.5px 19%, 2px 13%, 1px 6%);
+  --cf-torn-paper: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 300' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='p' x1='0' y1='0' x2='0.85' y2='1'%3E%3Cstop offset='0' stop-color='%23f3ebda'/%3E%3Cstop offset='0.5' stop-color='%23ecdfc8'/%3E%3Cstop offset='1' stop-color='%23e0d0b2'/%3E%3C/linearGradient%3E%3CradialGradient id='l' cx='0.18' cy='0.06' r='0.85'%3E%3Cstop offset='0' stop-color='%23fbf5e6' stop-opacity='0.75'/%3E%3Cstop offset='0.55' stop-color='%23fbf5e6' stop-opacity='0'/%3E%3C/radialGradient%3E%3Cfilter id='t' x='-8%25' y='-8%25' width='116%25' height='116%25' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.075 0.065' numOctaves='2' seed='14' result='n1'/%3E%3CfeDisplacementMap in='SourceGraphic' in2='n1' scale='6.5' xChannelSelector='R' yChannelSelector='G' result='d1'/%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.46' numOctaves='1' seed='9' result='n2'/%3E%3CfeDisplacementMap in='d1' in2='n2' scale='1.9' xChannelSelector='R' yChannelSelector='G'/%3E%3C/filter%3E%3C/defs%3E%3Cg filter='url(%23t)'%3E%3Crect x='5' y='4' width='291' height='292' rx='2' fill='url(%23p)'/%3E%3Crect x='5' y='4' width='291' height='292' rx='2' fill='url(%23l)'/%3E%3C/g%3E%3C/svg%3E");
+  --cf-torn-tears: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 300' preserveAspectRatio='none'%3E%3Cdefs%3E%3Cfilter id='c' x='-4%25' y='-4%25' width='108%25' height='108%25' color-interpolation-filters='sRGB'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.12' numOctaves='2' seed='19' result='n'/%3E%3CfeDisplacementMap in='SourceGraphic' in2='n' scale='3' xChannelSelector='R' yChannelSelector='G'/%3E%3C/filter%3E%3C/defs%3E%3Cg filter='url(%23c)'%3E%3Cpath d='M302 190 L290 195 L294 200 L288 205 L293 210 L302 214 Z' fill='%233e2b15' opacity='0.34'/%3E%3Cpath d='M290 195 L294 200 L288 205 L293 210' fill='none' stroke='%23fdf8ea' stroke-width='1.4' stroke-linejoin='round' stroke-linecap='round' opacity='0.42'/%3E%3Cpath d='M302 58 L293 62 L296 68 L302 70 Z' fill='%233e2b15' opacity='0.34'/%3E%3Cpath d='M293 62 L296 68' fill='none' stroke='%23fdf8ea' stroke-width='1.4' stroke-linejoin='round' stroke-linecap='round' opacity='0.42'/%3E%3Cpath d='M76 -2 L72 10 L77 18 L73 27' fill='none' stroke='%233a2812' stroke-width='1.3' stroke-linejoin='round' stroke-linecap='round' opacity='0.4'/%3E%3Cpath d='M76 -2 L72 10 L77 18 L73 27' fill='none' stroke='%23fdf8ea' stroke-width='0.7150000000000001' stroke-linejoin='round' stroke-linecap='round' opacity='0.28' transform='translate(1.1 0.4)'/%3E%3Cpath d='M234 302 L230 291 L234 283 L231 274' fill='none' stroke='%233a2812' stroke-width='1.2' stroke-linejoin='round' stroke-linecap='round' opacity='0.4'/%3E%3Cpath d='M234 302 L230 291 L234 283 L231 274' fill='none' stroke='%23fdf8ea' stroke-width='0.66' stroke-linejoin='round' stroke-linecap='round' opacity='0.28' transform='translate(1.1 0.4)'/%3E%3Cpath d='M-2 130 L7 136 L4 145 L2 148' fill='none' stroke='%233a2812' stroke-width='1.1' stroke-linejoin='round' stroke-linecap='round' opacity='0.4'/%3E%3Cpath d='M-2 130 L7 136 L4 145 L2 148' fill='none' stroke='%23fdf8ea' stroke-width='0.6050000000000001' stroke-linejoin='round' stroke-linecap='round' opacity='0.28' transform='translate(1.1 0.4)'/%3E%3C/g%3E%3C/svg%3E");
+}
+.cf-card--note.is-dragging {
+  box-shadow: none;
+  filter: drop-shadow(0 22px 30px rgba(0, 0, 0, 0.8)) drop-shadow(0 3px 5px rgba(0, 0, 0, 0.6));
+}
+.cf-card--note.is-selected,
+.cf-card--note.is-match {
+  box-shadow: none;
+  filter: drop-shadow(0 0 2px var(--cf-sticky)) drop-shadow(0 0 6px var(--cf-sticky))
+    drop-shadow(0 14px 22px rgba(0, 0, 0, 0.75));
+}
+.cf-card--note.is-flash {
+  animation: cfFlashNote 0.9s ease;
+}
+/* Torn notepads have no box-shadow, so the sidebar hover states are painted
+   with drop-shadow filters (kept after the selected/match rules so hover wins). */
+.cf-card--note.is-hover {
+  box-shadow: none;
+  filter: drop-shadow(0 0 1.5px var(--cf-sticky)) drop-shadow(0 0 5px rgba(197, 155, 73, 0.9))
+    drop-shadow(0 16px 24px rgba(0, 0, 0, 0.78));
+}
+.cf-card--note.is-hover-rel:not(.is-hover) {
+  box-shadow: none;
+  filter: drop-shadow(0 0 1px rgba(197, 155, 73, 0.85)) drop-shadow(0 10px 16px rgba(0, 0, 0, 0.66));
+}
+.cf-card--note.is-hover-dim {
+  filter: saturate(0.55) brightness(0.82) drop-shadow(0 8px 12px rgba(0, 0, 0, 0.5));
+}
+.cf-card--link {
+  background: #202d36;
+  color: #dcebf4;
+  border: 1px solid rgba(108, 160, 190, 0.35);
+}
+.cf-card--pdf {
+  background: #242e22;
+  color: #dce8d8;
+  border: 1px solid rgba(143, 176, 133, 0.35);
+}
+.cf-card--webpage {
+  background: #1d1924;
+  color: #ebe5f7;
+  border: 1px solid rgba(159, 138, 212, 0.4);
+  min-width: 340px;
+  max-width: 420px;
+}
+.cf-card--image,
+.cf-card--capture {
+  background-color: #e8dcc8;
+  background-image: radial-gradient(120% 100% at 50% 0%, rgba(255, 252, 244, 0.5) 0%, rgba(255, 252, 244, 0) 50%),
+    radial-gradient(130% 120% at 50% 50%, rgba(96, 70, 36, 0) 56%, rgba(96, 70, 36, 0.28) 100%),
+    linear-gradient(170deg, rgba(255, 250, 240, 0.18) 0%, rgba(120, 92, 50, 0.14) 100%);
+  color: #1c1815;
+}
+.cf-card--capture {
+  min-width: 280px;
+  max-width: 320px;
+}
+
+/* ---------- Wear & age: paper fibre, fold seams, worn edges, dog-ears ----------
+   Paper cards are isolated stacking contexts: the ::before layer (z -1) sits
+   above the card's own tint but under its content (paper fibre + foxing),
+   and the ::after layer (z 8) lies over everything (fold creases, edge grime,
+   corner scuffs, dog-ear) and never takes pointer events.
+   `data-wear` (0..3, derived from the card id) varies the fold pattern. */
+.cf-card--sticky,
+.cf-card--note,
+.cf-card--image,
+.cf-card--capture {
+  isolation: isolate;
+  --cf-wear-noise: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23w)' opacity='0.5'/%3E%3C/svg%3E");
+}
+
+.cf-card--sticky::before,
+.cf-card--note::before,
+.cf-card--image::before,
+.cf-card--capture::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+  background-repeat: no-repeat;
+}
+
+.cf-card--sticky::after,
+.cf-card--note::after,
+.cf-card--image::after,
+.cf-card--capture::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  border-radius: inherit;
+  pointer-events: none;
+  background-repeat: no-repeat;
+}
+
+/* --- Sticky note: sun-faded centre, tanned rim, fibre, one fold seam, dog-ear */
+.cf-card--sticky {
+  --cf-crease: linear-gradient(
+    178deg,
+    rgba(0, 0, 0, 0) calc(44% - 5px),
+    rgba(96, 70, 20, 0.12) calc(44% - 1.5px),
+    rgba(255, 252, 228, 0.55) 44%,
+    rgba(96, 70, 20, 0.2) calc(44% + 1.5px),
+    rgba(0, 0, 0, 0) calc(44% + 7px)
+  );
+}
+.cf-card--sticky[data-wear='1'] {
+  --cf-crease: linear-gradient(
+    181deg,
+    rgba(0, 0, 0, 0) calc(62% - 5px),
+    rgba(96, 70, 20, 0.12) calc(62% - 1.5px),
+    rgba(255, 252, 228, 0.5) 62%,
+    rgba(96, 70, 20, 0.2) calc(62% + 1.5px),
+    rgba(0, 0, 0, 0) calc(62% + 7px)
+  );
+}
+.cf-card--sticky[data-wear='2'] {
+  --cf-crease: linear-gradient(
+    152deg,
+    rgba(0, 0, 0, 0) calc(48% - 5px),
+    rgba(96, 70, 20, 0.1) calc(48% - 1.5px),
+    rgba(255, 252, 228, 0.5) 48%,
+    rgba(96, 70, 20, 0.2) calc(48% + 1.5px),
+    rgba(0, 0, 0, 0) calc(48% + 7px)
+  );
+}
+.cf-card--sticky[data-wear='3'] {
+  --cf-crease: linear-gradient(
+    93deg,
+    rgba(0, 0, 0, 0) calc(68% - 5px),
+    rgba(96, 70, 20, 0.1) calc(68% - 1.5px),
+    rgba(255, 252, 228, 0.48) 68%,
+    rgba(96, 70, 20, 0.2) calc(68% + 1.5px),
+    rgba(0, 0, 0, 0) calc(68% + 7px)
+  );
+}
+.cf-card--sticky::before {
+  opacity: 0.42;
+  background-image: radial-gradient(circle at 80% 16%, rgba(128, 92, 30, 0.5) 0, rgba(128, 92, 30, 0) 6%),
+    radial-gradient(circle at 12% 70%, rgba(128, 92, 30, 0.42) 0, rgba(128, 92, 30, 0) 8%),
+    var(--cf-wear-noise);
+  background-size: 100% 100%, 100% 100%, 150px 150px;
+  background-position: 0 0, 0 0, 0 0;
+}
+.cf-card--sticky::after {
+  /* Corner wear uses explicit px so it stays clearly readable on every card
+     size: a dark rubbed-grime halo (22-30px), an exposed-paper core where the
+     top tint has worn through (9-12px) and, at the bottom-right, a raised
+     dog-ear. */
+  background-image: var(--cf-crease),
+    radial-gradient(125% 125% at 50% 50%, rgba(0, 0, 0, 0) 56%, rgba(86, 62, 18, 0.36) 100%),
+    radial-gradient(circle 30px at 0% 0%, rgba(70, 46, 10, 0.6) 0, rgba(70, 46, 10, 0.3) 42%, rgba(70, 46, 10, 0) 100%),
+    radial-gradient(circle 12px at 0% 0%, rgba(255, 253, 236, 0.92) 0, rgba(255, 253, 236, 0.34) 55%, rgba(255, 253, 236, 0) 100%),
+    radial-gradient(circle 24px at 100% 0%, rgba(70, 46, 10, 0.54) 0, rgba(70, 46, 10, 0.25) 44%, rgba(70, 46, 10, 0) 100%),
+    radial-gradient(circle 9px at 100% 0%, rgba(255, 253, 236, 0.86) 0, rgba(255, 253, 236, 0.3) 55%, rgba(255, 253, 236, 0) 100%),
+    radial-gradient(circle 26px at 0% 100%, rgba(70, 46, 10, 0.56) 0, rgba(70, 46, 10, 0.26) 44%, rgba(70, 46, 10, 0) 100%),
+    radial-gradient(circle 10px at 0% 100%, rgba(255, 253, 236, 0.86) 0, rgba(255, 253, 236, 0.3) 55%, rgba(255, 253, 236, 0) 100%),
+    linear-gradient(180deg, rgba(255, 250, 226, 0.4) 0, rgba(255, 250, 226, 0) 3px),
+    linear-gradient(
+      135deg,
+      rgba(0, 0, 0, 0) 44%,
+      rgba(78, 58, 20, 0.36) 46%,
+      rgba(242, 232, 182, 0.97) 49%,
+      rgba(198, 180, 112, 0.97) 100%
+    );
+  background-size: 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%,
+    100% 100%, 100% 3px, 20px 20px;
+  background-position: 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 100% 100%;
+}
+
+/* --- Notepad: letter-fold seams, brown foxing spots, heavier edge toning --- */
+.cf-card--note {
+  /* default: folded in thirds (two vertical seams) */
+  --cf-crease: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0) calc(33.4% - 6px),
+    rgba(96, 74, 44, 0.1) calc(33.4% - 1.5px),
+    rgba(255, 252, 244, 0.6) 33.4%,
+    rgba(96, 74, 44, 0.18) calc(33.4% + 1.5px),
+    rgba(0, 0, 0, 0) calc(33.4% + 8px),
+    rgba(0, 0, 0, 0) calc(66.6% - 6px),
+    rgba(96, 74, 44, 0.1) calc(66.6% - 1.5px),
+    rgba(255, 252, 244, 0.5) 66.6%,
+    rgba(96, 74, 44, 0.18) calc(66.6% + 1.5px),
+    rgba(0, 0, 0, 0) calc(66.6% + 8px)
+  );
+}
+.cf-card--note[data-wear='1'] {
+  /* folded in half (one vertical seam, left of centre) */
+  --cf-crease: linear-gradient(
+    92deg,
+    rgba(0, 0, 0, 0) calc(36% - 6px),
+    rgba(96, 74, 44, 0.1) calc(36% - 1.5px),
+    rgba(255, 252, 244, 0.6) 36%,
+    rgba(96, 74, 44, 0.18) calc(36% + 1.5px),
+    rgba(0, 0, 0, 0) calc(36% + 8px)
+  );
+}
+.cf-card--note[data-wear='2'] {
+  /* single horizontal fold across the middle */
+  --cf-crease: linear-gradient(
+    181deg,
+    rgba(0, 0, 0, 0) calc(52% - 6px),
+    rgba(96, 74, 44, 0.1) calc(52% - 1.5px),
+    rgba(255, 252, 244, 0.55) 52%,
+    rgba(96, 74, 44, 0.18) calc(52% + 1.5px),
+    rgba(0, 0, 0, 0) calc(52% + 8px)
+  );
+}
+.cf-card--note[data-wear='3'] {
+  /* slanted crease from a corner fold */
+  --cf-crease: linear-gradient(
+    118deg,
+    rgba(0, 0, 0, 0) calc(32% - 6px),
+    rgba(96, 74, 44, 0.1) calc(32% - 1.5px),
+    rgba(255, 252, 244, 0.5) 32%,
+    rgba(96, 74, 44, 0.18) calc(32% + 1.5px),
+    rgba(0, 0, 0, 0) calc(32% + 8px)
+  );
+}
+/* Notepad edges (after the reference): torn, deckled paper. ::before paints
+   the sheet: a warm fibre-cream base clipped to the ragged outline, with the
+   opaque displaced paper body (SVG) sitting inside it — the ring between the
+   two ragged contours is the exposed white fibre fringe. ::after re-uses the
+   same clip so creases, cracks, foxing and rim grime stay inside the tear. */
+.cf-card--note::before {
+  opacity: 1;
+  mix-blend-mode: normal;
+  border-radius: 0;
+  clip-path: var(--cf-torn);
+  background-color: #f2e9d7;
+  background-image: var(--cf-torn-paper);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+}
+.cf-card--note::after {
+  clip-path: var(--cf-torn);
+  background-image: var(--cf-crease), var(--cf-torn-tears),
+    radial-gradient(circle at 86% 12%, rgba(126, 86, 34, 0.32) 0, rgba(126, 86, 34, 0) 5%),
+    radial-gradient(circle at 78% 19%, rgba(126, 86, 34, 0.24) 0, rgba(126, 86, 34, 0) 3%),
+    radial-gradient(circle at 8% 62%, rgba(126, 86, 34, 0.22) 0, rgba(126, 86, 34, 0) 6%),
+    radial-gradient(circle at 92% 76%, rgba(126, 86, 34, 0.2) 0, rgba(126, 86, 34, 0) 5%),
+    radial-gradient(circle at 46% 92%, rgba(126, 86, 34, 0.18) 0, rgba(126, 86, 34, 0) 4%),
+    radial-gradient(130% 130% at 50% 50%, rgba(0, 0, 0, 0) 66%, rgba(88, 62, 28, 0.2) 100%),
+    radial-gradient(circle 32px at 0% 0%, rgba(82, 58, 28, 0.34) 0, rgba(82, 58, 28, 0.14) 42%, rgba(82, 58, 28, 0) 100%),
+    radial-gradient(circle 26px at 100% 0%, rgba(82, 58, 28, 0.3) 0, rgba(82, 58, 28, 0.12) 44%, rgba(82, 58, 28, 0) 100%),
+    radial-gradient(circle 30px at 0% 100%, rgba(82, 58, 28, 0.34) 0, rgba(82, 58, 28, 0.14) 44%, rgba(82, 58, 28, 0) 100%),
+    radial-gradient(circle 34px at 100% 100%, rgba(255, 252, 244, 0.26) 0, rgba(255, 252, 244, 0) 100%);
+  background-size: 100% 100%;
+  background-position: 0 0;
+}
+
+/* --- Photos (image + capture): tanned mount, fold seam, scuffed corners --- */
+.cf-card--image,
+.cf-card--capture {
+  --cf-crease: linear-gradient(
+    179deg,
+    rgba(0, 0, 0, 0) calc(40% - 6px),
+    rgba(92, 66, 30, 0.1) calc(40% - 1.5px),
+    rgba(255, 252, 244, 0.5) 40%,
+    rgba(92, 66, 30, 0.2) calc(40% + 1.5px),
+    rgba(0, 0, 0, 0) calc(40% + 8px)
+  );
+}
+.cf-card--image[data-wear='1'],
+.cf-card--capture[data-wear='1'] {
+  --cf-crease: linear-gradient(
+    150deg,
+    rgba(0, 0, 0, 0) calc(54% - 6px),
+    rgba(92, 66, 30, 0.1) calc(54% - 1.5px),
+    rgba(255, 252, 244, 0.45) 54%,
+    rgba(92, 66, 30, 0.2) calc(54% + 1.5px),
+    rgba(0, 0, 0, 0) calc(54% + 8px)
+  );
+}
+.cf-card--image[data-wear='2'],
+.cf-card--capture[data-wear='2'] {
+  --cf-crease: linear-gradient(
+    92deg,
+    rgba(0, 0, 0, 0) calc(76% - 6px),
+    rgba(92, 66, 30, 0.1) calc(76% - 1.5px),
+    rgba(255, 252, 244, 0.45) 76%,
+    rgba(92, 66, 30, 0.2) calc(76% + 1.5px),
+    rgba(0, 0, 0, 0) calc(76% + 8px)
+  );
+}
+.cf-card--image[data-wear='3'],
+.cf-card--capture[data-wear='3'] {
+  --cf-crease: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 0) calc(68% - 6px),
+    rgba(92, 66, 30, 0.1) calc(68% - 1.5px),
+    rgba(255, 252, 244, 0.45) 68%,
+    rgba(92, 66, 30, 0.2) calc(68% + 1.5px),
+    rgba(0, 0, 0, 0) calc(68% + 8px)
+  );
+}
+.cf-card--image::before,
+.cf-card--capture::before {
+  opacity: 0.52;
+  background-image: radial-gradient(circle at 90% 8%, rgba(118, 80, 32, 0.44) 0, rgba(118, 80, 32, 0) 5%),
+    radial-gradient(circle at 6% 42%, rgba(118, 80, 32, 0.34) 0, rgba(118, 80, 32, 0) 6%),
+    radial-gradient(circle at 84% 94%, rgba(118, 80, 32, 0.32) 0, rgba(118, 80, 32, 0) 5%),
+    var(--cf-wear-noise);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 150px 150px;
+  background-position: 0 0;
+}
+/* Photo mount edge wear, styled after the reference card: an exposed pale
+   cream paper rim around the whole outline (the card stock showing at the
+   cut edge), soft grime halos rubbed into the corners, a folded bottom-left
+   corner (pale crease highlight with a shadow line under it) and the raised
+   dog-ear at bottom-right. */
+.cf-card--image::after,
+.cf-card--capture::after {
+  background-image: var(--cf-crease),
+    linear-gradient(
+      225deg,
+      rgba(0, 0, 0, 0) 52%,
+      rgba(255, 251, 240, 0.36) 56%,
+      rgba(108, 80, 40, 0.28) 59.5%,
+      rgba(96, 72, 34, 0.08) 65%,
+      rgba(0, 0, 0, 0) 74%
+    ),
+    radial-gradient(125% 125% at 50% 50%, rgba(0, 0, 0, 0) 58%, rgba(88, 60, 26, 0.34) 100%),
+    radial-gradient(circle 30px at 0% 0%, rgba(70, 46, 18, 0.56) 0, rgba(70, 46, 18, 0.24) 42%, rgba(70, 46, 18, 0) 100%),
+    radial-gradient(circle 12px at 0% 0%, rgba(252, 244, 228, 0.9) 0, rgba(252, 244, 228, 0.3) 55%, rgba(252, 244, 228, 0) 100%),
+    radial-gradient(circle 24px at 100% 0%, rgba(70, 46, 18, 0.5) 0, rgba(70, 46, 18, 0.22) 44%, rgba(70, 46, 18, 0) 100%),
+    radial-gradient(circle 9px at 100% 0%, rgba(252, 244, 228, 0.84) 0, rgba(252, 244, 228, 0.28) 55%, rgba(252, 244, 228, 0) 100%),
+    radial-gradient(circle 26px at 0% 100%, rgba(70, 46, 18, 0.52) 0, rgba(70, 46, 18, 0.22) 44%, rgba(70, 46, 18, 0) 100%),
+    radial-gradient(circle 10px at 0% 100%, rgba(252, 244, 228, 0.84) 0, rgba(252, 244, 228, 0.28) 55%, rgba(252, 244, 228, 0) 100%),
+    linear-gradient(0deg, rgba(88, 62, 30, 0.3) 0, rgba(88, 62, 30, 0) 4px),
+    linear-gradient(180deg, rgba(104, 78, 44, 0.22) 0, rgba(104, 78, 44, 0) 2px),
+    linear-gradient(
+      135deg,
+      rgba(0, 0, 0, 0) 44%,
+      rgba(84, 62, 32, 0.36) 46%,
+      rgba(248, 240, 224, 0.96) 49%,
+      rgba(206, 190, 160, 0.96) 100%
+    );
+  background-size: 100% 100%, 86px 70px, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%,
+    100% 100%, 100% 4px, 100% 2px, 22px 22px;
+  background-position: 0 0, 0 100%, 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 0 0, 0 100%, 0 0, 100% 100%;
+  box-shadow: inset 0 0 0 3px rgba(236, 226, 164, 0.92), inset 0 0 0 4px rgba(104, 80, 36, 0.42),
+    inset 0 0 12px rgba(54, 36, 12, 0.3);
+}
+
+/* The print itself: aged-print wear that stays ON the picture without washing
+   it out. The wear works by DARKENING and warming the edges (tanned falloff,
+   corner scuff, thin contact line) plus a few small highlights (hairline
+   scratches, a corner light leak, a rubbed corner) confined to thin lines and
+   corners — so dark photos keep their contrast and readability. The old
+   recipe (22px milky inset shadow, 15-40% haze, wide light leak and the card's
+   white fold crease crossing the print) lifted mean brightness by ~40% and
+   flattened detail; those are gone. */
+.cf-img-wrap::after,
+.cf-cap-shot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background-image:
+    /* warm vignette: only the outer band falls off, the picture centre is untouched */
+    radial-gradient(
+      118% 118% at 50% 50%,
+      rgba(0, 0, 0, 0) 60%,
+      rgba(54, 33, 12, 0.26) 84%,
+      rgba(26, 14, 5, 0.55) 100%
+    ),
+    /* faded top-left corner: warm paper tone creeping in, corner-only */
+    radial-gradient(circle 28px at 0% 0%, rgba(255, 226, 176, 0.24) 0, rgba(255, 226, 176, 0) 100%),
+    /* small light leak in the opposite corner */
+    radial-gradient(circle 40px at 100% 100%, rgba(255, 184, 102, 0.18) 0, rgba(255, 184, 102, 0) 100%),
+    /* hairline scratches — thin enough not to veil anything */
+    linear-gradient(113deg, rgba(0, 0, 0, 0) 26.6%, rgba(255, 248, 232, 0.17) 26.72%, rgba(0, 0, 0, 0) 26.86%),
+    linear-gradient(116deg, rgba(0, 0, 0, 0) 61%, rgba(255, 248, 232, 0.12) 61.12%, rgba(0, 0, 0, 0) 61.3%),
+    linear-gradient(71deg, rgba(0, 0, 0, 0) 43.6%, rgba(255, 248, 232, 0.1) 43.72%, rgba(0, 0, 0, 0) 43.92%),
+    /* rubbed / scuffed bottom-left corner */
+    radial-gradient(circle 30px at 0% 100%, rgba(246, 234, 210, 0.24) 0, rgba(246, 234, 210, 0) 100%),
+    radial-gradient(circle 24px at 100% 0%, rgba(40, 24, 8, 0.34) 0, rgba(40, 24, 8, 0) 100%);
+  background-repeat: no-repeat;
+  box-shadow:
+    inset 0 0 0 1px rgba(20, 11, 4, 0.52),
+    /* print edge highlight: single thin line where the emulsion catches light */
+    inset 0 0 0 2.5px rgba(255, 244, 214, 0.13),
+    /* soft dark contact shadow (darkens, unlike the old pale haze) */
+    inset 0 0 9px rgba(18, 10, 4, 0.36);
+}
+
+/* The photo / screenshot sits ABOVE the card's mount wear (z 8): fold creases,
+   corner grime and scuffs weather the paper mount around it; the picture
+   carries its own wear (above) so it is never veiled by the mount's layers. */
+.cf-card--image .cf-img-wrap,
+.cf-card--capture .cf-cap-shot {
+  z-index: 9;
+}
+
+.cf-card-input {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  resize: none;
+  color: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  user-select: text;
+}
+.cf-card-input::placeholder {
+  color: currentColor;
+  opacity: 0.45;
+}
+
+.cf-input-title-sticky {
+  font-weight: 600;
+  font-size: 12px;
+  padding-bottom: 3px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.1);
+}
+.cf-input-sticky-body {
+  font-family: 'Patrick Hand', 'Segoe Print', cursive;
+  font-size: 15px;
+  line-height: 1.3;
+}
+
+.cf-tack {
+  position: absolute;
+  top: -10px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: radial-gradient(circle at 35% 32%, #e86b5f 0%, #b83227 52%, #6e1811 100%);
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.75), inset 0 1px 2px rgba(255, 255, 255, 0.45);
+  border: 1px solid rgba(0, 0, 0, 0.5);
+  cursor: crosshair;
+  z-index: 30;
+  touch-action: none;
+  transition: transform 0.2s var(--cf-spring), box-shadow 0.2s ease, background 0.2s ease;
+}
+
+.cf-tack::before {
+  content: '';
+  position: absolute;
+  inset: -12px;
+  border-radius: 999px;
+}
+
+.cf-tack::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  left: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.cf-tack:hover,
+.cf-tack.pin-active {
+  transform: translateX(-50%) scale(1.32);
+  box-shadow: 0 0 0 4px rgba(184, 50, 39, 0.35), 0 6px 12px rgba(0, 0, 0, 0.8);
+}
+
+.cf-tack.pin-target {
+  transform: translateX(-50%) scale(1.48);
+  background: radial-gradient(circle at 35% 32%, #ffe094 0%, #c59b49 60%, #7d5b1f 100%);
+  box-shadow: 0 0 0 7px rgba(197, 155, 73, 0.38), 0 8px 16px rgba(0, 0, 0, 0.85);
+}
+
+.cf-string-path {
+  fill: none;
+  stroke: #b83227;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  filter: drop-shadow(0 3px 3px rgba(0, 0, 0, 0.65));
+  cursor: pointer;
+  pointer-events: stroke;
+  transition: stroke 0.2s ease, stroke-width 0.2s ease;
+}
+.cf-string-path:hover {
+  stroke: #ff5b4f;
+  stroke-width: 3.4;
+}
+
+/* Hover emphasis from the Priority Hierarchy: the hovered row's threads glow
+   thicker while unrelated threads (and their hit targets) fade out. */
+.cf-string-path.is-emph {
+  stroke: #ff6a5e;
+  stroke-width: 3.4;
+  filter: drop-shadow(0 0 5px rgba(255, 91, 79, 0.55)) drop-shadow(0 3px 3px rgba(0, 0, 0, 0.7));
+}
+.cf-string-path.is-muted {
+  opacity: 0.2;
+}
+.cf-string-hit.is-muted {
+  pointer-events: none;
+}
+
+.cf-string-preview {
+  fill: none;
+  stroke: #e86b5f;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 6 5;
+  filter: drop-shadow(0 3px 4px rgba(0, 0, 0, 0.75));
+  pointer-events: none;
+}
+
+.cf-string-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 14;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+/* --- Card footer --- */
+.cf-card-footer {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(0, 0, 0, 0.1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cf-prio-select {
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  border: none;
+  border-radius: 4px;
+  padding: 2px 6px;
+  cursor: pointer;
+  outline: none;
+}
+.cf-prio-select option {
+  background: #f0e8da;
+  color: #1a1614;
+}
+
+.cf-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 24px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.7;
+  transition: background 0.15s, opacity 0.15s, color 0.15s;
+}
+.cf-icon-btn:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.12);
+}
+.cf-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.cf-icon-btn--danger {
+  opacity: 0.45;
+}
+.cf-icon-btn--danger:hover {
+  opacity: 1;
+  background: transparent;
+  color: #b83227;
+}
+
+/* --- Notepad --- */
+.cf-note-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.15);
+}
+.cf-note-head-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  color: #6e5a47;
+}
+.cf-note-title {
+  font-weight: 600;
+  font-size: 12px;
+  color: #1e1915 !important;
+}
+.cf-note-expand {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #5e4d3c;
+  cursor: pointer;
+}
+.cf-note-expand:hover {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.cf-note-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.1);
+  color: #5e4d3c;
+}
+.cf-note-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #5e4d3c;
+  cursor: pointer;
+}
+.cf-note-tool:hover {
+  background: rgba(0, 0, 0, 0.1);
+}
+.cf-note-wc {
+  margin-left: auto;
+  font-size: 9px;
+  font-weight: 500;
+  opacity: 0.6;
+  white-space: nowrap;
+}
+
+.cf-note-area {
+  font-size: 12px;
+  line-height: 22px;
+  border-radius: 4px;
+  padding: 2px 6px;
+  background-image: repeating-linear-gradient(
+    transparent,
+    transparent 21px,
+    rgba(94, 77, 60, 0.16) 22px
+  );
+  resize: vertical;
+  min-height: 60px;
+  color: #1e1915;
+}
+
+/* --- Link --- */
+.cf-link-title {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.cf-link-url {
+  font-size: 11px;
+  opacity: 0.75;
+  margin-bottom: 6px;
+}
+.cf-link-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  font-size: 10px;
+  text-decoration: underline;
+  color: #8ec5e8;
+  cursor: pointer;
+}
+.cf-link-open:hover:not(:disabled) {
+  color: #ffffff;
+}
+.cf-link-open:disabled {
+  opacity: 0.4;
+  cursor: default;
+  text-decoration: none;
+}
+
+/* --- Webpage --- */
+.cf-web-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+.cf-web-head-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  color: #b8a5e8;
+}
+.cf-web-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #ebe5f7 !important;
+}
+.cf-web-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+.cf-web-head-actions .cf-icon-btn {
+  color: rgba(232, 220, 200, 0.7);
+}
+.cf-web-head-actions .cf-icon-btn:hover {
+  color: #ffffff;
+}
+.cf-web-head-actions .cf-icon-btn.is-ext {
+  color: #b8a5e8;
+}
+.cf-web-url {
+  font-size: 10px;
+  opacity: 0.85;
+  margin-bottom: 8px;
+  background: rgba(0, 0, 0, 0.3);
+  border-radius: 4px;
+  padding: 4px 8px;
+}
+.cf-web-frame {
+  position: relative;
+  width: 100%;
+  height: 224px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #fff;
+  border: 1px solid rgba(0, 0, 0, 0.3);
+}
+.cf-web-frame iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+/* --- Image --- */
+.cf-img-wrap {
+  position: relative;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.2);
+  margin-bottom: 8px;
+  border: 1px solid rgba(0, 0, 0, 0.15);
+  height: 144px;
+}
+.cf-img-wrap img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.cf-img-fallback {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #5e4d3c;
+  background: linear-gradient(160deg, #d9cdb6, #c1b298);
+  text-align: center;
+  padding: 8px;
+}
+.cf-img-caption {
+  font-family: 'Caveat', 'Segoe Print', cursive;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.15;
+  color: #1c1815;
+}
+
+/* --- PDF --- */
+.cf-pdf-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.cf-pdf-icon {
+  color: #e07c72;
+  flex: 0 0 auto;
+}
+.cf-pdf-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #dce8d8 !important;
+}
+.cf-pdf-meta {
+  font-size: 10px;
+  opacity: 0.65;
+  margin-bottom: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-pdf-preview {
+  width: 100%;
+  height: 180px;
+  border: 1px solid rgba(0, 0, 0, 0.35);
+  border-radius: 4px;
+  background: #fff;
+  margin-bottom: 8px;
+  display: block;
+}
+.cf-pdf-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.cf-pdf-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(143, 176, 133, 0.35);
+  background: rgba(143, 176, 133, 0.12);
+  color: #c8e0c0;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background 0.15s;
+}
+.cf-pdf-btn:hover {
+  background: rgba(143, 176, 133, 0.28);
+}
+.cf-pdf-summary {
+  font-size: 11px;
+  line-height: 1.4;
+  opacity: 0.85;
+  color: #dce8d8;
+}
+
+/* --- Capture --- */
+.cf-cap-shot {
+  position: relative;
+  width: 100%;
+  height: 170px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #1b1714;
+  margin-bottom: 8px;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cf-cap-shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+  pointer-events: none;
+}
+.cf-cap-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  color: rgba(232, 220, 200, 0.55);
+  font-size: 11px;
+  padding: 8px;
+  text-align: center;
+}
+.cf-cap-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.cf-cap-url {
+  font-size: 10px;
+  color: #5e4d3c;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-cap-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.cf-cap-select {
+  font-family: inherit;
+  font-size: 10px;
+  padding: 2px 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(30, 25, 21, 0.25);
+  background: rgba(255, 255, 255, 0.35);
+  color: #1c1815;
+  outline: none;
+  cursor: pointer;
+  max-width: 100%;
+}
+.cf-cap-row .cf-icon-btn {
+  color: #3d2f24;
+}
+.cf-cap-row .cf-icon-btn:hover {
+  background: rgba(0, 0, 0, 0.1);
+}
+
+.cf-spin {
+  animation: cfSpin 0.9s linear infinite;
+}
+
+/* ---------- Priority / Hierarchy panel ---------- */
+.cf-hierarchy {
+  width: 320px;
+  flex: 0 0 320px;
+  display: flex;
+  flex-direction: column;
+  z-index: 30;
+  overflow: hidden;
+  background: rgba(23, 19, 17, 0.95);
+  backdrop-filter: blur(12px);
+  border-left: 1px solid rgba(232, 220, 200, 0.12);
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6);
+}
+
+.cf-hier-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid rgba(232, 220, 200, 0.1);
+  flex: 0 0 auto;
+}
+
+.cf-hier-headrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cf-hier-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--cf-sticky);
+}
+
+.cf-hier-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: rgba(232, 220, 200, 0.5);
+  cursor: pointer;
+}
+.cf-hier-close:hover {
+  color: var(--cf-cream);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* ---------- Priority Hierarchy: overview bar + legend ---------- */
+.cf-hier-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 8px;
+  padding: 1px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.4);
+  box-shadow: inset 0 0 0 1px rgba(232, 220, 200, 0.08);
+}
+
+.cf-hier-seg {
+  appearance: none;
+  flex: 1 1 0;
+  min-width: 6px;
+  height: 100%;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  cursor: pointer;
+  opacity: 0.78;
+  transition: opacity 0.15s ease, filter 0.15s ease;
+}
+.cf-hier-seg:hover {
+  opacity: 1;
+  filter: brightness(1.14);
+}
+.cf-hier-seg.is-active {
+  opacity: 1;
+  filter: brightness(1.18);
+  box-shadow: 0 0 0 1px rgba(255, 250, 232, 0.75);
+}
+.cf-hier-seg:focus-visible {
+  outline: 1px solid var(--cf-sticky);
+  outline-offset: 2px;
+}
+.cf-hier-seg--unassigned {
+  cursor: default;
+}
+.cf-hier-seg--unassigned:hover {
+  opacity: 0.78;
+  filter: none;
+}
+.cf-hier-seg--empty {
+  flex: 1 1 100%;
+  background: rgba(232, 220, 200, 0.08);
+  cursor: default;
+}
+
+.cf-hier-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1px 2px;
+  margin: 0 -5px;
+}
+
+.cf-hier-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: rgba(232, 220, 200, 0.62);
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: color 0.15s, background-color 0.15s;
+}
+.cf-hier-legend-item:hover {
+  color: var(--cf-cream);
+  background: rgba(255, 255, 255, 0.06);
+}
+.cf-hier-legend-item.is-active {
+  color: var(--cf-sticky);
+  background: rgba(197, 155, 73, 0.16);
+}
+.cf-hier-legend-item.is-zero {
+  opacity: 0.45;
+}
+.cf-hier-legend-item.is-static {
+  cursor: default;
+}
+.cf-hier-legend-item.is-static:hover {
+  color: rgba(232, 220, 200, 0.62);
+  background: transparent;
+}
+.cf-hier-legend-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 999px;
+}
+.cf-hier-legend-count {
+  color: rgba(232, 220, 200, 0.88);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+/* ---------- Priority Hierarchy: search + quick filter pills ---------- */
+.cf-hier-filters {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-bottom: 1px solid rgba(232, 220, 200, 0.1);
+}
+
+.cf-hier-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.cf-hier-search > svg {
+  position: absolute;
+  left: 8px;
+  color: rgba(232, 220, 200, 0.4);
+  pointer-events: none;
+}
+.cf-hier-search-input {
+  width: 100%;
+  height: 28px;
+  padding: 0 26px;
+  border: 1px solid rgba(232, 220, 200, 0.14);
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.32);
+  color: var(--cf-cream);
+  font-family: inherit;
+  font-size: 11px;
+  outline: none;
+  transition: border-color 0.15s;
+}
+.cf-hier-search-input::placeholder {
+  color: rgba(232, 220, 200, 0.35);
+}
+.cf-hier-search-input:focus {
+  border-color: var(--cf-brass);
+}
+.cf-hier-search-clear {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: rgba(232, 220, 200, 0.45);
+  cursor: pointer;
+}
+.cf-hier-search-clear:hover {
+  color: var(--cf-sticky);
+}
+
+.cf-hier-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid rgba(232, 220, 200, 0.14);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.25);
+  color: rgba(232, 220, 200, 0.68);
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+.cf-pill:hover {
+  color: var(--cf-cream);
+  border-color: rgba(232, 220, 200, 0.32);
+}
+.cf-pill.is-active {
+  background: rgba(197, 155, 73, 0.2);
+  border-color: rgba(197, 155, 73, 0.62);
+  color: var(--cf-sticky);
+}
+.cf-pill--unlinked {
+  margin-left: auto;
+}
+.cf-pill--unlinked.is-active {
+  background: rgba(184, 50, 39, 0.22);
+  border-color: rgba(184, 50, 39, 0.62);
+  color: #f1b3ac;
+}
+.cf-pill:focus-visible {
+  outline: 1px solid var(--cf-sticky);
+  outline-offset: 1px;
+}
+
+/* ---------- Priority Hierarchy: selected-card connections inspector ---------- */
+.cf-hier-inspector {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 42%;
+  overflow-y: auto;
+  padding: 10px 14px 12px 12px;
+  border-bottom: 1px solid rgba(232, 220, 200, 0.1);
+  background: linear-gradient(180deg, rgba(184, 50, 39, 0.11) 0%, rgba(184, 50, 39, 0.03) 100%);
+  box-shadow: inset 3px 0 0 var(--cf-crimson);
+  animation: cfFadeIn 0.18s ease both;
+}
+
+.cf-hier-insp-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cf-hier-insp-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cf-hier-overline {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(232, 220, 200, 0.42);
+}
+
+.cf-hier-insp-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--cf-sticky);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-hier-addlink {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid rgba(232, 220, 200, 0.22);
+  border-radius: 999px;
+  background: rgba(22, 18, 16, 0.7);
+  color: var(--cf-cream);
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.cf-hier-addlink:hover,
+.cf-hier-addlink[aria-expanded='true'] {
+  border-color: rgba(197, 155, 73, 0.7);
+  background: rgba(197, 155, 73, 0.18);
+  color: var(--cf-sticky);
+}
+
+.cf-hier-insp-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cf-hier-conn-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(232, 220, 200, 0.85);
+}
+.cf-hier-conn-title svg {
+  color: var(--cf-crimson);
+}
+.cf-hier-conn-title.is-empty {
+  color: rgba(232, 220, 200, 0.6);
+}
+.cf-hier-conn-title.is-empty svg {
+  opacity: 0.55;
+}
+
+.cf-hier-conn-hint {
+  margin: 0;
+  font-size: 10px;
+  font-style: italic;
+  color: rgba(232, 220, 200, 0.38);
+}
+
+.cf-conn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cf-conn-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 3px 3px 3px 7px;
+  border-radius: 7px;
+  background: rgba(184, 50, 39, 0.1);
+  border: 1px solid rgba(184, 50, 39, 0.24);
+  transition: background-color 0.15s, border-color 0.15s;
+}
+.cf-conn-row:hover {
+  background: rgba(184, 50, 39, 0.17);
+  border-color: rgba(184, 50, 39, 0.42);
+}
+
+.cf-conn-card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  color: #e8dcc8;
+  font-family: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: color 0.15s;
+}
+.cf-conn-card:hover {
+  color: var(--cf-sticky);
+}
+.cf-conn-card span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-conn-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 999px;
+}
+
+.cf-conn-snip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: rgba(232, 220, 200, 0.32);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.15s, background-color 0.15s;
+}
+.cf-conn-snip:hover {
+  color: #ff5b4f;
+  background: rgba(184, 50, 39, 0.24);
+}
+
+/* ---------- Priority Hierarchy: scrollable tier list ---------- */
+.cf-hier-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.cf-hier-empty {
+  margin: 28px 0 0;
+  text-align: center;
+  font-size: 11px;
+  font-style: italic;
+  color: rgba(232, 220, 200, 0.4);
+}
+
+.cf-hier-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  color: rgba(232, 220, 200, 0.5);
+}
+
+.cf-hier-clear {
+  padding: 2px 8px;
+  border: 1px solid rgba(232, 220, 200, 0.2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--cf-sticky);
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background-color 0.15s, border-color 0.15s;
+}
+.cf-hier-clear:hover {
+  background: rgba(197, 155, 73, 0.16);
+  border-color: rgba(197, 155, 73, 0.55);
+}
+
+.cf-hier-nomatch {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-top: 24px;
+  text-align: center;
+  font-size: 11px;
+  font-style: italic;
+  color: rgba(232, 220, 200, 0.45);
+}
+.cf-hier-nomatch p {
+  margin: 0;
+}
+
+.cf-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cf-tier-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgba(232, 220, 200, 0.72);
+}
+.cf-tier-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 999px;
+}
+
+.cf-tier-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cf-tier-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 8px 6px 7px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(232, 220, 200, 0.09);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.cf-tier-card:hover,
+.cf-tier-card.is-hover {
+  background: rgba(197, 155, 73, 0.1);
+  border-color: rgba(197, 155, 73, 0.4);
+}
+.cf-tier-card.is-selected {
+  background: rgba(197, 155, 73, 0.14);
+  border-color: rgba(197, 155, 73, 0.62);
+  box-shadow: inset 3px 0 0 var(--cf-sticky);
+}
+
+.cf-hier-prio {
+  flex: 0 0 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  cursor: pointer;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
+}
+.cf-hier-prio:hover,
+.cf-hier-prio[aria-expanded='true'] {
+  transform: scale(1.1);
+  filter: brightness(1.12);
+  box-shadow: 0 0 0 2px rgba(232, 220, 200, 0.35), 0 2px 5px rgba(0, 0, 0, 0.55);
+}
+.cf-hier-prio:focus-visible {
+  outline: 1px solid var(--cf-sticky);
+  outline-offset: 2px;
+}
+.cf-hier-prio svg {
+  opacity: 0.85;
+}
+
+.cf-tier-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cf-tier-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cf-tier-card-btn {
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--cf-cream);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 0.15s;
+}
+.cf-tier-card-btn:hover {
+  color: var(--cf-sticky);
+}
+
+.cf-tier-type {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(232, 220, 200, 0.55);
+  font-size: 8.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  white-space: nowrap;
+}
+
+.cf-tier-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cf-tier-snippet {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1.35;
+  color: rgba(232, 220, 200, 0.46);
+}
+.cf-tier-snippet.is-empty {
+  font-style: italic;
+  color: rgba(232, 220, 200, 0.28);
+}
+
+.cf-tier-links {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(184, 50, 39, 0.16);
+  border: 1px solid rgba(184, 50, 39, 0.32);
+  color: #e6a79f;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.cf-tier-links.is-unlinked {
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+  color: rgba(232, 220, 200, 0.3);
+  font-weight: 500;
+  font-style: italic;
+}
+
+/* ---------- Priority Hierarchy: floating dropdown menus ---------- */
+.cf-hier-menu {
+  position: absolute;
+  z-index: 80;
+  padding: 5px;
+  border-radius: 10px;
+  background: rgba(26, 21, 18, 0.97);
+  border: 1px solid rgba(197, 155, 73, 0.35);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(0, 0, 0, 0.5);
+  animation: cfModalPop 0.14s ease both;
+  transform-origin: top left;
+}
+
+.cf-hier-menu-title {
+  padding: 3px 7px 5px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(232, 220, 200, 0.42);
+}
+
+.cf-hier-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 268px;
+  overflow-y: auto;
+}
+
+.cf-hier-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #e8dcc8;
+  font-family: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+.cf-hier-menu-item:hover {
+  background: rgba(197, 155, 73, 0.16);
+  color: var(--cf-sticky);
+}
+.cf-hier-menu-item.is-active {
+  color: var(--cf-sticky);
+}
+.cf-hier-menu-item:focus-visible {
+  outline: 1px solid var(--cf-sticky);
+  outline-offset: -1px;
+}
+
+.cf-hier-menu-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 999px;
+}
+
+.cf-hier-menu-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-hier-menu-check {
+  flex: 0 0 auto;
+  display: inline-flex;
+  color: var(--cf-sticky);
+}
+
+.cf-hier-menu-type {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(232, 220, 200, 0.5);
+  font-size: 8.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.cf-hier-menu-empty {
+  margin: 0;
+  padding: 4px 8px 8px;
+  font-size: 10px;
+  font-style: italic;
+  color: rgba(232, 220, 200, 0.42);
+}
+
+/* ============================================================================
+   STICKERS (decorative — always underneath the evidence)
+   The layer never takes pointer events; only individual stickers and the
+   selected sticker's toolbar do.
+
+   The layer deliberately has NO z-index (z-index: auto => no stacking
+   context): its stickers (z auto) stay underneath every z-indexed sibling —
+   the hub stack (z 1) / brand + calendar (z 40) on the table, and strings
+   (z 10) / cards (z 20) inside `.cf-world` on a board, so stickers pan and
+   zoom with the world. The selected sticker's floating toolbar, however, is
+   a child of the same layer with z-index 30: it paints ABOVE the stack,
+   strings and cards (so it is always reachable) while still staying below
+   the hub chrome (brand/calendar 40, actions 50).
+   ========================================================================== */
+.cf-stickers {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.cf-sticker {
+  position: absolute;
+  transform-origin: center center;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  outline: none;
+  border-radius: 16px;
+  filter: drop-shadow(0 6px 8px rgba(0, 0, 0, 0.45)) drop-shadow(0 1px 1px rgba(0, 0, 0, 0.35));
+  transition: filter 0.15s ease;
+}
+
+.cf-sticker:hover {
+  filter: drop-shadow(0 9px 12px rgba(0, 0, 0, 0.55)) drop-shadow(0 1px 1px rgba(0, 0, 0, 0.35))
+    brightness(1.06);
+}
+
+.cf-sticker.is-selected {
+  outline: 2px dashed var(--cf-sticky);
+  outline-offset: 5px;
+  filter: drop-shadow(0 0 7px rgba(223, 211, 155, 0.55)) drop-shadow(0 8px 12px rgba(0, 0, 0, 0.55));
+}
+
+.cf-sticker:focus-visible {
+  outline: 2px solid var(--cf-cream);
+  outline-offset: 5px;
+}
+
+/* No z-index here on purpose: a dragged sticker must stay underneath the
+   evidence (it never pops on top of folders / cards while being moved). */
+.cf-sticker.is-dragging {
+  cursor: grabbing;
+  filter: drop-shadow(0 16px 20px rgba(0, 0, 0, 0.62)) drop-shadow(0 2px 2px rgba(0, 0, 0, 0.4));
+}
+
+.cf-sticker img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* Floating toolbar for the selected sticker (upright, sibling of the layer's
+   stickers so rotation never rotates the controls). */
+.cf-sticker-tools {
+  position: absolute;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: #2a221d;
+  border: 1px solid rgba(232, 220, 200, 0.22);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.6);
+  pointer-events: auto;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.cf-sticker-tool {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cf-cream);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.cf-sticker-tool:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+.cf-sticker-tool:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.cf-sticker-tool--danger:hover:not(:disabled) {
+  background: rgba(184, 50, 39, 0.4);
+  color: #ffd7d2;
+}
+.cf-sticker-tool:focus-visible {
+  outline: 1.5px solid var(--cf-sticky);
+  outline-offset: 1px;
+}
+
+/* Picker dialog */
+.cf-modal--stickers {
+  max-width: 480px;
+}
+
+.cf-sticker-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  margin: 4px 0 6px;
+  padding: 2px;
+  max-height: min(56vh, 430px);
+  overflow-y: auto;
+}
+
+.cf-sticker-pick {
+  aspect-ratio: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(232, 220, 200, 0.12);
+  background: rgba(0, 0, 0, 0.28);
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, transform 0.15s;
+}
+.cf-sticker-pick img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+  filter: drop-shadow(0 3px 4px rgba(0, 0, 0, 0.45));
+}
+.cf-sticker-pick:hover:not(:disabled) {
+  background: rgba(197, 155, 73, 0.14);
+  border-color: rgba(197, 155, 73, 0.6);
+  transform: translateY(-2px);
+}
+.cf-sticker-pick:active:not(:disabled) {
+  transform: translateY(0) scale(0.96);
+}
+.cf-sticker-pick:focus-visible {
+  outline: 2px solid var(--cf-sticky);
+  outline-offset: 1px;
+}
+.cf-sticker-pick:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.cf-sticker-limit {
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(197, 155, 73, 0.14);
+  border: 1px solid rgba(197, 155, 73, 0.4);
+  color: var(--cf-sticky);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.cf-sticker-credit {
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  font-size: 11px;
+  color: rgba(232, 220, 200, 0.55);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.cf-sticker-credit:hover {
+  color: var(--cf-sticky);
+}
+.cf-sticker-credit:focus-visible {
+  outline: 1.5px solid var(--cf-sticky);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+@media (max-width: 520px) {
+  .cf-sticker-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* ============================================================================
+   MODALS (shared between hub and board; rendered inline inside .cf-root so
+   they stay scoped to this view, with position: fixed like the prototype)
+   ========================================================================== */
+.cf-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(4px);
+}
+
+.cf-modal {
+  width: 100%;
+  max-width: 384px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  border-radius: 16px;
+  background: #221c18;
+  border: 1px solid rgba(232, 220, 200, 0.18);
+  padding: 20px;
+  color: var(--cf-cream);
+  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.8);
+  animation: cfModalPop 0.28s var(--cf-spring) both;
+}
+
+.cf-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--cf-sticky);
+}
+.cf-modal-title svg {
+  flex: 0 0 auto;
+}
+
+.cf-field-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: rgba(232, 220, 200, 0.65);
+}
+
+.cf-field {
+  display: block;
+  width: 100%;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.4);
+  border: 1px solid rgba(232, 220, 200, 0.2);
+  color: var(--cf-cream);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+  transition: border-color 0.15s;
+}
+.cf-field::placeholder {
+  color: rgba(232, 220, 200, 0.35);
+}
+.cf-field:focus {
+  border-color: var(--cf-brass);
+}
+.cf-field--name {
+  font-size: 14px;
+  text-transform: uppercase;
+}
+.cf-field--mb-sm {
+  margin-bottom: 6px;
+}
+
+.cf-field-hint {
+  margin: -4px 0 12px;
+  font-size: 10px;
+  line-height: 1.45;
+  color: rgba(232, 220, 200, 0.45);
+}
+
+.cf-swirl {
+  text-align: center;
+  font-size: 11px;
+  color: rgba(232, 220, 200, 0.4);
+  margin: 8px 0;
+}
+
+.cf-color-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.cf-color-head .cf-field-label {
+  margin-bottom: 0;
+}
+.cf-color-current {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(232, 220, 200, 0.55);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cf-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.cf-swatch {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.15);
+  cursor: pointer;
+  transition: transform 0.15s, border-color 0.15s;
+  padding: 0;
+}
+.cf-swatch.is-selected {
+  border-color: var(--cf-sticky);
+  transform: scale(1.1);
+}
+
+.cf-upload {
+  display: block;
+  width: 100%;
+  text-align: center;
+  cursor: pointer;
+  border-radius: 8px;
+  border: 1px dashed rgba(232, 220, 200, 0.3);
+  padding: 12px 10px;
+  font-size: 12px;
+  color: rgba(232, 220, 200, 0.75);
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.cf-upload:hover {
+  border-color: var(--cf-brass);
+  color: var(--cf-cream);
+  background: rgba(197, 155, 73, 0.08);
+}
+.cf-upload:focus-within {
+  border-color: var(--cf-brass);
+}
+.cf-upload input {
+  display: none;
+}
+.cf-upload-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.cf-upload-inner svg {
+  color: var(--cf-brass);
+}
+
+.cf-modal-error {
+  margin: 0 0 10px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(184, 50, 39, 0.2);
+  border: 1px solid rgba(184, 50, 39, 0.45);
+  color: #f3b6b0;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.cf-modal-note {
+  margin: 0 0 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: rgba(232, 220, 200, 0.55);
+}
+
+.cf-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(232, 220, 200, 0.1);
+}
+.cf-modal-foot--split {
+  justify-content: space-between;
+}
+
+.cf-modal-foot-right {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.cf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 14px;
+  border-radius: 8px;
+  border: none;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, opacity 0.15s;
+  white-space: nowrap;
+}
+.cf-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.cf-btn--ghost {
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(232, 220, 200, 0.8);
+}
+.cf-btn--ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.1);
+}
+.cf-btn--brass {
+  background: var(--cf-brass);
+  color: #1a1614;
+  font-weight: 600;
+}
+.cf-btn--brass:hover:not(:disabled) {
+  background: #d8af5b;
+}
+.cf-btn--rust {
+  background: #733e29;
+  color: #f5dfd6;
+  font-weight: 500;
+}
+.cf-btn--rust:hover:not(:disabled) {
+  background: #8e4e35;
+}
+.cf-btn--violet {
+  background: #5b4c7a;
+  color: #ede7fa;
+  font-weight: 500;
+}
+.cf-btn--violet:hover:not(:disabled) {
+  background: #6e5d92;
+}
+.cf-btn--olive {
+  background: #3f4d3b;
+  color: #e8dcc8;
+  font-weight: 500;
+}
+.cf-btn--olive:hover:not(:disabled) {
+  background: #4e5f49;
+}
+.cf-btn--red {
+  background: var(--cf-crimson);
+  color: #fff3f0;
+  font-weight: 600;
+}
+.cf-btn--red:hover:not(:disabled) {
+  background: #cf4033;
+}
+.cf-btn--danger-text {
+  padding-left: 10px;
+  padding-right: 10px;
+  background: transparent;
+  color: #f08b82;
+}
+.cf-btn--danger-text:hover:not(:disabled) {
+  background: rgba(184, 50, 39, 0.2);
+}
+
+.cf-event-form {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.cf-event-form .cf-field {
+  flex: 1 1 auto;
+  margin-bottom: 0;
+  padding: 6px 12px;
+}
+
+.cf-event-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 132px;
+  overflow-y: auto;
+  margin-bottom: 12px;
+}
+
+.cf-modal-section {
+  border-top: 1px solid rgba(232, 220, 200, 0.1);
+  padding-top: 12px;
+}
+
+/* ---------- Notice toast ---------- */
+.cf-notice {
+  position: absolute;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 95;
+  max-width: min(92%, 520px);
+  padding: 9px 16px;
+  border-radius: 10px;
+  background: rgba(24, 20, 17, 0.96);
+  border: 1px solid rgba(197, 155, 73, 0.45);
+  color: var(--cf-cream);
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 18px 36px rgba(0, 0, 0, 0.7);
+  animation: cfModalPop 0.25s var(--cf-spring) both;
+  text-align: center;
+}
+.cf-notice.is-error {
+  border-color: rgba(184, 50, 39, 0.7);
+  color: #f7c4be;
+}
+
+/* ---------- Animations ---------- */
+@keyframes cfFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes cfModalPop {
+  from {
+    opacity: 0;
+    transform: scale(0.92) translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes cfSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes cfFlash {
+  0%,
+  55% {
+    box-shadow: 0 0 0 3px #dfd39b, 0 22px 44px rgba(0, 0, 0, 0.85);
+  }
+  100% {
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.62), 0 2px 6px rgba(0, 0, 0, 0.45);
+  }
+}
+
+/* Torn notepads have no rectangular box-shadow (see .cf-card--note), so the
+   search-locate flash pulses a glow on the drop-shadow filter instead. */
+@keyframes cfFlashNote {
+  0%,
+  55% {
+    filter: drop-shadow(0 0 3px #dfd39b) drop-shadow(0 0 10px #dfd39b) drop-shadow(0 14px 22px rgba(0, 0, 0, 0.8));
+  }
+  100% {
+    filter: drop-shadow(0 10px 14px rgba(0, 0, 0, 0.62)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.5));
+  }
+}
+
+/* ============================================================================
+   RESPONSIVE
+   ========================================================================== */
+@media (max-width: 1040px) {
+  .cf-cal {
+    display: none;
+  }
+  .cf-home-btn--mobile-cal {
+    display: inline-flex;
+  }
+  .cf-brand {
+    max-width: 60%;
+  }
+}
+
+@media (max-width: 1100px) {
+  .cf-hierarchy {
+    width: 280px;
+    flex-basis: 280px;
+  }
+  .cf-board-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 940px) {
+  .cf-main {
+    position: relative;
+  }
+  .cf-hierarchy {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(320px, 88%);
+    z-index: 45;
+  }
+  .cf-search-input {
+    width: 150px;
+  }
+}
+
+@media (max-width: 700px) {
+  .cf-brand {
+    top: 12px;
+    left: 12px;
+    max-width: 70%;
+  }
+  .cf-stack-wrap {
+    padding-top: 24px;
+  }
+  .cf-folder-stack {
+    width: 100%;
+  }
+  .cf-folder-body {
+    height: 300px;
+    padding: 16px;
+  }
+  .cf-cal {
+    top: 8px;
+    right: 8px;
+  }
+  .cf-zoom-reset {
+    display: none;
+  }
+  .cf-header {
+    padding: 8px 10px;
+  }
+  .cf-search-input {
+    width: 130px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cf-home,
+  .cf-board,
+  .cf-modal,
+  .cf-notice,
+  .cf-card.is-flash,
+  .cf-spin {
+    animation: none;
+  }
+  .cf-folder-item,
+  .cf-folder-stack {
+    transition: none;
+  }
+}

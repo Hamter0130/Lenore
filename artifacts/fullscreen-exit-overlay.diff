@@ -1,0 +1,822 @@
+diff --git a/package.json b/package.json
+index 4571d43..07fb014 100644
+--- a/package.json
++++ b/package.json
+@@ -10,7 +10,7 @@
+     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
+     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
+     "typecheck": "npm run typecheck:node && npm run typecheck:web",
+-    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs",
++    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs tests/fullscreen-exit-overlay.test.mjs",
+     "package": "electron-vite build && electron-builder --win"
+   },
+   "dependencies": {
+diff --git a/src/main/browserEngine.ts b/src/main/browserEngine.ts
+index fe49e5a..109b50f 100644
+--- a/src/main/browserEngine.ts
++++ b/src/main/browserEngine.ts
+@@ -127,6 +127,11 @@ import { normalizeWebsiteTheme, websiteThemeCss, websiteThemeToSource } from './
+ import { HOME_URL, isHomeUrl } from '../shared/internalPages'
+ import { shortcutActionFor } from '../shared/shortcuts'
+ import { TAB_SPLIT_DWELL_MS, tabSplitDropZone } from '../shared/tabDragSplit'
++import {
++  FULLSCREEN_EXIT_POLL_MS,
++  fullscreenExitButtonRect,
++  nextFullscreenExitVisible
++} from '../shared/fullscreenExitOverlay'
+ import { buildCertInterstitialDataUrl } from './certInterstitial'
+ import { buildLoadErrorDataUrl } from './loadErrorPage'
+ import { normalizeUrlInput } from '../shared/urlInput'
+@@ -611,6 +616,16 @@ export class BrowserEngine {
+   private tabGroupMenuSeq = 0
+   private tabGroupMenuLoaded = false
+   private tabGroupMenuVisible = false
++  /**
++   * Chrome-style "Exit full screen" affordance for HTML-fullscreen pages
++   * (HTML5 video, YouTube, ...): a small transparent overlay view pinned
++   * top-centre above the fullscreen page view. It only exists while a tab is
++   * in HTML fullscreen and is revealed only while the pointer is inside the
++   * top hover band, polled from main so it never blocks the video itself.
++   */
++  private fullscreenExitView: WebContentsView | null = null
++  private fullscreenExitVisible = false
++  private fullscreenExitTimer: NodeJS.Timeout | null = null
+   /**
+    * Docked Futuristic rail flyout (hover tooltip / footer popover). In docked
+    * mode the page view covers the shell DOM to the right of the rail, so the
+@@ -1111,6 +1126,7 @@ export class BrowserEngine {
+     this.closeFindBar(false)
+     this.closeTabGroupMenu(false)
+     this.destroyTabGroupMenuView()
++    this.teardownFullscreenExitOverlay()
+     this.certInterstitials.clear()
+     this.certAllowedHosts.clear()
+     this.certHistoryCleanup.clear()
+@@ -3306,6 +3322,10 @@ export class BrowserEngine {
+     ) {
+       this.tabGroupMenuView.webContents.send('lenore:snapshot', snapshot)
+     }
++    // The fullscreen exit overlay follows the journal-skin setting while shown.
++    if (this.fullscreenExitView && !this.fullscreenExitView.webContents.isDestroyed()) {
++      this.fullscreenExitView.webContents.send('lenore:snapshot', snapshot)
++    }
+     // Keep the coalesced derived payloads in step with structural changes (tab
+     // switch, sleep/wake, rule changes) without baking them into the snapshot.
+     this.broadcastStats()
+@@ -3374,6 +3394,7 @@ export class BrowserEngine {
+     send(this.downloadsPopupView?.webContents)
+     send(this.findBarView?.webContents)
+     send(this.tabGroupMenuView?.webContents)
++    send(this.fullscreenExitView?.webContents)
+     for (const entry of this.lenoreMiniWindows.values()) {
+       if (entry.win && !entry.win.isDestroyed()) send(entry.win.webContents)
+     }
+@@ -3988,6 +4009,8 @@ export class BrowserEngine {
+       }
+       this.peekView.setBounds({ x: 0, y: 0, width, height })
+       this.peekView.setVisible(true)
++      // Peek fullscreen has no exit affordance; any tab-fullscreen overlay goes.
++      this.syncFullscreenExitOverlay(false)
+       this.syncFloatingSidebar()
+       this.syncDockedSidebarFlyout()
+       return
+@@ -4007,6 +4030,8 @@ export class BrowserEngine {
+           }
+         }
+         this.peekView?.setVisible(false)
++        // Attach / raise the top-centre exit button above the fullscreen page.
++        this.syncFullscreenExitOverlay(true)
+         this.syncFloatingSidebar()
+         this.syncDockedSidebarFlyout()
+         return
+@@ -4096,6 +4121,7 @@ export class BrowserEngine {
+         this.layoutFindBar()
+       }
+     }
++    this.syncFullscreenExitOverlay(false)
+     this.syncFloatingSidebar()
+     this.syncDockedSidebarFlyout()
+     this.raiseExtensionsMenu()
+@@ -4187,11 +4213,14 @@ export class BrowserEngine {
+   }
+ 
+   /**
+-   * Escape from the page or the shell. When a video is fullscreen we exit it
+-   * explicitly so the player cannot swallow the key and strand the user in an
+-   * OS-fullscreen window with the chrome viewport still letterboxed.
++   * Exits HTML fullscreen: asks the page to leave fullscreen, flips the window
++   * back and restores the shell layout (which also tears down the fullscreen
++   * exit overlay). Shared by the Escape shortcut and the top-centre exit
++   * button, which reaches this through the existing overlay-to-main relay
++   * (`lenore:floating-sidebar-action` -> EXIT_FULLSCREEN_ACTION). Returns true
++   * when a fullscreen page was actually exited.
+    */
+-  handleEscape(): void {
++  exitHtmlFullscreen(): boolean {
+     if (this.htmlFullscreenTabId) {
+       const entry = this.views.get(this.htmlFullscreenTabId)
+       if (entry && !entry.view.webContents.isDestroyed()) {
+@@ -4200,7 +4229,7 @@ export class BrowserEngine {
+           .catch(() => {})
+       }
+       this.leaveHtmlFullscreen()
+-      return
++      return true
+     }
+     if (this.peekHtmlFullscreen) {
+       this.peekHtmlFullscreen = false
+@@ -4213,8 +4242,18 @@ export class BrowserEngine {
+         this.mainWin.setFullScreen(false)
+       }
+       this.syncVisibleViews()
+-      return
++      return true
+     }
++    return false
++  }
++
++  /**
++   * Escape from the page or the shell. When a video is fullscreen we exit it
++   * explicitly so the player cannot swallow the key and strand the user in an
++   * OS-fullscreen window with the chrome viewport still letterboxed.
++   */
++  handleEscape(): void {
++    if (this.exitHtmlFullscreen()) return
+     if (this.findBarOpen) {
+       this.closeFindBar()
+       return
+@@ -5785,6 +5824,215 @@ export class BrowserEngine {
+     }
+   }
+ 
++  // ---------------------------------------------------------------------------
++  // HTML-fullscreen "Exit full screen" overlay (top-centre, hover-to-reveal)
++  // ---------------------------------------------------------------------------
++
++  /**
++   * Creates the tiny transparent overlay view that hosts the exit button.
++   * It only lives while a tab is in HTML fullscreen and is destroyed on exit,
++   * so no renderer process lingers after playback.
++   */
++  private ensureFullscreenExitView(): WebContentsView | null {
++    if (!this.mainWin || this.mainWin.isDestroyed()) return null
++    if (this.fullscreenExitView && !this.fullscreenExitView.webContents.isDestroyed()) {
++      return this.fullscreenExitView
++    }
++    const view = new WebContentsView({
++      webPreferences: {
++        session: session.fromPartition('lenore-fullscreen-exit'),
++        preload: this.overlayPreloadPath,
++        contextIsolation: true,
++        nodeIntegration: false,
++        sandbox: true,
++        transparent: true,
++        spellcheck: false,
++        backgroundThrottling: false
++      }
++    })
++    view.setBackgroundColor('#00000000')
++    view.setVisible(false)
++    this.fullscreenExitView = view
++    this.fullscreenExitVisible = false
++
++    const wc = view.webContents
++    // SEC-01 Phase 2: fullscreen-exit overlay view — overlay bridge only,
++    // renderer-only navigation.
++    hardenPrivilegedWebContents(wc, { role: 'overlay', isAllowedUrl: this.isTrustedRendererUrl })
++    wc.setWindowOpenHandler(() => ({ action: 'deny' }))
++    wc.on('before-input-event', (event, input) => {
++      if (input.type !== 'keyDown') return
++      if (input.key === 'Escape' || input.key === 'Enter' || input.key === ' ') {
++        event.preventDefault()
++        this.exitHtmlFullscreen()
++      }
++    })
++    wc.on('did-finish-load', () => {
++      if (this.fullscreenExitView !== view) return
++      this.sendThemeTokensTo(wc)
++      if (this.fullscreenExitVisible) this.positionFullscreenExitView()
++      // Loading the overlay must not keep keyboard focus away from the page.
++      this.restoreFullscreenPageFocus()
++    })
++    wc.on('did-fail-load', () => {
++      if (this.fullscreenExitView === view) this.teardownFullscreenExitOverlay()
++    })
++    wc.on('render-process-gone', () => {
++      if (this.fullscreenExitView !== view) return
++      this.fullscreenExitView = null
++      this.fullscreenExitVisible = false
++      if (this.fullscreenExitTimer) {
++        clearInterval(this.fullscreenExitTimer)
++        this.fullscreenExitTimer = null
++      }
++      try {
++        view.setVisible(false)
++      } catch {
++        // window tearing down
++      }
++    })
++    if (this.rendererUrl) {
++      void wc.loadURL(`${this.rendererUrl}?mode=fullscreen-exit`).catch(() => {
++        if (this.fullscreenExitView === view) this.teardownFullscreenExitOverlay()
++      })
++    } else {
++      void wc
++        .loadFile(this.rendererHtmlPath, { query: { mode: 'fullscreen-exit' } })
++        .catch(() => {
++          if (this.fullscreenExitView === view) this.teardownFullscreenExitOverlay()
++        })
++    }
++    return view
++  }
++
++  /**
++   * A newly attached or loaded overlay can grab keyboard focus from the page.
++   * Hand it straight back so Escape, Space and arrow keys keep controlling the
++   * fullscreen video. Only pulls focus when the overlay itself holds it, so the
++   * shell and other overlays are never disturbed.
++   */
++  private restoreFullscreenPageFocus(): void {
++    const view = this.fullscreenExitView
++    if (!view || view.webContents.isDestroyed() || !view.webContents.isFocused()) return
++    if (!this.htmlFullscreenTabId) return
++    const entry = this.views.get(this.htmlFullscreenTabId)
++    if (entry && !entry.view.webContents.isDestroyed()) entry.view.webContents.focus()
++  }
++
++  /** Sizes the button view to its top-centre slot inside the content area. */
++  private positionFullscreenExitView(): void {
++    const view = this.fullscreenExitView
++    if (!view || view.webContents.isDestroyed()) return
++    if (!this.mainWin || this.mainWin.isDestroyed()) return
++    const [width, height] = this.mainWin.getContentSize()
++    if (width <= 0 || height <= 0) return
++    const rect = fullscreenExitButtonRect(width, height)
++    view.setBounds({ x: rect.x, y: rect.y, width: rect.width, height: rect.height })
++  }
++
++  /** Shows / hides the transparent button view without detaching it. */
++  private setFullscreenExitShown(show: boolean): void {
++    const view = this.fullscreenExitView
++    if (!view || view.webContents.isDestroyed()) return
++    if (show === this.fullscreenExitVisible) return
++    this.fullscreenExitVisible = show
++    try {
++      if (!show) {
++        view.setVisible(false)
++        return
++      }
++      // A hidden view reports a 0x0 viewport: make it visible first and then
++      // apply the bounds so the renderer lays out at the right size.
++      view.setVisible(true)
++      this.positionFullscreenExitView()
++      // Revealing the pill on hover is passive: keyboard focus stays with the page.
++      this.restoreFullscreenPageFocus()
++    } catch {
++      // window tearing down
++    }
++  }
++
++  /**
++   * Syncs the overlay with the current fullscreen state. `active` is true only
++   * while a tab page is in HTML fullscreen (not Peek / Lenore Mini): the view
++   * is created, attached as the topmost child view above the page and polled
++   * against the OS cursor; otherwise it is torn down.
++   */
++  private syncFullscreenExitOverlay(active: boolean): void {
++    if (!active || !this.mainWin || this.mainWin.isDestroyed()) {
++      this.teardownFullscreenExitOverlay()
++      return
++    }
++    const view = this.ensureFullscreenExitView()
++    if (!view || view.webContents.isDestroyed()) return
++    // Re-add as the last child so it paints above the fullscreen page view.
++    try {
++      this.mainWin.contentView.addChildView(view)
++    } catch {
++      return
++    }
++    if (this.fullscreenExitVisible) this.positionFullscreenExitView()
++    if (!this.fullscreenExitTimer) {
++      this.fullscreenExitTimer = setInterval(
++        () => this.pollFullscreenExitOverlay(),
++        FULLSCREEN_EXIT_POLL_MS
++      )
++      this.fullscreenExitTimer.unref?.()
++    }
++    this.pollFullscreenExitOverlay()
++    // Attaching/creating the view can focus it; the fullscreen page keeps keys.
++    this.restoreFullscreenPageFocus()
++  }
++
++  /**
++   * Main-authoritative hover check: the pointer is read from the OS cursor and
++   * compared with the content area, so the overlay never has to cover the video
++   * to know when to reveal itself. Reveal inside the top band; hide once the
++   * pointer drops below the hysteresis band, leaves the window, or the window
++   * loses focus (clean hide on blur).
++   */
++  private pollFullscreenExitOverlay(): void {
++    if (!this.htmlFullscreenTabId || !this.mainWin || this.mainWin.isDestroyed()) {
++      this.teardownFullscreenExitOverlay()
++      return
++    }
++    const view = this.fullscreenExitView
++    if (!view || view.webContents.isDestroyed()) return
++    const [width, height] = this.mainWin.getContentSize()
++    let pointer: { x: number; y: number } | null = null
++    if (this.mainWin.isFocused()) {
++      const content = this.mainWin.getContentBounds()
++      const cursor = screen.getCursorScreenPoint()
++      pointer = { x: cursor.x - content.x, y: cursor.y - content.y }
++    }
++    const show = nextFullscreenExitVisible(this.fullscreenExitVisible, pointer, width, height)
++    this.setFullscreenExitShown(show)
++  }
++
++  /** Stops cursor polling and destroys the overlay view + its webContents. */
++  private teardownFullscreenExitOverlay(): void {
++    if (this.fullscreenExitTimer) {
++      clearInterval(this.fullscreenExitTimer)
++      this.fullscreenExitTimer = null
++    }
++    this.fullscreenExitVisible = false
++    const view = this.fullscreenExitView
++    this.fullscreenExitView = null
++    if (!view) return
++    if (this.mainWin && !this.mainWin.isDestroyed()) {
++      try {
++        this.mainWin.contentView.removeChildView(view)
++      } catch {
++        // already detached
++      }
++    }
++    try {
++      if (!view.webContents.isDestroyed()) view.webContents.close()
++    } catch {
++      // ignore
++    }
++  }
++
+   private ensureSidebarOverlayView(): WebContentsView | null {
+     if (!this.mainWin || this.mainWin.isDestroyed()) return null
+     if (this.sidebarOverlayView && !this.sidebarOverlayView.webContents.isDestroyed()) {
+diff --git a/src/main/index.ts b/src/main/index.ts
+index df6ae5d..2c21a76 100644
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -16,6 +16,7 @@ import { normalizeWebsiteTheme, websiteThemeToSource } from './websiteTheme'
+ import type { BrowserSettings, GlassPreviewVars, MediaToolName, ShieldSiteRule } from '../shared/types'
+ import { shortcutActionFor } from '../shared/shortcuts'
+ import { scopeSettingsPatch } from '../shared/settingsScope'
++import { EXIT_FULLSCREEN_ACTION } from '../shared/fullscreenExitOverlay'
+ 
+ // Serve the homepage wallpaper through a private, secure scheme so the
+ // sandboxed shell renderer can draw local images without file:// access.
+@@ -765,6 +766,13 @@ function registerIpc(eng: BrowserEngine): void {
+   on('lenore:floating-sidebar-action', (_e, payload) => {
+     if (!payload || typeof payload !== 'object') return
+     const action = typeof payload.action === 'string' ? payload.action : ''
++    // Fullscreen exit overlay button (top-centre pill): leave HTML fullscreen
++    // directly instead of relaying to the shell. Reuses this existing overlay
++    // channel so no new IPC channel / preload method is needed.
++    if (action === EXIT_FULLSCREEN_ACTION) {
++      eng.exitHtmlFullscreen()
++      return
++    }
+     eng.emitShellEvent('lenore:floating-action', {
+       action,
+       tab: typeof payload.tab === 'string' ? payload.tab : undefined
+diff --git a/src/renderer/src/App.tsx b/src/renderer/src/App.tsx
+index c290a5f..b114756 100644
+--- a/src/renderer/src/App.tsx
++++ b/src/renderer/src/App.tsx
+@@ -167,6 +167,7 @@ import { DownloadsPopover } from './components/DownloadsPopover'
+ import { DownloadsButton } from './components/DownloadsButton'
+ import { FindBar } from './components/FindBar'
+ import { TabGroupMenuView } from './components/TabGroupMenuView'
++import { FullscreenExitView } from './components/FullscreenExitView'
+ import { SPACE_ICON_CHOICES } from './components/SpaceEditPopover'
+ 
+ // Shared with the profile editor so New Space and Edit profile offer the same icons.
+@@ -209,6 +210,10 @@ export function App(): React.ReactElement {
+     return <TabGroupMenuView />
+   }
+ 
++  if (mode === 'fullscreen-exit') {
++    return <FullscreenExitView />
++  }
++
+   return <MainBrowserShell />
+ }
+ 
+diff --git a/src/renderer/src/components/FullscreenExitView.tsx b/src/renderer/src/components/FullscreenExitView.tsx
+new file mode 100644
+index 0000000..d3c4d83
+--- /dev/null
++++ b/src/renderer/src/components/FullscreenExitView.tsx
+@@ -0,0 +1,63 @@
++import React, { useCallback, useEffect } from 'react'
++import { Minimize2 } from 'lucide-react'
++import { EXIT_FULLSCREEN_ACTION } from '../../../shared/fullscreenExitOverlay'
++import { useJournalSkinSync } from '../uiSkin'
++
++/**
++ * Chrome-style "Exit full screen" affordance. Main paints this renderer in a
++ * small transparent WebContentsView pinned to the top-centre of the window
++ * while an HTML-fullscreen page (HTML5 video, YouTube, ...) is active and only
++ * makes the view visible while the pointer is in the top hover band (see
++ * syncFullscreenExitOverlay / pollFullscreenExitOverlay in browserEngine.ts).
++ *
++ * The click / keyboard exit travels through the existing overlay-to-main relay
++ * (`lenore:floating-sidebar-action` with EXIT_FULLSCREEN_ACTION), so no new
++ * IPC channel or preload method is required.
++ */
++export const FullscreenExitView: React.FC = () => {
++  // Notebook / Field Journal UI (experimental): this view holds no snapshot
++  // of its own, so follow the shared snapshot stream for the visual skin flag.
++  useJournalSkinSync()
++
++  const exitFullscreen = useCallback(() => {
++    window.lenore.floatingSidebarAction(EXIT_FULLSCREEN_ACTION)
++  }, [])
++
++  useEffect(() => {
++    // Keyboard fallback for when the overlay itself holds focus. Esc is also
++    // handled by main's before-input-event for this view and by handleEscape.
++    const onKeyDown = (event: KeyboardEvent): void => {
++      if (event.key === 'Escape') {
++        event.preventDefault()
++        exitFullscreen()
++      }
++    }
++    window.addEventListener('keydown', onKeyDown)
++    return () => window.removeEventListener('keydown', onKeyDown)
++  }, [exitFullscreen])
++
++  return (
++    <div className="lnr-fs-exit" data-fullscreen-exit>
++      <button
++        type="button"
++        className="lnr-fs-exit__btn"
++        data-fullscreen-exit-button
++        title="Exit full screen (Esc)"
++        aria-label="Exit full screen"
++        onClick={exitFullscreen}
++        onKeyDown={(event) => {
++          if (event.key === 'Escape') {
++            event.preventDefault()
++            event.stopPropagation()
++            exitFullscreen()
++          }
++        }}
++      >
++        <Minimize2 className="lnr-fs-exit__icon" aria-hidden="true" strokeWidth={2.4} />
++        <span className="lnr-fs-exit__label">Exit full screen</span>
++      </button>
++    </div>
++  )
++}
++
++export default FullscreenExitView
+diff --git a/src/renderer/src/index.css b/src/renderer/src/index.css
+index 35deb02..4907d30 100644
+--- a/src/renderer/src/index.css
++++ b/src/renderer/src/index.css
+@@ -10469,3 +10469,105 @@ select.lenore-field option {
+   }
+ }
+ 
++/* ===========================================================================
++   HTML-fullscreen "Exit full screen" affordance
++   ---------------------------------------------------------------------------
++   Chrome-style pill painted in its own tiny transparent WebContentsView pinned
++   to the top-centre of the window while a page is in HTML fullscreen (HTML5
++   video, YouTube, ...). Main only makes the view visible while the pointer is
++   in the top hover band, so these rules never cover the video during normal
++   playback. The selectors are self-contained and the journal variants only
++   recolour the pill, so no skin rule can hide or occlude it.
++   =========================================================================== */
++.lnr-fs-exit {
++  position: fixed;
++  inset: 0;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  margin: 0;
++  padding: 0;
++  background: transparent;
++  pointer-events: none;
++  z-index: 2147483647;
++}
++
++.lnr-fs-exit__btn {
++  pointer-events: auto;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  gap: 7px;
++  box-sizing: border-box;
++  width: 100%;
++  height: 100%;
++  margin: 0;
++  padding: 0 16px;
++  border: 1px solid rgba(255, 255, 255, 0.28);
++  border-radius: 999px;
++  background: rgba(16, 16, 20, 0.94);
++  color: #ffffff !important;
++  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
++  font-size: 12.5px;
++  font-weight: 600;
++  line-height: 1;
++  letter-spacing: 0.01em;
++  white-space: nowrap;
++  /* Inset only: the view is exactly the pill's rect, so an outer drop shadow
++     would be clipped into a visible dark rectangle around the button. */
++  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
++  cursor: pointer;
++  outline: none;
++  -webkit-app-region: no-drag;
++  transition: background-color 120ms ease, border-color 120ms ease;
++}
++
++.lnr-fs-exit__btn:hover {
++  background: #2a2a33;
++  border-color: rgba(255, 255, 255, 0.6);
++}
++
++.lnr-fs-exit__btn:focus-visible {
++  background: #2a2a33;
++  border-color: #ffffff;
++  box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.14);
++}
++
++.lnr-fs-exit__btn:active {
++  background: #3a3a45;
++}
++
++.lnr-fs-exit__icon {
++  width: 15px;
++  height: 15px;
++  flex: 0 0 auto;
++  color: inherit;
++}
++
++.lnr-fs-exit__label {
++  display: block;
++  color: inherit;
++  white-space: nowrap;
++}
++
++/* Notebook / Field Journal UI: parchment pill + espresso ink keeps the same
++   high contrast over the video while matching the journal palette. */
++[data-ui-skin='journal'] .lnr-fs-exit__btn {
++  background: var(--jn-paper-3, #fbf0d6);
++  border-color: var(--jn-outline, rgba(42, 24, 13, 0.78));
++  color: var(--jn-ink, #2a180d) !important;
++  font-family: var(--jn-sans, 'Nunito', 'Segoe UI', system-ui, sans-serif);
++  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
++}
++
++[data-ui-skin='journal'] .lnr-fs-exit__btn:hover,
++[data-ui-skin='journal'] .lnr-fs-exit__btn:focus-visible {
++  background: #fff7e3;
++  border-color: var(--jn-ink, #2a180d);
++  color: var(--jn-ink, #2a180d) !important;
++}
++
++[data-ui-skin='journal'] .lnr-fs-exit__btn:focus-visible {
++  box-shadow: inset 0 0 0 2px var(--jn-ink, #2a180d), inset 0 1px 0 rgba(255, 255, 255, 0.55);
++}
++
+diff --git a/src/shared/fullscreenExitOverlay.ts b/src/shared/fullscreenExitOverlay.ts
+new file mode 100644
+index 0000000..c9ed10a
+--- /dev/null
++++ b/src/shared/fullscreenExitOverlay.ts
+@@ -0,0 +1,77 @@
++/**
++ * Geometry and hover state for the Chrome-style "Exit full screen" affordance
++ * that main paints in a small transparent overlay view above an HTML-fullscreen
++ * page view (HTML5 video, YouTube, ...).
++ *
++ * Pure functions only: browserEngine.ts uses them for the native overlay view
++ * and tests/fullscreen-exit-overlay.test.mjs covers the state machine without
++ * Electron.
++ */
++
++export interface FullscreenExitPoint {
++  x: number
++  y: number
++}
++
++export interface FullscreenExitRect {
++  x: number
++  y: number
++  width: number
++  height: number
++}
++
++/** Pointer at or above this many px below the content top reveals the button. */
++export const FULLSCREEN_EXIT_TRIGGER_ZONE = 48
++/** Once revealed, the pointer must drop below this many px to hide it again. */
++export const FULLSCREEN_EXIT_HIDE_ZONE = 72
++export const FULLSCREEN_EXIT_BUTTON_WIDTH = 152
++export const FULLSCREEN_EXIT_BUTTON_HEIGHT = 38
++/** Gap between the content top and the button's top edge. */
++export const FULLSCREEN_EXIT_TOP_GAP = 8
++/** Cursor poll cadence while an HTML-fullscreen page is showing (ms). */
++export const FULLSCREEN_EXIT_POLL_MS = 40
++/**
++ * Action name sent through the existing overlay->main relay
++ * (`floatingSidebarAction` -> `lenore:floating-sidebar-action`) so the exit
++ * button needs no new IPC channel and no preload change.
++ */
++export const EXIT_FULLSCREEN_ACTION = 'exit-html-fullscreen'
++
++/**
++ * Bounds of the transparent overlay view that holds the exit button:
++ * top-centre of the content area, clamped so tiny windows never overflow.
++ */
++export function fullscreenExitButtonRect(
++  contentWidth: number,
++  contentHeight: number
++): FullscreenExitRect {
++  const cw = Math.max(0, Math.floor(Number.isFinite(contentWidth) ? contentWidth : 0))
++  const ch = Math.max(0, Math.floor(Number.isFinite(contentHeight) ? contentHeight : 0))
++  const width = Math.min(FULLSCREEN_EXIT_BUTTON_WIDTH, cw)
++  const height = Math.min(FULLSCREEN_EXIT_BUTTON_HEIGHT, ch)
++  const x = Math.max(0, Math.round((cw - width) / 2))
++  const y = Math.max(0, Math.min(FULLSCREEN_EXIT_TOP_GAP, ch - height))
++  return { x, y, width, height }
++}
++
++/**
++ * Hover state machine. `pointer` is the cursor relative to the content area
++ * (or null when the window is not focused). The trigger zone is the top band
++ * of the viewport; hysteresis between TRIGGER and HIDE stops flicker when the
++ * pointer rests just below the band. Leaving the window hides it immediately.
++ */
++export function nextFullscreenExitVisible(
++  prevVisible: boolean,
++  pointer: FullscreenExitPoint | null,
++  contentWidth: number,
++  contentHeight: number
++): boolean {
++  if (!pointer) return false
++  if (contentWidth <= 0 || contentHeight <= 0) return false
++  if (pointer.x < 0 || pointer.y < 0 || pointer.x >= contentWidth || pointer.y >= contentHeight) {
++    return false
++  }
++  if (pointer.y <= FULLSCREEN_EXIT_TRIGGER_ZONE) return true
++  if (pointer.y > FULLSCREEN_EXIT_HIDE_ZONE) return false
++  return prevVisible
++}
+diff --git a/tests/fullscreen-exit-overlay.test.mjs b/tests/fullscreen-exit-overlay.test.mjs
+new file mode 100644
+index 0000000..fc3ebd6
+--- /dev/null
++++ b/tests/fullscreen-exit-overlay.test.mjs
+@@ -0,0 +1,142 @@
++// HTML-fullscreen "Exit full screen" overlay: geometry + hover state machine
++// (shared pure helper used by browserEngine.ts for the top-centre overlay).
++// Covers: button placement, tiny-window clamping, top-band reveal with
++// hysteresis, and hide-on-unfocus / hide-on-leave.
++// Run with: npm run test:unit  (tests/fullscreen-exit-overlay.test.mjs)
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import {
++  EXIT_FULLSCREEN_ACTION,
++  FULLSCREEN_EXIT_BUTTON_HEIGHT,
++  FULLSCREEN_EXIT_BUTTON_WIDTH,
++  FULLSCREEN_EXIT_HIDE_ZONE,
++  FULLSCREEN_EXIT_POLL_MS,
++  FULLSCREEN_EXIT_TOP_GAP,
++  FULLSCREEN_EXIT_TRIGGER_ZONE,
++  fullscreenExitButtonRect,
++  nextFullscreenExitVisible
++} from '../src/shared/fullscreenExitOverlay.ts'
++
++// Typical fullscreen content areas.
++const HD = { w: 1920, h: 1080 }
++const LAPTOP = { w: 1366, h: 768 }
++
++test('constants keep the pill compact and inside the reveal band', () => {
++  assert.ok(FULLSCREEN_EXIT_BUTTON_WIDTH >= 120 && FULLSCREEN_EXIT_BUTTON_WIDTH <= 220)
++  assert.ok(FULLSCREEN_EXIT_BUTTON_HEIGHT >= 28 && FULLSCREEN_EXIT_BUTTON_HEIGHT <= 48)
++  assert.ok(FULLSCREEN_EXIT_TRIGGER_ZONE < FULLSCREEN_EXIT_HIDE_ZONE, 'hysteresis band exists')
++  // The whole button sits inside the top reveal band, so the pointer over the
++  // button always keeps it revealed.
++  assert.ok(FULLSCREEN_EXIT_TOP_GAP + FULLSCREEN_EXIT_BUTTON_HEIGHT <= FULLSCREEN_EXIT_TRIGGER_ZONE)
++  assert.ok(FULLSCREEN_EXIT_POLL_MS > 0 && FULLSCREEN_EXIT_POLL_MS <= 100)
++  assert.equal(typeof EXIT_FULLSCREEN_ACTION, 'string')
++  assert.ok(EXIT_FULLSCREEN_ACTION.length > 0)
++})
++
++test('button is anchored top-centre of the content area', () => {
++  for (const { w, h } of [HD, LAPTOP]) {
++    const r = fullscreenExitButtonRect(w, h)
++    assert.equal(r.width, FULLSCREEN_EXIT_BUTTON_WIDTH)
++    assert.equal(r.height, FULLSCREEN_EXIT_BUTTON_HEIGHT)
++    assert.equal(r.y, FULLSCREEN_EXIT_TOP_GAP)
++    // Horizontally centred (within half a pixel of rounding).
++    assert.ok(Math.abs(r.x + r.width / 2 - w / 2) <= 0.5, `centred in ${w}px: ${JSON.stringify(r)}`)
++    assert.ok(r.x >= 0 && r.x + r.width <= w)
++    assert.ok(r.y + r.height <= h)
++  }
++  assert.equal(fullscreenExitButtonRect(1920, 1080).x, (1920 - FULLSCREEN_EXIT_BUTTON_WIDTH) / 2)
++})
++
++test('odd widths still centre cleanly and stay in bounds', () => {
++  const r = fullscreenExitButtonRect(1601, 901)
++  assert.equal(r.x, Math.round((1601 - FULLSCREEN_EXIT_BUTTON_WIDTH) / 2))
++  // Half-pixel rounding may leave one spare pixel on one side, never overlap.
++  assert.ok(Math.abs(r.x - (1601 - r.x - r.width)) <= 1)
++  assert.ok(r.x >= 0 && r.x + r.width <= 1601)
++  assert.ok(Math.abs(r.x + r.width / 2 - 1601 / 2) <= 0.5)
++})
++
++test('tiny / degenerate windows clamp the button instead of overflowing', () => {
++  assert.deepEqual(fullscreenExitButtonRect(100, 30), { x: 0, y: 0, width: 100, height: 30 })
++  assert.deepEqual(fullscreenExitButtonRect(0, 0), { x: 0, y: 0, width: 0, height: 0 })
++  assert.deepEqual(fullscreenExitButtonRect(-50, -10), { x: 0, y: 0, width: 0, height: 0 })
++  assert.deepEqual(fullscreenExitButtonRect(Number.NaN, Number.NaN), {
++    x: 0,
++    y: 0,
++    width: 0,
++    height: 0
++  })
++  const small = fullscreenExitButtonRect(140, 20)
++  assert.equal(small.width, 140)
++  assert.equal(small.height, 20)
++  assert.equal(small.x, 0)
++  assert.equal(small.y, 0)
++})
++
++test('pointer in the top band reveals the button (even from hidden)', () => {
++  assert.equal(nextFullscreenExitVisible(false, { x: 960, y: 0 }, HD.w, HD.h), true)
++  assert.equal(nextFullscreenExitVisible(false, { x: 960, y: 1 }, HD.w, HD.h), true)
++  assert.equal(nextFullscreenExitVisible(false, { x: 960, y: FULLSCREEN_EXIT_TRIGGER_ZONE }, HD.w, HD.h), true)
++  // Band spans the full width, including both top corners.
++  assert.equal(nextFullscreenExitVisible(false, { x: 0, y: 10 }, HD.w, HD.h), true)
++  assert.equal(nextFullscreenExitVisible(false, { x: HD.w - 1, y: 10 }, HD.w, HD.h), true)
++  // Directly over the pill (top-centre).
++  const r = fullscreenExitButtonRect(HD.w, HD.h)
++  assert.equal(nextFullscreenExitVisible(false, { x: r.x + r.width / 2, y: r.y + r.height / 2 }, HD.w, HD.h), true)
++})
++
++test('pointer below the top band never reveals the button', () => {
++  assert.equal(nextFullscreenExitVisible(false, { x: 960, y: FULLSCREEN_EXIT_TRIGGER_ZONE + 1 }, HD.w, HD.h), false)
++  assert.equal(nextFullscreenExitVisible(false, { x: 960, y: FULLSCREEN_EXIT_HIDE_ZONE }, HD.w, HD.h), false)
++  assert.equal(nextFullscreenExitVisible(false, { x: 960, y: 400 }, HD.w, HD.h), false)
++  assert.equal(nextFullscreenExitVisible(false, { x: 960, y: HD.h - 1 }, HD.w, HD.h), false)
++})
++
++test('hysteresis: once revealed it stays through the band and hides past HIDE_ZONE', () => {
++  // Just below the trigger zone: stays as-is.
++  assert.equal(nextFullscreenExitVisible(true, { x: 700, y: FULLSCREEN_EXIT_TRIGGER_ZONE + 1 }, HD.w, HD.h), true)
++  assert.equal(nextFullscreenExitVisible(true, { x: 700, y: FULLSCREEN_EXIT_HIDE_ZONE }, HD.w, HD.h), true)
++  assert.equal(nextFullscreenExitVisible(true, { x: 700, y: FULLSCREEN_EXIT_HIDE_ZONE + 1 }, HD.w, HD.h), false)
++
++  // Walk the pointer down from the top band: reveal, hold, then hide.
++  let visible = false
++  const walk = [
++    [300, false],
++    [40, true],
++    [60, true],
++    [70, true],
++    [90, false],
++    [200, false]
++  ]
++  for (const [y, expected] of walk) {
++    visible = nextFullscreenExitVisible(visible, { x: 800, y }, HD.w, HD.h)
++    assert.equal(visible, expected, `y=${y}`)
++  }
++  // Re-entering the top band reveals it again.
++  assert.equal(nextFullscreenExitVisible(visible, { x: 800, y: 12 }, HD.w, HD.h), true)
++})
++
++test('leaving the window or losing focus hides the button immediately', () => {
++  // null = unfocused / no pointer sample.
++  assert.equal(nextFullscreenExitVisible(true, null, HD.w, HD.h), false)
++  assert.equal(nextFullscreenExitVisible(false, null, HD.w, HD.h), false)
++  // Outside the content area, even at a top-band y.
++  assert.equal(nextFullscreenExitVisible(true, { x: -1, y: 10 }, HD.w, HD.h), false)
++  assert.equal(nextFullscreenExitVisible(true, { x: HD.w, y: 10 }, HD.w, HD.h), false)
++  assert.equal(nextFullscreenExitVisible(true, { x: 960, y: -1 }, HD.w, HD.h), false)
++  assert.equal(nextFullscreenExitVisible(true, { x: 960, y: HD.h }, HD.w, HD.h), false)
++  // Degenerate content area.
++  assert.equal(nextFullscreenExitVisible(true, { x: 0, y: 0 }, 0, 0), false)
++})
++
++test('a fresh overlay starts hidden for every non-top pointer position', () => {
++  // Simulates the poll loop right after entering fullscreen: the cursor is
++  // mid-video, so the button stays tucked away until the pointer hits the top.
++  let visible = false
++  for (const y of [120, 480, 900, 60, 10]) {
++    visible = nextFullscreenExitVisible(visible, { x: 500, y }, LAPTOP.w, LAPTOP.h)
++  }
++  assert.equal(visible, true, 'revealed only when the pointer reaches the top band')
++  visible = nextFullscreenExitVisible(visible, null, LAPTOP.w, LAPTOP.h)
++  assert.equal(visible, false, 'window blur tucks it away')
++})

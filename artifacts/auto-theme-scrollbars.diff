@@ -1,0 +1,403 @@
+diff --git a/src/main/websiteTheme.ts b/src/main/websiteTheme.ts
+index 966757e..52f853d 100644
+--- a/src/main/websiteTheme.ts
++++ b/src/main/websiteTheme.ts
+@@ -24,3 +24,16 @@ export function websiteThemeCss(mode: WebsiteTheme): string {
+   return `:root { color-scheme: ${mode} !important; }`
+ }
+ 
++/**
++ * Base background for a page view (the compositor layer behind the page's own
++ * canvas). Chromium paints pages whose `color-scheme` is `normal` over this
++ * layer, and its default is white; forcing `auto` to follow a dark OS is done
++ * through `prefers-color-scheme`, never through a dark base, or pages that only
++ * rely on the UA canvas (e.g. JetStream 3.0, whose body only has a transparent
++ * cloud image) would render dark/black. Only a forced Dark appearance gets a
++ * dark base, matching the `#121212` canvas Chromium paints for
++ * `color-scheme: dark`.
++ */
++export function websiteViewBackground(mode: WebsiteTheme): string {
++  return normalizeWebsiteTheme(mode) === 'dark' ? '#121212' : '#ffffff'
++}
+diff --git a/src/main/browserEngine.ts b/src/main/browserEngine.ts
+index b81f06a..f8eb1e4 100644
+--- a/src/main/browserEngine.ts
++++ b/src/main/browserEngine.ts
+@@ -123,7 +123,12 @@ import { permissionManager, type SitePermissionAction, type SitePermissionId } f
+ import { attachPageContextMenu } from './contextMenu'
+ import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
+ import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../shared/dns'
+-import { normalizeWebsiteTheme, websiteThemeCss, websiteThemeToSource } from './websiteTheme'
++import {
++  normalizeWebsiteTheme,
++  websiteThemeCss,
++  websiteThemeToSource,
++  websiteViewBackground
++} from './websiteTheme'
+ import { HOME_URL, isHomeUrl } from '../shared/internalPages'
+ import { shortcutActionFor } from '../shared/shortcuts'
+ import { TAB_SPLIT_DWELL_MS, tabSplitDropZone } from '../shared/tabDragSplit'
+@@ -4470,7 +4475,12 @@ export class BrowserEngine {
+         backgroundThrottling: true
+       }
+     })
+-    view.setBackgroundColor('#0f0f14')
++    // Light Chromium base unless the active Space forces Dark for websites
++    // (Auto follows prefers-color-scheme only; a dark base must never bleed
++    // through pages that rely on the UA canvas).
++    view.setBackgroundColor(
++      websiteViewBackground(normalizeWebsiteTheme(storeManager.get().settings.websiteTheme))
++    )
+ 
+     const wc = view.webContents
+     // SEC-01: sandboxed page view running the webview preload.
+@@ -11860,6 +11870,15 @@ export class BrowserEngine {
+       store.settings.websiteTheme = next
+       storeManager.scheduleSave()
+     }
++    // Keep each page view's compositor base in step with the forced mode:
++    // Light/Auto stay on Chromium's white base, only Dark goes dark.
++    const baseBackground = websiteViewBackground(next)
++    for (const entry of this.views.values()) {
++      if (!entry.view.webContents.isDestroyed()) {
++        entry.view.setBackgroundColor(baseBackground)
++      }
++      this.applyWebsiteThemeToWebContents(entry.view.webContents)
++    }
+     if (this.peekView && !this.peekView.webContents.isDestroyed()) {
+       this.applyWebsiteThemeToWebContents(this.peekView.webContents)
+     }
+diff --git a/src/main/shields.ts b/src/main/shields.ts
+index 39a23de..06710c7 100644
+--- a/src/main/shields.ts
++++ b/src/main/shields.ts
+@@ -8,6 +8,7 @@ import type {
+   ShieldTabState
+ } from '../shared/types'
+ import { stripTrackingParams } from '../shared/privacy'
++import { mergeEnableFeature } from '../shared/chromiumFlags'
+ import { storeManager } from './store'
+ 
+ // ---------------------------------------------------------------------------
+@@ -70,7 +71,12 @@ export function applyShieldLaunchSwitches(settings: BrowserSettings): void {
+   // the existing list: the relaunch bootstrap puts OverlayScrollbar there on
+   // the real command line and overwriting it would silently drop overlay
+   // scrollbars again (Electron 44+ reads that feature before the main script).
+-  app.commandLine.appendSwitch('enable-features', 'GlobalPrivacyControlForce')
++  const enabledFeatures = app.commandLine.getSwitchValue('enable-features')
++  const mergedFeatures = mergeEnableFeature(enabledFeatures, 'GlobalPrivacyControlForce')
++  if (mergedFeatures !== enabledFeatures) {
++    app.commandLine.appendSwitch('enable-features', mergedFeatures)
++  }
++
+   thirdPartyCookiesBlockedAtLaunch = settings.shieldsBlockThirdPartyCookies !== false
+   if (thirdPartyCookiesBlockedAtLaunch) {
+     app.commandLine.appendSwitch('test-third-party-cookie-phaseout')
+diff --git a/src/main/index.ts b/src/main/index.ts
+index 2c21a76..713177d 100644
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -17,6 +17,28 @@ import type { BrowserSettings, GlassPreviewVars, MediaToolName, ShieldSiteRule }
+ import { shortcutActionFor } from '../shared/shortcuts'
+ import { scopeSettingsPatch } from '../shared/settingsScope'
+ import { EXIT_FULLSCREEN_ACTION } from '../shared/fullscreenExitOverlay'
++import {
++  OVERLAY_SCROLLBAR_RELAUNCH_ENV,
++  overlayScrollbarRelaunchArgs
++} from '../shared/chromiumFlags'
++
++// Scrollbar parity with Chrome/Helium: the native `OverlayScrollbar` feature
++// (auto-hiding overlay scrollbars that follow the OS preference, zero layout
++// gutter) is read by Chromium before this script runs in Electron 44+, so
++// `app.commandLine.appendSwitch('enable-features', ...)` cannot enable it
++// (electron/electron#53350). Relaunch once with the switch merged onto the
++// real command line. Explicit `--enable-features=OverlayScrollbar:mode/...` or
++// `--disable-features=OverlayScrollbar` arguments are respected and skip this.
++// `app.exit(0)` terminates the process immediately, so nothing below runs in
++// the instance that requested the relaunch.
++if (!process.env[OVERLAY_SCROLLBAR_RELAUNCH_ENV]) {
++  const relaunchArgs = overlayScrollbarRelaunchArgs(process.argv.slice(1), process.platform)
++  if (relaunchArgs) {
++    process.env[OVERLAY_SCROLLBAR_RELAUNCH_ENV] = '1'
++    app.relaunch({ args: relaunchArgs })
++    app.exit(0)
++  }
++}
+ 
+ // Serve the homepage wallpaper through a private, secure scheme so the
+ // sandboxed shell renderer can draw local images without file:// access.
+diff --git a/package.json b/package.json
+index 402eecd..f4658c3 100644
+--- a/package.json
++++ b/package.json
+@@ -10,7 +10,7 @@
+     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
+     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
+     "typecheck": "npm run typecheck:node && npm run typecheck:web",
+-    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs tests/fullscreen-exit-overlay.test.mjs tests/edge-to-edge.test.mjs tests/workspace-session.test.mjs",
++    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs tests/fullscreen-exit-overlay.test.mjs tests/edge-to-edge.test.mjs tests/workspace-session.test.mjs tests/website-theme.test.mjs tests/chromium-flags.test.mjs",
+     "package": "electron-vite build && electron-builder --win"
+   },
+   "dependencies": {
+diff --git a/src/shared/chromiumFlags.ts b/src/shared/chromiumFlags.ts
+index e69de29..2f67737 100644
+--- a/src/shared/chromiumFlags.ts
++++ b/src/shared/chromiumFlags.ts
+@@ -0,0 +1,96 @@
++/**
++ * Chromium command-line feature helpers shared by the main process bootstrap
++ * and unit tests. Pure string logic only (no Electron imports).
++ */
++
++/**
++ * Overlay scrollbars (auto-hiding, zero layout gutter) that follow the OS
++ * preference: Windows 11 "Automatically hide scrollbars", or the desktop's
++ * overlay-scrolling setting. Chromium exposes this through the
++ * `OverlayScrollbar` feature; `mode/device` keeps classic scrollbars when the
++ * OS prefers classic, which is what Chrome/Helium do.
++ */
++export const OVERLAY_SCROLLBAR_FEATURE = 'OverlayScrollbar:mode/device'
++
++/** Base feature name (without the `:param/value` suffix) for argv tokens. */
++export function chromiumFeatureName(token: string): string {
++  const trimmed = token.trim()
++  const colon = trimmed.indexOf(':')
++  return (colon === -1 ? trimmed : trimmed.slice(0, colon)).trim()
++}
++
++function featureTokens(value: string): string[] {
++  return value
++    .split(',')
++    .map((token) => token.trim())
++    .filter(Boolean)
++}
++
++/** True when a comma-separated feature list already mentions `name`. */
++export function featureListIncludes(value: string, name: string): boolean {
++  return featureTokens(value).some((token) => chromiumFeatureName(token) === name)
++}
++
++/**
++ * Adds `feature` to a Chromium `enable-features` value unless its base name is
++ * already present (so user-chosen modes such as `OverlayScrollbar:mode/classic`
++ * are never duplicated or replaced).
++ */
++export function mergeEnableFeature(currentValue: string, feature: string): string {
++  const name = chromiumFeatureName(feature)
++  if (featureListIncludes(currentValue, name)) return currentValue
++  const base = currentValue.trim()
++  return base ? `${base},${feature}` : feature
++}
++
++const ENABLE_FEATURES_PREFIX = '--enable-features='
++const DISABLE_FEATURES_PREFIX = '--disable-features='
++const OVERLAY_SCROLLBAR_NAME = chromiumFeatureName(OVERLAY_SCROLLBAR_FEATURE)
++
++/** Environment marker that stops a second relaunch if the flag ever goes missing. */
++export const OVERLAY_SCROLLBAR_RELAUNCH_ENV = 'LENORE_OVERLAY_SCROLLBAR_RELAUNCHED'
++
++/** True when the user (or a previous relaunch) already chose OverlayScrollbar explicitly. */
++export function hasExplicitOverlayScrollbarChoice(args: readonly string[]): boolean {
++  for (const arg of args) {
++    if (arg.startsWith(ENABLE_FEATURES_PREFIX)) {
++      if (featureListIncludes(arg.slice(ENABLE_FEATURES_PREFIX.length), OVERLAY_SCROLLBAR_NAME)) {
++        return true
++      }
++    } else if (arg.startsWith(DISABLE_FEATURES_PREFIX)) {
++      if (featureListIncludes(arg.slice(DISABLE_FEATURES_PREFIX.length), OVERLAY_SCROLLBAR_NAME)) {
++        return true
++      }
++    }
++  }
++  return false
++}
++
++/**
++ * Returns a copy of `args` with `OverlayScrollbar:mode/device` merged into the
++ * effective `--enable-features` switch (Chromium uses the last occurrence), or
++ * `null` when no relaunch is needed: macOS already has native overlay
++ * scrollbars, the feature is already present, or the user explicitly chose a
++ * mode / disabled it (`--enable-features=OverlayScrollbar:mode/classic|overlay`
++ * or `--disable-features=OverlayScrollbar`).
++ */
++export function overlayScrollbarRelaunchArgs(
++  args: readonly string[],
++  platform: string = process.platform
++): string[] | null {
++  if (platform === 'darwin') return null
++  if (hasExplicitOverlayScrollbarChoice(args)) return null
++  const out = [...args]
++  let lastEnable = -1
++  for (let i = 0; i < out.length; i++) {
++    if (out[i].startsWith(ENABLE_FEATURES_PREFIX)) lastEnable = i
++  }
++  if (lastEnable === -1) {
++    out.push(ENABLE_FEATURES_PREFIX + OVERLAY_SCROLLBAR_FEATURE)
++  } else {
++    const current = out[lastEnable].slice(ENABLE_FEATURES_PREFIX.length)
++    out[lastEnable] =
++      ENABLE_FEATURES_PREFIX + mergeEnableFeature(current, OVERLAY_SCROLLBAR_FEATURE)
++  }
++  return out
++}
+diff --git a/tests/website-theme.test.mjs b/tests/website-theme.test.mjs
+index e69de29..3dc9aaf 100644
+--- a/tests/website-theme.test.mjs
++++ b/tests/website-theme.test.mjs
+@@ -0,0 +1,60 @@
++// Website appearance (Auto / Light / Dark) pure helpers + wiring checks.
++// Run with: npm run test:unit  (tests/website-theme.test.mjs)
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  normalizeWebsiteTheme,
++  websiteThemeCss,
++  websiteThemeToSource,
++  websiteViewBackground
++} from '../src/main/websiteTheme.ts'
++
++const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
++
++test('normalizeWebsiteTheme keeps light/dark and falls back to auto', () => {
++  assert.equal(normalizeWebsiteTheme('light'), 'light')
++  assert.equal(normalizeWebsiteTheme('dark'), 'dark')
++  assert.equal(normalizeWebsiteTheme('auto'), 'auto')
++  for (const bad of [undefined, null, '', 'DARK', 'system', 1, {}, []]) {
++    assert.equal(normalizeWebsiteTheme(bad), 'auto', 'bad value ' + JSON.stringify(bad))
++  }
++})
++
++test('Auto follows the OS through prefers-color-scheme (system), never a forced tone', () => {
++  assert.equal(websiteThemeToSource('auto'), 'system')
++  assert.equal(websiteThemeToSource('light'), 'light')
++  assert.equal(websiteThemeToSource('dark'), 'dark')
++  // Auto injects no CSS, so pages keep their own color-scheme decision.
++  assert.equal(websiteThemeCss('auto'), '')
++  assert.equal(websiteThemeCss('light'), ':root { color-scheme: light !important; }')
++  assert.equal(websiteThemeCss('dark'), ':root { color-scheme: dark !important; }')
++})
++
++test('page view base background is Chromium white for Auto/Light and dark only for forced Dark', () => {
++  assert.equal(websiteViewBackground('auto'), '#ffffff')
++  assert.equal(websiteViewBackground('light'), '#ffffff')
++  assert.equal(websiteViewBackground('dark'), '#121212')
++  assert.equal(websiteViewBackground(undefined), '#ffffff')
++  assert.equal(websiteViewBackground('bogus'), '#ffffff')
++})
++
++test('tab page views use the themed base background instead of a hard-coded dark fill', () => {
++  const engine = read('../src/main/browserEngine.ts')
++  assert.ok(!engine.includes("setBackgroundColor('#0f0f14')"), 'no hard-coded dark page base')
++  assert.ok(engine.includes("from './websiteTheme'") && engine.includes('websiteViewBackground'))
++  const create = engine.slice(engine.indexOf('private async createWebViewForTab'), engine.indexOf('view.setBackgroundColor('))
++  assert.ok(create.length > 0)
++  const createBg = engine.slice(engine.indexOf('private async createWebViewForTab'), engine.indexOf('private async createWebViewForTab') + 1600)
++  assert.match(createBg, /view\.setBackgroundColor\(\s*websiteViewBackground\(/)
++  const setTheme = engine.slice(engine.indexOf('setWebsiteTheme(mode: WebsiteTheme)'), engine.indexOf('setWebsiteTheme(mode: WebsiteTheme)') + 1800)
++  assert.match(setTheme, /const baseBackground = websiteViewBackground\(next\)/)
++  assert.match(setTheme, /entry\.view\.setBackgroundColor\(baseBackground\)/)
++})
++
++test('Auto remains nativeTheme system at boot and on Space switches', () => {
++  const index = read('../src/main/index.ts')
++  assert.match(index, /nativeTheme\.themeSource = websiteThemeToSource\(/)
++  const engine = read('../src/main/browserEngine.ts')
++  assert.match(engine, /nativeTheme\.themeSource = websiteThemeToSource\(next\)/)
++})
+diff --git a/tests/chromium-flags.test.mjs b/tests/chromium-flags.test.mjs
+index e69de29..54229ae 100644
+--- a/tests/chromium-flags.test.mjs
++++ b/tests/chromium-flags.test.mjs
+@@ -0,0 +1,91 @@
++// Chromium feature-argv helpers (overlay scrollbars + Shield feature merge).
++// Run with: npm run test:unit  (tests/chromium-flags.test.mjs)
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  OVERLAY_SCROLLBAR_FEATURE,
++  OVERLAY_SCROLLBAR_RELAUNCH_ENV,
++  chromiumFeatureName,
++  featureListIncludes,
++  hasExplicitOverlayScrollbarChoice,
++  mergeEnableFeature,
++  overlayScrollbarRelaunchArgs
++} from '../src/shared/chromiumFlags.ts'
++
++const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
++
++test('feature names drop :param/value suffixes', () => {
++  assert.equal(OVERLAY_SCROLLBAR_FEATURE, 'OverlayScrollbar:mode/device')
++  assert.equal(chromiumFeatureName('OverlayScrollbar:mode/device'), 'OverlayScrollbar')
++  assert.equal(chromiumFeatureName('OverlayScrollbar:mode/classic'), 'OverlayScrollbar')
++  assert.equal(chromiumFeatureName('GlobalPrivacyControlForce'), 'GlobalPrivacyControlForce')
++  assert.equal(chromiumFeatureName(' OverlayScrollbar '), 'OverlayScrollbar')
++})
++
++test('mergeEnableFeature appends only when the feature name is absent', () => {
++  assert.equal(mergeEnableFeature('', 'GlobalPrivacyControlForce'), 'GlobalPrivacyControlForce')
++  assert.equal(mergeEnableFeature('A,B', 'C'), 'A,B,C')
++  assert.equal(mergeEnableFeature('OverlayScrollbar:mode/device', 'GlobalPrivacyControlForce'), 'OverlayScrollbar:mode/device,GlobalPrivacyControlForce')
++  assert.equal(mergeEnableFeature('A,GlobalPrivacyControlForce', 'GlobalPrivacyControlForce'), 'A,GlobalPrivacyControlForce')
++  // A user-chosen OverlayScrollbar mode counts as present (never duplicated).
++  assert.equal(mergeEnableFeature('OverlayScrollbar:mode/classic', 'OverlayScrollbar:mode/device'), 'OverlayScrollbar:mode/classic')
++  assert.equal(featureListIncludes('A, OverlayScrollbar:mode/overlay ,B', 'OverlayScrollbar'), true)
++  assert.equal(featureListIncludes('OverlayScrollbars', 'OverlayScrollbar'), false)
++})
++
++test('fresh launches get OverlayScrollbar:mode/device (OS-following) on the real command line', () => {
++  assert.deepEqual(overlayScrollbarRelaunchArgs([], 'win32'), ['--enable-features=OverlayScrollbar:mode/device'])
++  assert.deepEqual(overlayScrollbarRelaunchArgs(['.', '--user-data-dir=C:/p'], 'win32'), [
++    '.',
++    '--user-data-dir=C:/p',
++    '--enable-features=OverlayScrollbar:mode/device'
++  ])
++  assert.deepEqual(overlayScrollbarRelaunchArgs([], 'linux'), ['--enable-features=OverlayScrollbar:mode/device'])
++  assert.equal(overlayScrollbarRelaunchArgs([], 'darwin'), null)
++})
++
++test('existing --enable-features values are merged, and the effective (last) one wins', () => {
++  assert.deepEqual(overlayScrollbarRelaunchArgs(['--enable-features=Foo'], 'win32'), [
++    '--enable-features=Foo,OverlayScrollbar:mode/device'
++  ])
++  assert.deepEqual(
++    overlayScrollbarRelaunchArgs(['--enable-features=Foo', '--enable-features=Bar,Baz'], 'win32'),
++    ['--enable-features=Foo', '--enable-features=Bar,Baz,OverlayScrollbar:mode/device']
++  )
++})
++
++test('explicit OverlayScrollbar choices are respected (no relaunch, no override)', () => {
++  for (const args of [
++    ['--enable-features=OverlayScrollbar'],
++    ['--enable-features=OverlayScrollbar:mode/classic'],
++    ['--enable-features=Foo,OverlayScrollbar:mode/overlay'],
++    ['--disable-features=OverlayScrollbar'],
++    ['--disable-features=Foo,OverlayScrollbar:mode/device']
++  ]) {
++    assert.equal(hasExplicitOverlayScrollbarChoice(args), true, JSON.stringify(args))
++    assert.equal(overlayScrollbarRelaunchArgs(args, 'win32'), null, JSON.stringify(args))
++  }
++  assert.equal(hasExplicitOverlayScrollbarChoice(['--enable-features=OverlayScrollbars']), false)
++  assert.equal(hasExplicitOverlayScrollbarChoice(['--disable-features=ScrollbarAnimations']), false)
++})
++
++test('main bootstrap relaunches once with the real switch and shields merge instead of clobbering', () => {
++  const index = read('../src/main/index.ts')
++  assert.ok(index.includes("from '../shared/chromiumFlags'"))
++  assert.ok(index.includes('overlayScrollbarRelaunchArgs(process.argv.slice(1), process.platform)'))
++  assert.ok(index.includes('app.relaunch({ args: relaunchArgs })'))
++  assert.ok(index.includes('app.exit(0)'))
++  assert.ok(index.includes('process.env[OVERLAY_SCROLLBAR_RELAUNCH_ENV]'))
++  assert.equal(OVERLAY_SCROLLBAR_RELAUNCH_ENV, 'LENORE_OVERLAY_SCROLLBAR_RELAUNCHED')
++  // The relaunch check must run before the first window/view is created.
++  assert.ok(index.indexOf('app.relaunch(') < index.indexOf('function createMainWindow'))
++  // Shields merges GPC into the existing enable-features value.
++  const shields = read('../src/main/shields.ts')
++  assert.ok(shields.includes('mergeEnableFeature(enabledFeatures, \'GlobalPrivacyControlForce\')'))
++  assert.ok(shields.includes("app.commandLine.getSwitchValue('enable-features')"))
++  assert.ok(!shields.includes("appendSwitch('enable-features', 'GlobalPrivacyControlForce')"))
++  // No scrollbar-related switches are JS-appended: the feature has to be on argv.
++  assert.ok(!/appendSwitch\(\s*['"]enable-features['"],\s*['"]OverlayScrollbar/.test(index))
++  assert.ok(!/appendSwitch\(\s*['"]enable-features['"],\s*['"]OverlayScrollbar/.test(shields))
++})

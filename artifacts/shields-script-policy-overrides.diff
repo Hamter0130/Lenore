@@ -1,0 +1,1141 @@
+diff --git a/src/shared/shieldControls.ts b/src/shared/shieldControls.ts
+index e69de29..a207cf2 100644
+--- a/src/shared/shieldControls.ts
++++ b/src/shared/shieldControls.ts
+@@ -0,0 +1,78 @@
++// Shields popup copy helpers: make per-site overrides explicit.
++//
++// The popup only showed the EFFECTIVE value for the current site. With a
++// global default of "Block scripts: on" and a per-site override of off, the
++// row read "off" and looked like a global setting, so users believed the
++// shield was off everywhere. These helpers append a plain-language note
++// whenever the effective value was overridden for this site.
++
++/**
++ * Short note for a control whose effective value differs from the global
++ * default (Settings > Privacy). Returns an empty string when the value is
++ * just the global default, when Shields are down for this site (the master
++ * switch explains the "off" state), or when effective === global.
++ */
++export function shieldOverrideNote(
++  effective: boolean,
++  global: boolean,
++  shieldsEnabled = true
++): string {
++  if (!shieldsEnabled) return ''
++  if (effective === global) return ''
++  return effective
++    ? 'On for this site only - off by default for other sites (Settings > Privacy).'
++    : 'Off for this site only - still on by default for other sites (Settings > Privacy).'
++}
++
++/** Base tooltip text plus the override note, when there is one. */
++export function withShieldOverrideNote(
++  base: string,
++  effective: boolean,
++  global: boolean,
++  shieldsEnabled = true
++): string {
++  const note = shieldOverrideNote(effective, global, shieldsEnabled)
++  const trimmed = String(base || '').trim()
++  if (!note) return trimmed
++  return trimmed ? `${trimmed} ${note}` : note
++}
++
++/** Fields needed to count how many controls differ from the global defaults. */
++export interface ShieldOverrideComparison {
++  enabled: boolean
++  httpsUpgrade: boolean
++  blockFingerprinting: boolean
++  stripTrackingParams: boolean
++  blockScripts: boolean
++  forgetOnClose: boolean
++  globalHttpsUpgrade: boolean
++  globalBlockFingerprinting: boolean
++  globalStripTrackingParams: boolean
++  globalBlockScripts: boolean
++  globalForgetOnClose: boolean
++}
++
++/**
++ * Number of per-site overrides that differ from the global defaults
++ * (Settings > Privacy). Mirrors the rows that show the "site override" badge,
++ * so it is zero while Shields are down for the site (the master switch, not an
++ * individual override, explains the off state).
++ */
++export function shieldOverrideCount(s: ShieldOverrideComparison): number {
++  if (!s.enabled) return 0
++  let count = 0
++  if (s.httpsUpgrade !== s.globalHttpsUpgrade) count += 1
++  if (s.blockFingerprinting !== s.globalBlockFingerprinting) count += 1
++  if (s.stripTrackingParams !== s.globalStripTrackingParams) count += 1
++  if (s.blockScripts !== s.globalBlockScripts) count += 1
++  if (s.forgetOnClose !== s.globalForgetOnClose) count += 1
++  return count
++}
++
++/** Plain-language summary for the override bar in the Shields popup. */
++export function shieldOverrideSummary(count: number): string {
++  if (!Number.isFinite(count) || count <= 0) return ''
++  return count === 1
++    ? '1 setting is overridden for this site.'
++    : `${Math.floor(count)} settings are overridden for this site.`
++}
+diff --git a/tests/shields-overrides.test.mjs b/tests/shields-overrides.test.mjs
+index e69de29..7a7c5dc 100644
+--- a/tests/shields-overrides.test.mjs
++++ b/tests/shields-overrides.test.mjs
+@@ -0,0 +1,266 @@
++// Shields popup override notes + pre-load script-policy wiring checks.
++// Run with: npm run test:unit  (tests/shields-overrides.test.mjs)
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { readFileSync } from 'node:fs'
++import {
++  shieldOverrideCount,
++  shieldOverrideNote,
++  shieldOverrideSummary,
++  withShieldOverrideNote
++} from '../src/shared/shieldControls.ts'
++
++const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
++
++test('shieldOverrideNote is empty when the effective value equals the global default', () => {
++  assert.equal(shieldOverrideNote(true, true), '')
++  assert.equal(shieldOverrideNote(false, false), '')
++  assert.equal(withShieldOverrideNote('Base.', true, true), 'Base.')
++})
++
++test('shieldOverrideNote says when a shield is off for this site only while on globally', () => {
++  const note = shieldOverrideNote(false, true)
++  assert.match(note, /^Off for this site only/)
++  assert.match(note, /on by default for other sites/)
++  assert.match(note, /Settings > Privacy/)
++  // The real-world case: global Block scripts ON, eff.org override OFF.
++  const hint = withShieldOverrideNote('Blocks page and third-party JavaScript.', false, true)
++  assert.ok(hint.startsWith('Blocks page and third-party JavaScript. Off for this site only'))
++})
++
++test('shieldOverrideNote says when a shield is on for this site only while off globally', () => {
++  const note = shieldOverrideNote(true, false)
++  assert.match(note, /^On for this site only/)
++  assert.match(note, /off by default for other sites/)
++})
++
++test('shieldOverrideNote stays silent when Shields are down for this site', () => {
++  // Master switch off explains the effective "off"; do not claim a per-site override.
++  assert.equal(shieldOverrideNote(false, true, false), '')
++  assert.equal(shieldOverrideNote(true, false, false), '')
++  assert.equal(withShieldOverrideNote('Base.', false, true, false), 'Base.')
++})
++
++test('shieldOverrideCount counts settings that differ from the global defaults in either direction', () => {
++  const base = {
++    enabled: true,
++    httpsUpgrade: true,
++    blockFingerprinting: true,
++    stripTrackingParams: true,
++    blockScripts: false,
++    forgetOnClose: false,
++    globalHttpsUpgrade: true,
++    globalBlockFingerprinting: true,
++    globalStripTrackingParams: true,
++    globalBlockScripts: false,
++    globalForgetOnClose: false
++  }
++  assert.equal(shieldOverrideCount(base), 0)
++  // eff.org in the real profile: global scripts/forget ON, site override OFF.
++  assert.equal(
++    shieldOverrideCount({ ...base, blockScripts: false, forgetOnClose: false, globalBlockScripts: true, globalForgetOnClose: true }),
++    2
++  )
++  // Site turns ON protections that are globally OFF (Brave allows both directions).
++  assert.equal(
++    shieldOverrideCount({ ...base, blockFingerprinting: true, globalBlockFingerprinting: false }),
++    1
++  )
++  // Shields down for the site: the master switch explains it, no overrides counted.
++  assert.equal(
++    shieldOverrideCount({ ...base, enabled: false, blockScripts: false, globalBlockScripts: true }),
++    0
++  )
++  assert.equal(shieldOverrideSummary(0), '')
++  assert.equal(shieldOverrideSummary(1), '1 setting is overridden for this site.')
++  assert.equal(shieldOverrideSummary(3), '3 settings are overridden for this site.')
++})
++
++test('Shields popup surfaces global-vs-override for scripts, forget and the other global controls', () => {
++  const popup = read('../src/renderer/src/components/ShieldsPopup.tsx')
++  assert.ok(popup.includes("from '../../../shared/shieldControls'"))
++  for (const [key, global] of [
++    ['blockScripts', 's.globalBlockScripts'],
++    ['forgetOnClose', 's.globalForgetOnClose'],
++    ['blockFingerprinting', 's.globalBlockFingerprinting'],
++    ['httpsUpgrade', 's.globalHttpsUpgrade'],
++    ['stripTrackingParams', 's.globalStripTrackingParams']
++  ]) {
++    assert.ok(
++      popup.includes(`withShieldOverrideNote(`) &&
++        popup.includes(`valueOf('${key}'),\n              ${global},\n              shieldsUp`),
++      `tooltip note wired for ${key} vs ${global}`
++    )
++    assert.ok(popup.includes(`overrideBadge(valueOf('${key}'), ${global})`), `badge wired for ${key}`)
++  }
++  assert.ok(popup.includes('data-shield-override'), 'override badge is rendered in the popup')
++  assert.ok(popup.includes("shieldOverrideNote(effective, global, Boolean(s?.enabled))"))
++})
++
++test('Brave-style popup: controls stay interactive while Shields are up and carry an optimistic value', () => {
++  const popup = read('../src/renderer/src/components/ShieldsPopup.tsx')
++  // No row is gated on the shared busy lock or on uBlock Origin being loaded:
++  // the only reason an individual control is disabled is Shields being down.
++  assert.ok(!popup.includes('adsDisabled'), 'rows no longer depend on adblockerPerSite')
++  const rowBlocks = popup.split('<ControlRow').slice(1)
++  const rowsById = new Map()
++  for (const block of rowBlocks) {
++    const id = /testId="([a-z]+)"/.exec(block)
++    // Stop at the row's own closing tag, not the icon's self-closing SVG.
++    const close = block.indexOf('\n          />')
++    if (id) rowsById.set(id[1], close > 0 ? block.slice(0, close) : block)
++  }
++  for (const id of ['ads', 'https', 'fingerprint', 'strip', 'scripts', 'forget']) {
++    const row = rowsById.get(id)
++    assert.ok(row, 'row ' + id + ' exists')
++    assert.ok(row.includes('disabled={!shieldsUp}'), id + ' is disabled only while Shields are down')
++    assert.ok(!row.includes('busy !== null'), id + ' is not dimmed by an in-flight action')
++    assert.ok(row.includes(`onChange={() => toggle('${id === 'ads' ? 'blockAdsTrackers' : id === 'fingerprint' ? 'blockFingerprinting' : id === 'strip' ? 'stripTrackingParams' : id === 'scripts' ? 'blockScripts' : id === 'forget' ? 'forgetOnClose' : 'httpsUpgrade'}')}`), id + ' toggles its own rule field')
++  }
++  // Optimistic click handling: flip at once, persist, clear when confirmed.
++  assert.ok(popup.includes('rememberPending(tabId, key, next)'))
++  assert.ok(popup.includes(`window.lenore\n      .setShieldRule(tabId, { [key]: next })`))
++  assert.ok(popup.includes('forgetPending(tabId, key)'))
++  assert.ok(popup.includes("onChange={() => toggle('enabled')}"), 'master switch uses the optimistic toggle')
++  assert.ok(!popup.match(/setShieldRule\(s\.tabId, \{ enabled/), 'master switch no longer waits on a busy lock')
++})
++
++test('Brave-style popup: override bar offers a one-click reset to global defaults', () => {
++  const popup = read('../src/renderer/src/components/ShieldsPopup.tsx')
++  assert.ok(popup.includes('data-shield-override-bar'), 'override bar exists')
++  assert.ok(popup.includes('data-shield-override-count'))
++  assert.ok(popup.includes('{shieldOverrideSummary(overrideCount)}'))
++  assert.ok(popup.includes('data-shield-reset-overrides'), 'reset button in the override bar')
++  assert.ok(popup.includes('onClick={resetSite}'))
++  assert.ok(popup.includes('Reset to defaults'))
++  assert.ok(popup.includes('const overrideCount = shieldOverrideCount({'))
++  // Footer reset icon also uses the shared reset path and no longer waits on busy.
++  const footer = popup.slice(popup.indexOf('data-shield-reset\n'))
++  assert.ok(footer.includes('onClick={resetSite}'))
++  assert.ok(footer.includes('disabled={!s.hasSiteRule}'))
++  const resetSite = popup.slice(popup.indexOf('const resetSite = '), popup.indexOf('const resetSite = ') + 400)
++  assert.ok(resetSite.includes('resetShieldRule(tabId)'))
++  assert.ok(resetSite.includes('setPending({ tabId, values: {} })'))
++})
++
++test('ShieldManager pushes the destination policy before load and verifies it at commit', () => {
++  const shields = read('../src/main/shields.ts')
++  // Explicit destination URL support: the live document must not override the destination.
++  assert.match(shields, /private tabTarget\(\s*wcId: number,\s*explicitUrl\?: string\s*\)/)
++  assert.match(shields, /if \(explicitUrl !== undefined\) \{/)
++  // Per-tab readiness marker + helpers.
++  assert.match(shields, /private blockScriptsReady = new Map<number, \{ hostname: string; blocked: boolean \}>\(\)/)
++  assert.match(shields, /isBlockScriptsReady\(wcId: number, hostname: string, blocked: boolean\): boolean/)
++  assert.match(shields, /async syncForNavigation\(wcId: number, url: string\): Promise<boolean>/)
++  assert.match(shields, /async prepareForNavigation\(wcId: number, url: string\): Promise<void>/)
++  assert.match(shields, /needsBlockScriptsPolicy\(wcId: number, url: string\): boolean/)
++  // syncForNavigation marks ready only through a remembered push for the explicit URL.
++  const syncNav = shields.slice(
++    shields.indexOf('async syncForNavigation('),
++    shields.indexOf('async prepareForNavigation(')
++  )
++  assert.ok(syncNav.includes('this.pushRulesToUbo(wcId, true, true, url, true)'))
++  assert.ok(syncNav.includes('this.isBlockScriptsReady(wcId, hostname, eff.blockScripts)'))
++  // Best-effort push never remembers readiness.
++  const prepare = shields.slice(
++    shields.indexOf('async prepareForNavigation('),
++    shields.indexOf('async prepareForNavigation(') + 1400
++  )
++  assert.ok(prepare.includes('this.pushRulesToUbo(wcId, true, true, url, false)'))
++  // Readiness is dropped when the webContents is registered or retired.
++  const register = shields.slice(shields.indexOf('registerWebContents(wcId: number'), shields.indexOf('forgetPartition(partition: string)'))
++  assert.ok(register.includes('this.blockScriptsReady.delete(wcId)'))
++  const unregister = shields.slice(shields.indexOf('unregisterWebContents(wcId: number)'), shields.indexOf('getMeta(wcId: number)'))
++  assert.ok(unregister.includes('this.blockScriptsReady.delete(wcId)'))
++  // Only a handled uBO switch request counts as synced.
++  assert.ok(shields.includes('scriptsSynced = (await scriptsJob) != null'))
++})
++
++test('browserEngine applies the script policy before loads and once at commit', () => {
++  const engine = read('../src/main/browserEngine.ts')
++  const load = engine.slice(engine.indexOf('private async loadTabUrl('), engine.indexOf('private maybeUpgradeNavigation('))
++  const syncAt = load.indexOf('await shieldManager.syncForNavigation(wc.id, prepared.url)')
++  const loadAt = load.indexOf('await wc.loadURL(prepared.url)')
++  assert.ok(syncAt > 0 && loadAt > syncAt, 'loadTabUrl awaits syncForNavigation before loadURL')
++  const upgrade = engine.slice(engine.indexOf('private maybeUpgradeNavigation('), engine.indexOf('private ensureDocumentScriptPolicy('))
++  assert.ok(upgrade.includes('await shieldManager.syncForNavigation(wc.id, prepared.url)'))
++  assert.ok(upgrade.indexOf('await shieldManager.syncForNavigation') < upgrade.indexOf('await wc.loadURL(prepared.url)'))
++  // The tab view's own handlers (peek/mini windows register their own
++  // did-navigate listeners earlier in the file).
++  const handlerStart = engine.indexOf("wc.on('did-start-navigation', (details) =>")
++  assert.ok(handlerStart > 0)
++  const start = engine.slice(handlerStart, engine.indexOf("wc.once('destroyed'", handlerStart))
++  assert.ok(start.includes('void shieldManager.prepareForNavigation(wc.id, details.url)'))
++  const commitStart = engine.indexOf("wc.on('did-navigate', (_e, navUrl)", handlerStart)
++  assert.ok(commitStart > handlerStart)
++  const commit = engine.slice(commitStart, engine.indexOf("wc.on('did-navigate-in-page'", commitStart))
++  assert.ok(commit.includes("shieldManager.noteTabNavigation(wc.id, navUrl, 'commit', t?.title || '')"))
++  assert.ok(commit.includes('this.ensureDocumentScriptPolicy(wc, tab.id, navUrl)'))
++  const ensure = engine.slice(engine.indexOf('private ensureDocumentScriptPolicy('), engine.indexOf('private refreshShieldsForWebContents('))
++  assert.ok(ensure.includes('if (!shieldManager.needsBlockScriptsPolicy(wc.id, navUrl)) return'))
++  assert.ok(ensure.includes('.syncForNavigation(wc.id, navUrl)'))
++  assert.ok(ensure.includes('if (live && !this.sameUrl(live, navUrl)) return'))
++  assert.ok(ensure.includes('wc.reloadIgnoringCache()'))
++  assert.equal((ensure.match(/reloadIgnoringCache\(\)/g) || []).length, 1, 'at most one reload path')
++})
++
++test('Brave-style overrides in the main process: per-site ON wins when the global default is OFF', () => {
++  const shields = read('../src/main/shields.ts')
++  // effectiveFrom: an explicit per-site value wins in either direction; only
++  // an omitted key (undefined) inherits the global default.
++  const effectiveStart = shields.indexOf('private effectiveFrom(')
++  const effective = shields.slice(effectiveStart, shields.indexOf('registerWebContents(', effectiveStart))
++  assert.ok(effective.includes('httpsUpgrade: enabled && (rule.httpsUpgrade ?? settings.shieldsHttpsUpgrade !== false)'))
++  assert.ok(
++    effective.includes(
++      'blockFingerprinting:\n        enabled && (rule.blockFingerprinting ?? settings.shieldsBlockFingerprinting !== false)'
++    )
++  )
++  assert.ok(
++    effective.includes('stripTrackingParams:\n        enabled && (rule.stripTrackingParams ?? settings.shieldsStripTrackingParams !== false)')
++  )
++  assert.ok(effective.includes('blockScripts: enabled && (rule.blockScripts ?? settings.shieldsBlockScripts === true)'))
++  assert.ok(effective.includes('forgetOnClose: enabled && (rule.forgetOnClose ?? settings.shieldsForgetOnClose === true)'))
++  // No legacy AND-gating left that would make ON-overrides impossible.
++  assert.ok(!effective.includes('enabled && settings.shieldsHttpsUpgrade !== false'))
++  assert.ok(!effective.includes('enabled && settings.shieldsBlockFingerprinting !== false'))
++  assert.ok(!effective.includes('settings.shieldsStripTrackingParams !== false &&'))
++
++  // setRule: keys are dropped only when equal to the current global default,
++  // so true is stored when the global default is OFF and false when it is ON.
++  const setStart = shields.indexOf('setRule(partition: string')
++  const setRule = shields.slice(setStart, shields.indexOf('resetRule(partition: string', setStart))
++  assert.ok(!/if \(next\.httpsUpgrade === true\) delete next\.httpsUpgrade/.test(setRule))
++  assert.ok(!/if \(next\.blockFingerprinting === true\) delete next\.blockFingerprinting/.test(setRule))
++  assert.ok(setRule.includes('next.httpsUpgrade === (settings.shieldsHttpsUpgrade !== false)'))
++  assert.ok(setRule.includes('next.blockFingerprinting === (settings.shieldsBlockFingerprinting !== false)'))
++  assert.ok(setRule.includes('next.blockScripts === (settings.shieldsBlockScripts === true)'))
++  assert.ok(setRule.includes('next.forgetOnClose === (settings.shieldsForgetOnClose === true)'))
++  assert.ok(setRule.includes('next.stripTrackingParams === (settings.shieldsStripTrackingParams !== false)'))
++  // The rule is dropped entirely when nothing overrides the global defaults.
++  assert.ok(setRule.includes('if (Object.keys(next).length === 0) {'))
++  assert.ok(setRule.includes('delete settings.shieldSiteRules[key]'))
++})
++
++test('Brave-style overrides reach the popup immediately, before uBlock Origin catches up', () => {
++  const engine = read('../src/main/browserEngine.ts')
++  const setStart = engine.indexOf('async setShieldRule(')
++  const setBlock = engine.slice(setStart, engine.indexOf('async resetShieldRule(', setStart))
++  const persistAt = setBlock.indexOf('shieldManager.setRule(partition, domain, clean)')
++  const applyAt = setBlock.indexOf('await shieldManager.applyRuleToTab(wc.id, clean)')
++  const firstBroadcast = setBlock.indexOf('this.broadcastSnapshot()')
++  assert.ok(persistAt > 0 && applyAt > persistAt, 'rule is persisted before apply')
++  assert.ok(firstBroadcast > persistAt && firstBroadcast < applyAt, 'snapshot is broadcast right after setRule, before applyRuleToTab')
++  // Per-site boolean fields are all forwarded (so ON-overrides can be saved).
++  for (const field of ['enabled', 'blockAdsTrackers', 'httpsUpgrade', 'blockFingerprinting', 'blockScripts', 'forgetOnClose', 'stripTrackingParams']) {
++    assert.ok(setBlock.includes(`clean.${field} = patch.${field}`), 'setShieldRule forwards ' + field)
++  }
++
++  const resetStart = engine.indexOf('async resetShieldRule(')
++  const resetBlock = engine.slice(resetStart, resetStart + 2500)
++  const resetAt = resetBlock.indexOf('shieldManager.resetRule(partition, domain)')
++  const syncAt = resetBlock.indexOf('await shieldManager.syncTab(wc.id)')
++  const resetBroadcast = resetBlock.indexOf('this.broadcastSnapshot()')
++  assert.ok(resetAt > 0 && syncAt > resetAt)
++  assert.ok(resetBroadcast > resetAt && resetBroadcast < syncAt, 'reset broadcasts the inherited defaults before syncing uBO')
++})
+diff --git a/src/renderer/src/components/ShieldsPopup.tsx b/src/renderer/src/components/ShieldsPopup.tsx
+index 89c43e2..98eb5be 100644
+--- a/src/renderer/src/components/ShieldsPopup.tsx
++++ b/src/renderer/src/components/ShieldsPopup.tsx
+@@ -32,6 +32,12 @@ import { getThemeAccent } from '../themeAccent'
+ import { themeWithWallpaper } from '../../../shared/themes'
+ import { useShieldsState } from '../useShieldsState'
+ import { useJournalSkin } from '../uiSkin'
++import {
++  shieldOverrideCount,
++  shieldOverrideNote,
++  shieldOverrideSummary,
++  withShieldOverrideNote
++} from '../../../shared/shieldControls'
+ 
+ // ---------------------------------------------------------------------------
+ // Lenore Shields popover (rendered in its own small WebContentsView)
+@@ -272,6 +278,64 @@ export const ShieldsPopup: React.FC = () => {
+     setDomainsOpen(false)
+   }, [stateTabId, stateDomain])
+ 
++  // Brave-style optimistic site controls: the switch flips on click and the
++  // rows stay interactive while the rule is persisted and pushed to uBlock
++  // Origin in the main process. `pending` holds the clicked values until the
++  // authoritative state from the main process matches them (or the call
++  // fails), so the popup never sits on a stale or dimmed toggle.
++  const [pending, setPending] = useState<{
++    tabId: string
++    values: Partial<Record<keyof ShieldSiteRule, boolean>>
++  }>({ tabId: '', values: {} })
++
++  const pendingValues = s && pending.tabId === s.tabId ? pending.values : {}
++  const valueOf = (key: keyof ShieldSiteRule): boolean => {
++    if (!s) return false
++    const optimistic = pendingValues[key]
++    return typeof optimistic === 'boolean' ? optimistic : Boolean(s[key])
++  }
++
++  // Drop pending clicks once the stored state agrees with them (a toggle that
++  // returns to the global default removes the override key entirely).
++  useEffect(() => {
++    const current = shields?.activeTabShields || null
++    setPending((prev) => {
++      if (!current || prev.tabId !== current.tabId) {
++        return prev.tabId === '' && Object.keys(prev.values).length === 0
++          ? prev
++          : { tabId: current?.tabId || '', values: {} }
++      }
++      const keys = Object.keys(prev.values) as Array<keyof ShieldSiteRule>
++      if (keys.length === 0) return prev
++      let changed = false
++      const values = { ...prev.values }
++      for (const key of keys) {
++        if (Boolean(current[key]) === values[key]) {
++          delete values[key]
++          changed = true
++        }
++      }
++      return changed ? { tabId: prev.tabId, values } : prev
++    })
++  }, [shields])
++
++  const rememberPending = (tabId: string, key: keyof ShieldSiteRule, value: boolean): void => {
++    setPending((prev) =>
++      prev.tabId === tabId
++        ? { tabId, values: { ...prev.values, [key]: value } }
++        : { tabId, values: { [key]: value } }
++    )
++  }
++
++  const forgetPending = (tabId: string, key: keyof ShieldSiteRule): void => {
++    setPending((prev) => {
++      if (prev.tabId !== tabId || !(key in prev.values)) return prev
++      const values = { ...prev.values }
++      delete values[key]
++      return { tabId, values }
++    })
++  }
++
+   const run = async (key: string, fn: () => Promise<void>): Promise<void> => {
+     if (busy) return
+     setBusy(key)
+@@ -282,12 +346,53 @@ export const ShieldsPopup: React.FC = () => {
+     }
+   }
+ 
+-  const toggle = (key: keyof ShieldSiteRule, patchKey: keyof ShieldSiteRule): void => {
++  const toggle = (key: keyof ShieldSiteRule): void => {
++    if (!s) return
++    // Individual controls are only locked while the site's Shields are down;
++    // the master switch itself can always be flipped back on.
++    if (key !== 'enabled' && !s.enabled) return
++    const tabId = s.tabId
++    const next = !valueOf(key)
++    rememberPending(tabId, key, next)
++    void window.lenore
++      .setShieldRule(tabId, { [key]: next })
++      .catch(() => {
++        forgetPending(tabId, key)
++      })
++      .finally(() => {
++        // Safety net: if the stored state never confirms the click (tab
++        // closed, push failed), fall back to the stored value instead of
++        // showing an optimistic toggle forever.
++        window.setTimeout(() => forgetPending(tabId, key), 4000)
++      })
++  }
++
++  // Clear every per-site override and fall back to the global defaults, the
++  // way Brave's "Reset to defaults" reverts a site.
++  const resetSite = (): void => {
+     if (!s) return
+-    const next = !Boolean(s[key])
+-    const patch: Partial<ShieldSiteRule> = { [patchKey]: next }
+-    void run(patchKey, () => window.lenore.setShieldRule(s.tabId, patch))
++    const tabId = s.tabId
++    setPending({ tabId, values: {} })
++    void window.lenore.resetShieldRule(tabId).catch(() => undefined)
++  }
++
++  // A row whose effective value differs from the global default gets a small
++  // "site override" badge so "off for this site" is never mistaken for "off
++  // everywhere". The badge tooltip repeats the note shown in the row tooltip.
++  const overrideBadge = (effective: boolean, global: boolean): React.ReactNode => {
++    const note = shieldOverrideNote(effective, global, Boolean(s?.enabled))
++    if (!note) return undefined
++    return (
++      <span
++        data-shield-override
++        title={note}
++        className="shrink-0 rounded px-1 py-px text-[9px] font-medium leading-[11px] text-amber-300/90 bg-amber-400/10 border border-amber-400/20"
++      >
++        site override
++      </span>
++    )
+   }
++
+   let body: React.ReactNode
+ 
+   if (!s) {
+@@ -303,12 +408,30 @@ export const ShieldsPopup: React.FC = () => {
+       </div>
+     )
+   } else {
+-    const shieldsUp = s.enabled
+-    const adsDisabled = !s.adblockerPerSite
++    // Optimistic master state: flipping Shields off/on updates the whole
++    // panel at once, and the stored state confirms it moments later.
++    const shieldsUp = valueOf('enabled')
+     const domains = s.blockedDomains || []
+     const strippedCount = s.strippedParamCount || 0
+     const strippedNames = s.strippedParamNames || []
+ 
++    // Rows that differ from the global defaults (Settings > Privacy) carry a
++    // "site override" badge; the override bar shows the count and offers a
++    // one-click reset to the inherited defaults.
++    const overrideCount = shieldOverrideCount({
++      enabled: shieldsUp,
++      httpsUpgrade: valueOf('httpsUpgrade'),
++      blockFingerprinting: valueOf('blockFingerprinting'),
++      stripTrackingParams: valueOf('stripTrackingParams'),
++      blockScripts: valueOf('blockScripts'),
++      forgetOnClose: valueOf('forgetOnClose'),
++      globalHttpsUpgrade: s.globalHttpsUpgrade,
++      globalBlockFingerprinting: s.globalBlockFingerprinting,
++      globalStripTrackingParams: s.globalStripTrackingParams,
++      globalBlockScripts: s.globalBlockScripts,
++      globalForgetOnClose: s.globalForgetOnClose
++    })
++
+     const compatButton = (
+       <button
+         type="button"
+@@ -454,59 +577,102 @@ export const ShieldsPopup: React.FC = () => {
+           data-shield-panel="controls"
+           className="border-t border-white/[0.06] py-1"
+         >
++          {shieldsUp && overrideCount > 0 && (
++            <div
++              data-shield-override-bar
++              className="mx-4 mt-1 mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-amber-400/20 bg-amber-400/[0.06] px-2.5 py-1.5"
++            >
++              <span
++                data-shield-override-count
++                title="These settings apply to this site only. Every other site keeps the global defaults from Settings → Privacy."
++                className="min-w-0 text-[10.5px] leading-snug text-amber-100/90"
++              >
++                {shieldOverrideSummary(overrideCount)}
++              </span>
++              <button
++                type="button"
++                data-shield-reset-overrides
++                title="Reset every Shield for this site to the global defaults and reload"
++                onClick={resetSite}
++                className="shrink-0 inline-flex items-center gap-1 rounded-md border border-amber-400/30 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-400/20 transition-colors duration-150 motion-reduce:transition-none"
++              >
++                <RotateCcw className="w-2.5 h-2.5" />
++                Reset to defaults
++              </button>
++            </div>
++          )}
+           <ControlRow
+-            testId="ads"          <ControlRow
+             testId="ads"
+             icon={<Shield className="w-3 h-3" />}
+             title="Block ads & trackers"
+             hint={
+-              adsDisabled
+-                ? s.ublockActive
+-                  ? 'Network blocker is unavailable for this page.'
+-                  : 'Turn on uBlock Origin in Settings → Privacy to control this per site.'
+-                : s.blockAdsTrackers
+-                  ? 'Filter lists are cleaning up this page.'
+-                  : 'Allowed on this site — reloading to apply.'
++              valueOf('blockAdsTrackers')
++                ? 'Filter lists are cleaning up this page.'
++                : 'Allowed on this site — reloading to apply.'
+             }
+-            checked={s.blockAdsTrackers}
+-            disabled={!shieldsUp || adsDisabled || busy !== null}
+-            onChange={() => toggle('blockAdsTrackers', 'blockAdsTrackers')}
++            checked={valueOf('blockAdsTrackers')}
++            disabled={!shieldsUp}
++            onChange={() => toggle('blockAdsTrackers')}
+           />
+           <ControlRow
+             testId="https"
+             icon={<LockKeyhole className="w-3 h-3" />}
+             title="Upgrade connections to HTTPS"
+-            hint="Rewrites insecure http:// links to https:// and falls back if the site has no HTTPS."
+-            checked={s.httpsUpgrade}
+-            disabled={!shieldsUp || busy !== null}
+-            onChange={() => toggle('httpsUpgrade', 'httpsUpgrade')}
++            hint={withShieldOverrideNote(
++              'Rewrites insecure http:// links to https:// and falls back if the site has no HTTPS.',
++              valueOf('httpsUpgrade'),
++              s.globalHttpsUpgrade,
++              shieldsUp
++            )}
++            checked={valueOf('httpsUpgrade')}
++            disabled={!shieldsUp}
++            afterTitle={overrideBadge(valueOf('httpsUpgrade'), s.globalHttpsUpgrade)}
++            onChange={() => toggle('httpsUpgrade')}
+           />
+           <ControlRow
+             testId="fingerprint"
+             icon={<Fingerprint className="w-3 h-3" />}
+             title="Block fingerprinting"
+-            hint="Fuzzes canvas readback and masks WebGL vendor strings and device hardware hints."
+-            checked={s.blockFingerprinting}
+-            disabled={!shieldsUp || busy !== null}
+-            onChange={() => toggle('blockFingerprinting', 'blockFingerprinting')}
++            hint={withShieldOverrideNote(
++              'Fuzzes canvas readback and masks WebGL vendor strings and device hardware hints.',
++              valueOf('blockFingerprinting'),
++              s.globalBlockFingerprinting,
++              shieldsUp
++            )}
++            checked={valueOf('blockFingerprinting')}
++            disabled={!shieldsUp}
++            afterTitle={overrideBadge(valueOf('blockFingerprinting'), s.globalBlockFingerprinting)}
++            onChange={() => toggle('blockFingerprinting')}
+           />
+           <ControlRow
+             testId="strip"
+             icon={<Link2 className="w-3 h-3" />}
+             title="Strip tracking parameters"
+-            hint="Removes utm_*, fbclid, gclid and similar click IDs from addresses before this site loads or history saves them. Functional parameters are never touched."
+-            checked={s.stripTrackingParams}
+-            disabled={!shieldsUp || busy !== null}
+-            onChange={() => toggle('stripTrackingParams', 'stripTrackingParams')}
++            hint={withShieldOverrideNote(
++              'Removes utm_*, fbclid, gclid and similar click IDs from addresses before this site loads or history saves them. Functional parameters are never touched.',
++              valueOf('stripTrackingParams'),
++              s.globalStripTrackingParams,
++              shieldsUp
++            )}
++            checked={valueOf('stripTrackingParams')}
++            disabled={!shieldsUp}
++            afterTitle={overrideBadge(valueOf('stripTrackingParams'), s.globalStripTrackingParams)}
++            onChange={() => toggle('stripTrackingParams')}
+           />
+           <ControlRow
+             testId="scripts"
+             icon={<FileCode className="w-3 h-3" />}
+             title="Block scripts"
+-            hint="Blocks page and third-party JavaScript via uBlock Origin. Reloads this page."
+-            checked={s.blockScripts}
+-            disabled={!shieldsUp || adsDisabled || busy !== null}
+-            onChange={() => toggle('blockScripts', 'blockScripts')}
++            hint={withShieldOverrideNote(
++              'Blocks page and third-party JavaScript via uBlock Origin. Reloads this page.',
++              valueOf('blockScripts'),
++              s.globalBlockScripts,
++              shieldsUp
++            )}
++            checked={valueOf('blockScripts')}
++            disabled={!shieldsUp}
++            afterTitle={overrideBadge(valueOf('blockScripts'), s.globalBlockScripts)}
++            onChange={() => toggle('blockScripts')}
+           />
+           <ControlRow
+             testId="cookies"
+@@ -538,10 +704,16 @@ export const ShieldsPopup: React.FC = () => {
+             testId="forget"
+             icon={<Trash2 className="w-3 h-3" />}
+             title="Forget me when I close this site"
+-            hint="Clears cookies, storage and cache for this site when its last tab closes."
+-            checked={s.forgetOnClose}
+-            disabled={!shieldsUp || busy !== null}
+-            onChange={() => toggle('forgetOnClose', 'forgetOnClose')}
++            hint={withShieldOverrideNote(
++              'Clears cookies, storage and cache for this site when its last tab closes.',
++              valueOf('forgetOnClose'),
++              s.globalForgetOnClose,
++              shieldsUp
++            )}
++            checked={valueOf('forgetOnClose')}
++            disabled={!shieldsUp}
++            afterTitle={overrideBadge(valueOf('forgetOnClose'), s.globalForgetOnClose)}
++            onChange={() => toggle('forgetOnClose')}
+           />
+         </div>
+       )
+@@ -617,10 +789,9 @@ export const ShieldsPopup: React.FC = () => {
+           </div>
+           <Switch
+             checked={shieldsUp}
+-            disabled={busy !== null}
+             label="Shields for this site"
+             testId="master"
+-            onChange={() => void run('master', () => window.lenore.setShieldRule(s.tabId, { enabled: !shieldsUp }))}
++            onChange={() => toggle('enabled')}
+           />
+         </div>
+ 
+@@ -705,10 +876,10 @@ export const ShieldsPopup: React.FC = () => {
+             <button
+               type="button"
+               data-shield-reset
+-              title="Reset Shields for this site to global defaults"
++              title="Reset Shields for this site to global defaults (clears every site override)"
+               aria-label="Reset Shields for this site to global defaults"
+-              onClick={() => void run('reset', () => window.lenore.resetShieldRule(s.tabId))}
+-              disabled={!s.hasSiteRule || busy !== null}
++              onClick={resetSite}
++              disabled={!s.hasSiteRule}
+               className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/10 transition-colors duration-150 motion-reduce:transition-none disabled:opacity-35 disabled:cursor-not-allowed"
+             >
+               <RotateCcw className="w-3.5 h-3.5" />
+diff --git a/package.json b/package.json
+index f4658c3..2e00ad5 100644
+--- a/package.json
++++ b/package.json
+@@ -10,7 +10,7 @@
+     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
+     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
+     "typecheck": "npm run typecheck:node && npm run typecheck:web",
+-    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs tests/fullscreen-exit-overlay.test.mjs tests/edge-to-edge.test.mjs tests/workspace-session.test.mjs tests/website-theme.test.mjs tests/chromium-flags.test.mjs",
++    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test tests/normalize-url.test.mjs tests/shortcuts.test.mjs tests/tab-groups.test.mjs tests/arc-import.test.mjs tests/case-files.test.mjs tests/tab-drag-split.test.mjs tests/fullscreen-exit-overlay.test.mjs tests/edge-to-edge.test.mjs tests/workspace-session.test.mjs tests/website-theme.test.mjs tests/chromium-flags.test.mjs tests/shields-overrides.test.mjs",
+     "package": "electron-vite build && electron-builder --win"
+   },
+   "dependencies": {
+diff --git a/src/main/shields.ts b/src/main/shields.ts
+index 06710c7..515b641 100644
+--- a/src/main/shields.ts
++++ b/src/main/shields.ts
+@@ -111,6 +111,15 @@ export function siteDomainFromUrl(rawUrl: string): string {
+   }
+ }
+ 
++/** Lower-cased URL hostname (exact host, not the registrable domain). */
++function hostnameFromUrl(rawUrl: string, fallback = ''): string {
++  try {
++    return new URL(rawUrl).hostname.toLowerCase() || fallback
++  } catch {
++    return fallback
++  }
++}
++
+ function isIpHost(host: string): boolean {
+   return (
+     /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+@@ -289,6 +298,13 @@ class ShieldManager {
+   private uboDocGen = new Map<number, number>()
+   /** Per-tab cosmetic CSS inserted through uBO: CSS text -> insertion keys. */
+   private uboCssKeys = new Map<number, Map<string, string[]>>()
++  /**
++   * Hostname whose uBO `no-scripting` switch was pushed BEFORE the document
++   * started loading (or by an explicit rule change), with the state pushed.
++   * uBO decides whether to inject its no-scripting CSP when the document's
++   * response headers arrive, so only a pre-load push counts as "ready".
++   */
++  private blockScriptsReady = new Map<number, { hostname: string; blocked: boolean }>()
+   private resolveUblock: UblockInfoResolver | null = null
+   private onChange: (() => void) | null = null
+   private pollSource: (() => Array<{ tabId: string; wcId: number }>) | null = null
+@@ -368,12 +384,28 @@ class ShieldManager {
+     }
+     const key = this.ruleKey(partition, domain)
+     const next: ShieldSiteRule = { ...(settings.shieldSiteRules[key] || {}), ...patch }
+-    // Keys equal to the global default are dropped so a rule only stores
+-    // genuine per-site overrides (and "Reset to defaults" leaves nothing behind).
+-    if (next.enabled === true) delete next.enabled
+-    if (next.blockAdsTrackers === true) delete next.blockAdsTrackers
+-    if (next.httpsUpgrade === true) delete next.httpsUpgrade
+-    if (next.blockFingerprinting === true) delete next.blockFingerprinting
++    // Brave-style overrides: a key is stored whenever the site's choice
++    // differs from the global default, in EITHER direction (a site may turn a
++    // protection on that is off by default, or off that is on by default).
++    // Keys equal to the current global default are dropped so a rule only
++    // stores genuine per-site overrides (and "Reset to defaults" leaves
++    // nothing behind).
++    if (next.enabled === undefined || next.enabled === true) delete next.enabled
++    if (next.blockAdsTrackers === undefined || next.blockAdsTrackers === true) {
++      delete next.blockAdsTrackers
++    }
++    if (
++      next.httpsUpgrade === undefined ||
++      next.httpsUpgrade === (settings.shieldsHttpsUpgrade !== false)
++    ) {
++      delete next.httpsUpgrade
++    }
++    if (
++      next.blockFingerprinting === undefined ||
++      next.blockFingerprinting === (settings.shieldsBlockFingerprinting !== false)
++    ) {
++      delete next.blockFingerprinting
++    }
+     if (next.blockScripts === undefined || next.blockScripts === (settings.shieldsBlockScripts === true)) {
+       delete next.blockScripts
+     }
+@@ -422,16 +454,17 @@ class ShieldManager {
+     return {
+       enabled,
+       blockAdsTrackers: enabled && networkBlockerOn && rule.blockAdsTrackers !== false,
+-      httpsUpgrade: enabled && settings.shieldsHttpsUpgrade !== false && rule.httpsUpgrade !== false,
++      // Per-site overrides win in both directions, like Brave Shields: a site
++      // can keep a protection on when the global default is off, or off when
++      // the default is on. `undefined` inherits the global default.
++      httpsUpgrade: enabled && (rule.httpsUpgrade ?? settings.shieldsHttpsUpgrade !== false),
+       blockFingerprinting:
+-        enabled && settings.shieldsBlockFingerprinting !== false && rule.blockFingerprinting !== false,
++        enabled && (rule.blockFingerprinting ?? settings.shieldsBlockFingerprinting !== false),
+       blockThirdPartyCookies: settings.shieldsBlockThirdPartyCookies !== false,
+       blockScripts: enabled && (rule.blockScripts ?? settings.shieldsBlockScripts === true),
+       forgetOnClose: enabled && (rule.forgetOnClose ?? settings.shieldsForgetOnClose === true),
+       stripTrackingParams:
+-        enabled &&
+-        settings.shieldsStripTrackingParams !== false &&
+-        rule.stripTrackingParams !== false
++        enabled && (rule.stripTrackingParams ?? settings.shieldsStripTrackingParams !== false)
+     }
+   }
+ 
+@@ -445,6 +478,7 @@ class ShieldManager {
+     this.uboRaw.delete(wcId)
+     this.uboBaseline.delete(wcId)
+     this.uboCssKeys.delete(wcId)
++    this.blockScriptsReady.delete(wcId)
+     this.uboDocGen.set(wcId, (this.uboDocGen.get(wcId) || 0) + 1)
+     this.registered.set(wcId, {
+       wcId,
+@@ -487,6 +521,7 @@ class ShieldManager {
+     this.uboRaw.delete(wcId)
+     this.uboBaseline.delete(wcId)
+     this.uboCssKeys.delete(wcId)
++    this.blockScriptsReady.delete(wcId)
+     this.uboDocGen.set(wcId, (this.uboDocGen.get(wcId) || 0) + 1)
+     this.registered.delete(wcId)
+     if (hadUbo || hadNative) this.onChange?.()
+@@ -609,15 +644,22 @@ class ShieldManager {
+    * (never uBO's possibly-stale popup data).
+    */
+   private tabTarget(
+-    wcId: number
++    wcId: number,
++    explicitUrl?: string
+   ): { meta: WebContentsMeta; domain: string; hostname: string; url: string } | null {
+     const meta = this.registered.get(wcId)
+     if (!meta) return null
+     let url = meta.topUrl
+-    const wc = webContents.fromId(wcId)
+-    if (wc && !wc.isDestroyed()) {
+-      const live = wc.getURL()
+-      if (/^https?:\/\//i.test(live)) url = live
++    if (explicitUrl !== undefined) {
++      // A destination that is about to load (or just committed): never let the
++      // tab's current document override the URL the rules are pushed for.
++      url = explicitUrl
++    } else {
++      const wc = webContents.fromId(wcId)
++      if (wc && !wc.isDestroyed()) {
++        const live = wc.getURL()
++        if (/^https?:\/\//i.test(live)) url = live
++      }
+     }
+     const domain = siteDomainFromUrl(url)
+     if (!domain) return null
+@@ -1143,14 +1185,17 @@ class ShieldManager {
+   private async pushRulesToUbo(
+     wcId: number,
+     syncTrust: boolean,
+-    syncScripts: boolean
+-  ): Promise<UboPopupData | null> {
+-    const target = this.tabTarget(wcId)
++    syncScripts: boolean,
++    explicitUrl?: string,
++    remember = true
++  ): Promise<{ data: UboPopupData | null; scriptsSynced: boolean } | null> {
++    const target = this.tabTarget(wcId, explicitUrl)
+     if (!target) return null
+     const { meta, domain, hostname, url } = target
+     if (!this.ublockInfo(meta.partition).loaded) return null
+     const eff = this.effectiveFor(meta.partition, domain)
+     const jobs: Array<Promise<unknown>> = []
++    let scriptsJob: Promise<unknown> | null = null
+     if (syncTrust) {
+       const trusted = !(eff.enabled && eff.blockAdsTrackers)
+       jobs.push(
+@@ -1168,23 +1213,34 @@ class ShieldManager {
+       )
+     }
+     if (syncScripts) {
+-      jobs.push(
+-        this.uboRequest(
+-          meta.partition,
+-          {
+-            what: 'toggleHostnameSwitch',
+-            name: 'no-scripting',
+-            hostname,
+-            state: eff.blockScripts,
+-            tabId: wcId,
+-            persist: false
+-          },
+-          1500
+-        )
++      scriptsJob = this.uboRequest(
++        meta.partition,
++        {
++          what: 'toggleHostnameSwitch',
++          name: 'no-scripting',
++          hostname,
++          state: eff.blockScripts,
++          tabId: wcId,
++          persist: false
++        },
++        1500
+       )
++      jobs.push(scriptsJob)
+     }
+     if (jobs.length > 0) await Promise.all(jobs)
+-    return this.fetchPopupData(meta.partition, wcId)
++    let scriptsSynced = false
++    if (scriptsJob) {
++      // uBO's popupPanel handler answers with popup data once the switch has
++      // been applied; null means the background page never handled it.
++      scriptsSynced = (await scriptsJob) != null
++      if (remember && scriptsSynced) {
++        this.blockScriptsReady.set(wcId, {
++          hostname: hostname.toLowerCase(),
++          blocked: eff.blockScripts
++        })
++      }
++    }
++    return { data: await this.fetchPopupData(meta.partition, wcId), scriptsSynced }
+   }
+ 
+   /**
+@@ -1192,8 +1248,8 @@ class ShieldManager {
+    * state for "Shields down"/ads off, and the per-hostname no-scripting switch).
+    */
+   async syncTab(wcId: number): Promise<void> {
+-    const data = await this.pushRulesToUbo(wcId, true, true)
+-    if (data) this.cacheUboStats(wcId, data)
++    const pushed = await this.pushRulesToUbo(wcId, true, true)
++    if (pushed?.data) this.cacheUboStats(wcId, pushed.data)
+   }
+ 
+   /** Applies a rule change to a live tab immediately (before its reload). */
+@@ -1201,8 +1257,77 @@ class ShieldManager {
+     const syncTrust = 'enabled' in patch || 'blockAdsTrackers' in patch
+     const syncScripts = 'blockScripts' in patch || 'enabled' in patch
+     if (!syncTrust && !syncScripts) return
+-    const data = await this.pushRulesToUbo(wcId, syncTrust, syncScripts)
+-    if (data) this.cacheUboStats(wcId, data)
++    const pushed = await this.pushRulesToUbo(wcId, syncTrust, syncScripts)
++    if (pushed?.data) this.cacheUboStats(wcId, pushed.data)
++  }
++
++  /** True when the uBO no-scripting switch for `hostname` is known to be `blocked`. */
++  isBlockScriptsReady(wcId: number, hostname: string, blocked: boolean): boolean {
++    const ready = this.blockScriptsReady.get(wcId)
++    return Boolean(ready && ready.hostname === hostname.toLowerCase() && ready.blocked === blocked)
++  }
++
++  /** Forgets the pre-load policy marker for a tab (e.g. in tests / teardown). */
++  clearBlockScriptsReady(wcId: number): void {
++    this.blockScriptsReady.delete(wcId)
++  }
++
++  /**
++   * True when `url` should have scripts blocked but uBO's `no-scripting`
++   * switch for its hostname was not pushed before this document loaded.
++   */
++  needsBlockScriptsPolicy(wcId: number, url: string): boolean {
++    const meta = this.registered.get(wcId)
++    if (!meta) return false
++    const domain = siteDomainFromUrl(url)
++    if (!domain) return false
++    if (!this.effectiveFor(meta.partition, domain).blockScripts) return false
++    return !this.isBlockScriptsReady(wcId, hostnameFromUrl(url, domain), true)
++  }
++
++  /**
++   * Pushes the destination's trust + `no-scripting` state into uBlock Origin
++   * BEFORE a document starts loading, and records the hostname as ready.
++   * uBO computes its no-scripting CSP when the response headers arrive, so the
++   * switch must already be set at that moment; syncing after did-finish-load
++   * is too late for the first document of a hostname.
++   *
++   * Returns true when uBO's switch for the destination now matches the site's
++   * effective Block scripts setting.
++   */
++  async syncForNavigation(wcId: number, url: string): Promise<boolean> {
++    const meta = this.registered.get(wcId)
++    if (!meta) return false
++    if (!/^https?:\/\//i.test(url)) return false
++    const domain = siteDomainFromUrl(url)
++    if (!domain) return false
++    const eff = this.effectiveFor(meta.partition, domain)
++    const hostname = hostnameFromUrl(url, domain)
++    const pushed = await this.pushRulesToUbo(wcId, true, true, url, true)
++    if (pushed?.data) this.cacheUboStats(wcId, pushed.data)
++    if (!pushed?.scriptsSynced) return false
++    return this.isBlockScriptsReady(wcId, hostname, eff.blockScripts)
++  }
++
++  /**
++   * Best-effort pre-header push fired when a main-frame navigation starts
++   * (link click, redirect, script navigation). Never marks the hostname as
++   * ready - the response may already have passed uBO's header hook - so the
++   * commit handler still forces one cache-bypassing reload when the policy
++   * was not applied before the load. In the common case the push lands in
++   * time and that reload is not needed.
++   */
++  async prepareForNavigation(wcId: number, url: string): Promise<void> {
++    const meta = this.registered.get(wcId)
++    if (!meta) return
++    if (!/^https?:\/\//i.test(url)) return
++    const domain = siteDomainFromUrl(url)
++    if (!domain) return
++    const eff = this.effectiveFor(meta.partition, domain)
++    const hostname = hostnameFromUrl(url, domain)
++    if (this.isBlockScriptsReady(wcId, hostname, eff.blockScripts)) return
++    if (!this.ublockInfo(meta.partition).loaded) return
++    await this.pushRulesToUbo(wcId, true, true, url, false)
+   }
+ 
+   // -------------------------------------------------------------------------
+@@ -1539,6 +1664,7 @@ class ShieldManager {
+     this.uboHeaderHygiene.clear()
+     this.uboCssKeys.clear()
+     this.uboDocGen.clear()
++    this.blockScriptsReady.clear()
+     this.registered.clear()
+     this.nativeStats.clear()
+     this.uboStats.clear()
+diff --git a/src/main/browserEngine.ts b/src/main/browserEngine.ts
+index f8eb1e4..2c28cd9 100644
+--- a/src/main/browserEngine.ts
++++ b/src/main/browserEngine.ts
+@@ -4669,6 +4669,11 @@ export class BrowserEngine {
+         // (webNavigation.onBeforeNavigate): its scriptlet engine registers the
+         // hostname now so the commit below can inject the scriptlet code.
+         shieldManager.noteTabStart(wc.id, details.url)
++        // Best-effort: put the destination's no-scripting switch in place
++        // before its response headers reach uBO's CSP hook (link clicks,
++        // redirects, script navigations). The did-navigate commit below
++        // verifies it and reloads once if this arrived too late.
++        void shieldManager.prepareForNavigation(wc.id, details.url).catch(() => undefined)
+         if (this.shieldsPopupState.isOpen) this.scheduleStatsBroadcast()
+       }
+     })
+@@ -4738,6 +4743,10 @@ export class BrowserEngine {
+       // The main frame committed a new document: uBO gets webNavigation
+       // onBeforeNavigate + onCommitted and rebuilds its tab context/page store.
+       shieldManager.noteTabNavigation(wc.id, navUrl, 'commit', t?.title || '')
++      // Guarantee that a "Block scripts" site did not run its first document
++      // before uBO's no-scripting switch was in place (one cache-bypassing
++      // reload at most; the push records readiness, so it cannot loop).
++      this.ensureDocumentScriptPolicy(wc, tab.id, navUrl)
+       const fb = this.httpsFallback.get(wc.id)
+       if (fb && (this.sameUrl(navUrl, fb.httpsUrl) || this.sameUrl(navUrl, fb.httpUrl))) {
+         this.httpsFallback.delete(wc.id)
+@@ -4867,11 +4876,15 @@ export class BrowserEngine {
+     if (prepared.httpsUpgraded) {
+       shieldManager.noteHttpsUpgrade(wc.id)
+       this.httpsFallback.set(wc.id, { httpUrl: prepared.httpUrl, httpsUrl: prepared.url })
+-      shieldManager.setTopUrl(wc.id, prepared.url)
+-      await wc.loadURL(prepared.url)
+-      return
+     }
+     if (prepared.url !== rawUrl) shieldManager.setTopUrl(wc.id, prepared.url)
++    // Programmatic loads (new tab, address bar, restore, interstitial retry)
++    // push trust + the no-scripting switch for the destination BEFORE the
++    // first byte is requested. Without this the site's first document runs
++    // scripts even while Block scripts is on, because uBO's CSP decision is
++    // made when the response headers arrive (the post-load sync is too late).
++    await shieldManager.syncForNavigation(wc.id, prepared.url).catch(() => false)
++    if (wc.isDestroyed()) return
+     await wc.loadURL(prepared.url)
+   }
+ 
+@@ -4907,12 +4920,48 @@ export class BrowserEngine {
+       shieldManager.noteHttpsUpgrade(wc.id)
+       this.httpsFallback.set(wc.id, { httpUrl: prepared.httpUrl, httpsUrl: prepared.url })
+     }
+-    void wc.loadURL(prepared.url).catch(() => {
+-      // did-fail-load handles the fallback
+-    })
++    // Same pre-load guarantee as loadTabUrl: the no-scripting switch must be
++    // in uBO before this document's response headers arrive.
++    void (async () => {
++      await shieldManager.syncForNavigation(wc.id, prepared.url).catch(() => false)
++      if (wc.isDestroyed()) return
++      await wc.loadURL(prepared.url).catch(() => {
++        // did-fail-load handles the fallback
++      })
++    })()
+     this.scheduleStatsBroadcast()
+   }
+ 
++  /**
++   * Guarantees that a committed main-frame document whose site has "Block
++   * scripts" on was loaded with uBO's no-scripting switch already set.
++   * Navigations that skip loadTabUrl (link clicks, redirects, meta refreshes)
++   * can reach uBO's header hook before the best-effort push from
++   * did-start-navigation lands; that document would then run scripts while
++   * Shields reports Block scripts on. Push now and reload once, bypassing the
++   * cache (same reason setShieldRule does). The push records readiness, so
++   * the reloaded document never triggers a second reload.
++   */
++  private ensureDocumentScriptPolicy(
++    wc: Electron.WebContents,
++    tabId: string,
++    navUrl: string
++  ): void {
++    if (wc.isDestroyed()) return
++    if (!shieldManager.needsBlockScriptsPolicy(wc.id, navUrl)) return
++    void shieldManager
++      .syncForNavigation(wc.id, navUrl)
++      .then((ready) => {
++        if (!ready || wc.isDestroyed()) return
++        if (this.views.get(tabId)?.view.webContents !== wc) return
++        if (!storeManager.get().tabs.some((t) => t.id === tabId)) return
++        const live = wc.getURL()
++        if (live && !this.sameUrl(live, navUrl)) return
++        wc.reloadIgnoringCache()
++      })
++      .catch(() => undefined)
++  }
++
+   /** Pushes stored site rules into the network blocker, then refreshes counts. */
+   private refreshShieldsForWebContents(wc: Electron.WebContents, tabId: string): void {
+     if (wc.isDestroyed()) return
+@@ -9998,6 +10047,10 @@ export class BrowserEngine {
+     if (Object.keys(clean).length === 0) return
+ 
+     shieldManager.setRule(partition, domain, clean)
++    // Brave-style immediate feedback: the rule is already persisted, so the
++    // popup, toolbar chip and any open view get the new effective state right
++    // away. Pushing to uBlock Origin and reloading continue below.
++    this.broadcastSnapshot()
+     await shieldManager.applyRuleToTab(wc.id, clean)
+     this.broadcastSnapshot()
+ 
+@@ -10047,6 +10100,9 @@ export class BrowserEngine {
+     if (!target) return
+     const { tab, wc, partition, domain } = target
+     shieldManager.resetRule(partition, domain)
++    // Publish the inherited (global default) state immediately; the uBlock
++    // Origin sync and reload follow.
++    this.broadcastSnapshot()
+     await shieldManager.syncTab(wc.id)
+     this.broadcastSnapshot()
+     setTimeout(() => {
