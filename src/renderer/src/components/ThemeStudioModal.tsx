@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Palette,
   Sparkles,
@@ -15,6 +15,11 @@ import {
   Check,
   Copy,
   Pipette,
+  Minus,
+  Plus,
+  Undo2,
+  RotateCcw,
+  Save,
   X
 } from 'lucide-react'
 import {
@@ -32,10 +37,45 @@ import {
 import { getGlassPreviewVars, parseThemeColor } from '../themeAccent'
 import { themeBackdropFor } from '../themeBackdrop'
 import { clampAccentForContrast, wallpaperTintSwatches } from '../../../shared/themeTokens'
+import {
+  COLORED_PICKER_DEFAULT_GRAIN,
+  COLORED_PICKER_DEFAULT_OPACITY,
+  COLORED_PICKER_MAX_NODES,
+  COLORED_PICKER_PRIMARY_ID,
+  activePickerColor,
+  activePickerNode,
+  addPickerNode,
+  colorAtFieldPosition,
+  colorForNode,
+  colorTintSourceForState,
+  createPickerStateForColor,
+  derivePickerTheme,
+  moveActivePickerNode,
+  movePickerNode,
+  normalizeColoredPickerState,
+  normalizePickerSymmetry,
+  pickerPositionForColor,
+  removePickerNode,
+  selectPickerNode,
+  setPickerSymmetry,
+  setPickerTuning
+} from '../../../shared/coloredPicker'
+import type { PickerThemeDerivation } from '../../../shared/coloredPicker'
+import {
+  appearancePatch,
+  normalizeGrainIntensity,
+  normalizeOpacityPercent,
+  normalizeTransparency,
+  opacityToTransparency,
+  pickerAppearanceFromSettings
+} from '../../../shared/appearance'
 import type {
+  ColoredPickerNode,
+  ColoredPickerPolarity,
+  ColoredPickerState,
+  ColoredPickerSymmetry,
   GlassStyle,
   HomeWallpaper,
-  LiquidGlassTint,
   LiquidGlassTuning,
   SidebarStyle,
   Space,
@@ -46,6 +86,7 @@ import logoUrl from '../assets/lenore-flame.png'
 import watermarkUrl from '../assets/lenore-watermark.png'
 import {
   LIQUID_GLASS_RANGES,
+  formatLiquidGlassTint,
   normalizeLiquidGlassTuning,
   normalizeSidebarStyle
 } from '../../../shared/sidebarStyle'
@@ -76,12 +117,6 @@ const normalizeTabLayout = (value: unknown): TabLayoutOption =>
 
 const normalizeSidebarPlacement = (value: unknown): SidebarPlacement =>
   value === 'floating' ? 'floating' : 'docked'
-
-const LIQUID_GLASS_TINT_OPTIONS: { value: LiquidGlassTint; label: string }[] = [
-  { value: 'transparent', label: 'Transparent' },
-  { value: 'white', label: 'White' },
-  { value: 'black', label: 'Black' }
-]
 
 /** Sliders shown only while Liquid Glass is the selected Glass mode. */
 const LIQUID_GLASS_SLIDERS: {
@@ -159,6 +194,12 @@ interface ThemeStudioModalProps {
   homeWallpaper?: HomeWallpaper | null
   /** Persistent Saved Wallpapers library (app-wide, newest first). */
   savedWallpapers?: HomeWallpaper[]
+  /** Shared Grain intensity 0-100% (Settings > Appearance); canonical source. */
+  grainIntensity?: number
+  /** Shared Transparency 0-100% (Settings > Appearance); inverse of Opacity. */
+  transparency?: number
+  /** Persists canonical Grain/Transparency through the existing settings path. */
+  onUpdateAppearance?: (patch: { grainIntensity?: number; transparency?: number }) => void
   onClose: () => void
   onUpdateTheme: (theme: SpaceTheme) => void
 }
@@ -250,6 +291,36 @@ const VIEW_TITLES: Record<StudioView, string> = {
   glass: 'Glass & Sliders'
 }
 
+/**
+ * Quiet period after the last scroll event before the palette grid re-checks
+ * which card (if any) sits under the stationary pointer. Keeps fast wheel or
+ * trackpad scrolling from firing a wave of card hover transitions through every
+ * intermediate card, without polling while idle. Long enough to bridge discrete
+ * mouse-wheel notches while spinning, short enough to feel immediate at rest.
+ */
+const PALETTE_SCROLL_SETTLE_MS = 120
+
+/** Trailing debounce for persisting theme edits (drag/slider input). */
+const THEME_COMMIT_DEBOUNCE_MS = 100
+
+/** Trailing debounce for coalescing shared Appearance (Grain/Transparency) IPC. */
+const APPEARANCE_DEBOUNCE_MS = 100
+
+/**
+ * Keeps a visited-but-inactive Studio view mounted (so its state and DOM stay
+ * alive) while skipping React reconciliation of its subtree until it becomes
+ * active again.
+ */
+const FreezeWhenInactive = React.memo<{ active: boolean; children: React.ReactNode }>(
+  function FreezeWhenInactive({ children }) {
+    return <>{children}</>
+  },
+  (prev, next) => !prev.active && !next.active
+)
+FreezeWhenInactive.displayName = 'FreezeWhenInactive'
+
+type PickerPresetItem = (typeof PICKER_PRESETS)[number]
+
 /** Short studio copy for each palette card (the preset name is rendered separately). */
 const PALETTE_COPY: Record<string, string> = {
   'lenore-ocean': 'Deep cobalt blues with an electric edge for sharp, focused sessions.',
@@ -274,27 +345,27 @@ const PALETTE_COPY: Record<string, string> = {
 }
 
 /**
- * Advanced Color Picker model. The dot matrix has 13 hue columns and 13
- * saturation rows (vivid at the top, neutral at the bottom); the vertical
- * double-pill slider beside it sets HSL lightness (white at the top, black at
- * the bottom). The picked color is hsl(hue[col], sat[row], lightness).
+ * Zen-style multi-node "Colored" Picker presets. The picker field is a muted
+ * atmospheric plane (hue across, lightness/depth down) with draggable nodes;
+ * each preset stores its field position plus the colour sampled there, so
+ * clicking one lands on that exact muted hex.
  */
-const PICKER_COLS = 13
-const PICKER_ROWS = 13
-const PICKER_HUES = [352, 20, 44, 80, 106, 133, 157, 180, 208, 236, 263, 294, 327]
-const PICKER_SATS = Array.from(
-  { length: PICKER_ROWS },
-  (_, row) => 1 - (0.95 * row) / (PICKER_ROWS - 1)
-)
-const PICKER_LIGHT_MIN = 0.07
-const PICKER_LIGHT_MAX = 0.96
-const PICKER_PRESETS: { hex: string; name: string }[] = [
-  { hex: '#ef4444', name: 'Red' },
-  { hex: '#45a05e', name: 'Green' },
-  { hex: '#8fe22e', name: 'Lime' },
-  { hex: '#b58f8f', name: 'Mauve' },
-  { hex: '#56b1f2', name: 'Blue' },
-  { hex: '#0b0b0d', name: 'Black' }
+const PICKER_PRESETS: { hex: string; name: string; x: number; y: number }[] = [
+  { name: 'Clay', x: 0.03, y: 0.24 },
+  { name: 'Amber', x: 0.11, y: 0.3 },
+  { name: 'Moss', x: 0.28, y: 0.28 },
+  { name: 'Sage', x: 0.4, y: 0.22 },
+  { name: 'Tide', x: 0.52, y: 0.28 },
+  { name: 'Sky', x: 0.63, y: 0.24 },
+  { name: 'Iris', x: 0.76, y: 0.28 },
+  { name: 'Mauve', x: 0.91, y: 0.24 }
+].map((preset) => ({ ...preset, hex: colorAtFieldPosition(preset.x, preset.y) }))
+
+const PICKER_SYMMETRY_OPTIONS: { value: ColoredPickerSymmetry; label: string; title: string }[] = [
+  { value: 'single', label: 'Single', title: 'Independent nodes' },
+  { value: 'mirror-x', label: 'Mirror X', title: 'Mirror left / right across the vertical centre' },
+  { value: 'mirror-y', label: 'Mirror Y', title: 'Mirror top / bottom across the horizontal centre' },
+  { value: 'quad', label: 'Quad', title: 'Mirror across both axes (4 balanced nodes)' }
 ]
 
 /** Parses '#rgb' / '#rrggbb' (hash optional) into a lowercase '#rrggbb', or null. */
@@ -310,74 +381,10 @@ function normalizeHexColor(input: string): string | null {
   return null
 }
 
-function rgbToHsl(r: number, g: number, b: number): { h: number; s: number; l: number } {
-  const rn = r / 255
-  const gn = g / 255
-  const bn = b / 255
-  const max = Math.max(rn, gn, bn)
-  const min = Math.min(rn, gn, bn)
-  const l = (max + min) / 2
-  const d = max - min
-  let h = 0
-  let s = 0
-  if (d > 1e-6) {
-    s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
-    if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60
-    else if (max === gn) h = ((bn - rn) / d + 2) * 60
-    else h = ((rn - gn) / d + 4) * 60
-  }
-  return { h, s: Math.max(0, Math.min(1, s)), l: Math.max(0, Math.min(1, l)) }
-}
-
-function hslToHex(h: number, s: number, l: number): string {
-  const hn = ((h % 360) + 360) % 360
-  const sn = Math.max(0, Math.min(1, s))
-  const ln = Math.max(0, Math.min(1, l))
-  const c = (1 - Math.abs(2 * ln - 1)) * sn
-  const x = c * (1 - Math.abs(((hn / 60) % 2) - 1))
-  const m = ln - c / 2
-  let r = 0
-  let g = 0
-  let b = 0
-  if (hn < 60) [r, g, b] = [c, x, 0]
-  else if (hn < 120) [r, g, b] = [x, c, 0]
-  else if (hn < 180) [r, g, b] = [0, c, x]
-  else if (hn < 240) [r, g, b] = [0, x, c]
-  else if (hn < 300) [r, g, b] = [x, 0, c]
-  else [r, g, b] = [c, 0, x]
-  const channel = (v: number): string =>
-    Math.round((v + m) * 255)
-      .toString(16)
-      .padStart(2, '0')
-  return `#${channel(r)}${channel(g)}${channel(b)}`
-}
-
-/** Nearest dot-matrix hue column (circular hue distance). */
-function nearestPickerCol(h: number): number {
-  let best = 0
-  let bestD = 361
-  PICKER_HUES.forEach((ph, i) => {
-    const d = Math.abs(((((h - ph + 180) % 360) + 360) % 360) - 180)
-    if (d < bestD) {
-      bestD = d
-      best = i
-    }
-  })
-  return best
-}
-
-/** Nearest dot-matrix saturation row. */
-function nearestPickerRow(s: number): number {
-  let best = 0
-  let bestD = 2
-  PICKER_SATS.forEach((ps, i) => {
-    const d = Math.abs(ps - s)
-    if (d < bestD) {
-      bestD = d
-      best = i
-    }
-  })
-  return best
+/** Hex a swatch maps to on the chromatic field (swatches are approximated). */
+function fieldMappedPickerHex(raw: string): string {
+  const pos = pickerPositionForColor(raw)
+  return colorAtFieldPosition(pos.x, pos.y)
 }
 
 /**
@@ -416,6 +423,8 @@ const PresetCard = React.memo<{
         alt=""
         aria-hidden="true"
         draggable={false}
+        loading="lazy"
+        decoding="async"
       />
       <span className="ts-card-top">
         <span className="ts-card-badge" style={{ background: badgeBackground }}>
@@ -448,6 +457,143 @@ const PresetCard = React.memo<{
   )
 })
 PresetCard.displayName = 'PresetCard'
+
+/** Curated accent swatches, memoized so heavy studio updates skip the static row. */
+const AccentSwatches = React.memo<{
+  wallpaperPalette: WallpaperPalette | null
+  selectedId: string
+  onSelectWallpaper: () => void
+  onSelectPreset: (preset: SpaceTheme) => void
+}>(({ wallpaperPalette, selectedId, onSelectWallpaper, onSelectPreset }) => (
+  <div className="ts-swatches">
+    {wallpaperPalette && (
+      <button
+        type="button"
+        onClick={onSelectWallpaper}
+        title="Wallpaper"
+        aria-label="Wallpaper"
+        aria-pressed={selectedId === 'wallpaper'}
+        data-theme-dot="wallpaper"
+        className="ts-swatch"
+        style={{
+          background: `linear-gradient(135deg, ${wallpaperPalette.colors.join(', ')})`,
+          boxShadow:
+            selectedId === 'wallpaper'
+              ? '0 0 0 2px #0f0f12, 0 0 0 4px rgba(255, 255, 255, 0.88)'
+              : 'inset 0 0 0 1px rgba(255, 255, 255, 0.16)'
+        }}
+      />
+    )}
+    {CURATED_DOTS.map((preset) => {
+      const selected = selectedId === preset.id
+      return (
+        <button
+          key={preset.id}
+          type="button"
+          onClick={() => onSelectPreset(preset)}
+          title={preset.name}
+          aria-label={preset.name}
+          aria-pressed={selected}
+          className="ts-swatch"
+          style={{
+            background: `linear-gradient(135deg, ${preset.colors.join(', ')})`,
+            boxShadow: selected
+              ? '0 0 0 2px #0f0f12, 0 0 0 4px rgba(255, 255, 255, 0.88)'
+              : 'inset 0 0 0 1px rgba(255, 255, 255, 0.16)'
+          }}
+        />
+      )
+    })}
+  </div>
+))
+AccentSwatches.displayName = 'AccentSwatches'
+
+/** Memoized picker preset row: only re-renders when the selected hex flips. */
+const PickerPresetsRow = React.memo<{
+  selectedHex: string
+  onPick: (preset: PickerPresetItem) => void
+}>(({ selectedHex, onPick }) => (
+  <div className="ts-picker-presets" role="group" aria-label="Preset colors">
+    {PICKER_PRESETS.map((preset) => {
+      const on = preset.hex === selectedHex
+      return (
+        <button
+          key={preset.hex}
+          type="button"
+          className="ts-picker-preset"
+          data-picker-preset={preset.hex}
+          data-on={on ? 'true' : 'false'}
+          aria-pressed={on}
+          aria-label={`${preset.name} ${preset.hex.toUpperCase()}`}
+          title={`${preset.name} ${preset.hex.toUpperCase()}`}
+          style={{ '--pk-swatch': preset.hex } as React.CSSProperties}
+          onClick={() => onPick(preset)}
+        />
+      )
+    })}
+  </div>
+))
+PickerPresetsRow.displayName = 'PickerPresetsRow'
+
+/** Memoized symmetry control row: only re-renders when the mode changes. */
+const PickerSymmetryRow = React.memo<{
+  symmetry: ColoredPickerSymmetry
+  onSelect: (mode: ColoredPickerSymmetry) => void
+}>(({ symmetry, onSelect }) => (
+  <div className="ts-picker-sym" role="group" aria-label="Symmetry layout">
+    {PICKER_SYMMETRY_OPTIONS.map((opt) => {
+      const on = symmetry === opt.value
+      return (
+        <button
+          key={opt.value}
+          type="button"
+          className="ts-picker-sym-btn"
+          data-picker-symmetry={opt.value}
+          data-on={on ? 'true' : 'false'}
+          aria-pressed={on}
+          title={opt.title}
+          onClick={() => onSelect(opt.value)}
+        >
+          {opt.label}
+        </button>
+      )
+    })}
+  </div>
+))
+PickerSymmetryRow.displayName = 'PickerSymmetryRow'
+
+/** Memoized wallpaper-extracted swatch list (re-renders only when selection moves). */
+const ExtractedSwatches = React.memo<{
+  stops: { raw: string; accent: string }[]
+  selectedIndex: number
+  onApply: (index: number) => void
+}>(({ stops, selectedIndex, onApply }) => (
+  <div role="group" aria-label="Extracted wallpaper colors" className="ts-adv-swatches">
+    {stops.map((stop, i) => {
+      const selected = selectedIndex === i
+      return (
+        <button
+          key={stop.raw}
+          type="button"
+          onClick={() => onApply(i)}
+          title={`Apply ${stop.raw.toUpperCase()} (color ${i + 1} / ${stops.length})`}
+          aria-label={`Extracted color ${i + 1} of ${stops.length}: ${stop.raw.toUpperCase()}`}
+          aria-pressed={selected}
+          data-extracted-color={stop.raw}
+          data-stop-index={i + 1}
+          className="ts-adv-swatch"
+          style={{
+            background: stop.raw,
+            boxShadow: selected
+              ? `0 0 0 2px #111114, 0 0 0 4px ${stop.raw}, 0 0 18px -2px ${stop.raw}`
+              : 'inset 0 1px 0 rgba(255,255,255,0.3), 0 2px 6px rgba(0,0,0,0.45)'
+          }}
+        />
+      )
+    })}
+  </div>
+))
+ExtractedSwatches.displayName = 'ExtractedSwatches'
 
 /** Normalizes any theme for display in the studio (chrome defaults, no grain). */
 function normalizeDisplayTheme(theme: SpaceTheme): SpaceTheme {
@@ -517,6 +663,8 @@ function themeIdentity(theme: SpaceTheme): string {
     theme.websiteAppearance ?? '',
     theme.wallpaperOverride === true ? '1' : '0',
     theme.wallpaperTint ?? '',
+    theme.colorTintSource ?? '',
+    JSON.stringify(theme.colorPicker ?? null),
     theme.wallpaperPalette?.sourceFile ?? '',
     theme.wallpaperPalette?.accentOnDark ?? '',
     theme.wallpaperPalette?.accentOnLight ?? '',
@@ -540,10 +688,14 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
   onUpdateLiquidGlass,
   homeWallpaper = null,
   savedWallpapers = [],
+  grainIntensity,
+  transparency,
+  onUpdateAppearance,
   onClose,
   onUpdateTheme
 }) => {
   const lgTuning = normalizeLiquidGlassTuning(liquidGlass)
+  const [liquidDraft, setLiquidDraft] = useState<LiquidGlassTuning | null>(null)
   // The studio shows the *drawn* theme for the Space (the wallpaper palette
   // when a homepage wallpaper is active and not overridden) but persists edits
   // against the Space's own stored theme (`space.theme`), so the wallpaper
@@ -555,6 +707,17 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
   const sourceKey = themeIdentity(normalizeDisplayTheme(sourceTheme))
   const [theme, setTheme] = useState<SpaceTheme>(() => incomingDisplay)
   const [view, setView] = useState<StudioView>('palettes')
+  // Views mount their content on first visit only (lazy); visited views stay
+  // mounted but are frozen while inactive.
+  const [visitedViews, setVisitedViews] = useState<Record<StudioView, boolean>>({
+    palettes: true,
+    color: false,
+    glass: false
+  })
+  const selectView = useCallback((next: StudioView): void => {
+    setView(next)
+    setVisitedViews((prev) => (prev[next] ? prev : { ...prev, [next]: true }))
+  }, [])
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<'all' | 'vivid' | 'calm'>('all')
 
@@ -565,14 +728,121 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
   updateThemeRef.current = onUpdateTheme
   const saveTimerRef = useRef<number | null>(null)
 
-  // Pointer drags on the color picker are coalesced to one update per animation frame.
+  // Picker drags paint imperatively inside one rAF per frame; theme state and
+  // persistence are only committed once on pointerup (no mid-drag broadcasts).
   const pickerRafRef = useRef<number | null>(null)
-  const pendingPickRef = useRef<string | null>(null)
+  const pendingPickerPreviewRef = useRef<{
+    state: ColoredPickerState
+    hex: string
+  } | null>(null)
+  const pickerRootRef = useRef<HTMLDivElement | null>(null)
+  const pickerFieldRef = useRef<HTMLDivElement | null>(null)
+  const hexInputRef = useRef<HTMLInputElement | null>(null)
+  const countRef = useRef<HTMLSpanElement | null>(null)
+  const pickerStateRef = useRef<ColoredPickerState | null>(null)
+  const pickerDragRef = useRef<{
+    pointerId: number
+    nodeId: string
+    left: number
+    top: number
+    width: number
+    height: number
+    moved: boolean
+    /** True when adding a node already recorded the pre-add state. */
+    skipHistory: boolean
+  } | null>(null)
+  const endPickerDragRef = useRef<(pointerId?: number) => void>(() => {})
+  const applyPickerDragPointRef = useRef<
+    (pointerId: number, clientX: number, clientY: number) => void
+  >(() => {})
+  const extractedStopsRef = useRef<{ raw: string }[]>([])
+  const hexDraftRef = useRef<string | null>(null)
+  // Glass preview IPC is coalesced to one post per animation frame.
+  const previewRafRef = useRef<number | null>(null)
+  const pendingPreviewRef = useRef<SpaceTheme | null>(null)
+  // Shared Appearance (Grain/Transparency) IPC is debounced + flushed on release.
+  const appearanceTimerRef = useRef<number | null>(null)
+  const flushAppearanceRef = useRef<() => void>(() => {})
+  // Liquid Glass tuning IPC is debounced the same way.
+  const liquidTimerRef = useRef<number | null>(null)
+  const liquidDraftRef = useRef<LiquidGlassTuning | null>(null)
+  const onUpdateLiquidGlassRef = useRef(onUpdateLiquidGlass)
+  onUpdateLiquidGlassRef.current = onUpdateLiquidGlass
+  // Cached picker field rect (set on pointerdown / resize; never per frame).
+  const pickerRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(
+    null
+  )
+  // Nodes whose inline --pk-color drives only the chip + tune slider accents.
+  const pickerChipRef = useRef<HTMLSpanElement | null>(null)
+  const pickerOpacityRangeRef = useRef<HTMLInputElement | null>(null)
+  const pickerGrainRangeRef = useRef<HTMLInputElement | null>(null)
+  // Cached swatch DOM + mapped hex values for imperative drag paints.
+  const swatchCacheRef = useRef<{
+    scope: ParentNode
+    stopsRef: unknown
+    presets: { el: HTMLElement; hex: string }[]
+    extracted: { el: HTMLElement; mapped: string }[]
+  } | null>(null)
+  // Stable callbacks for memoized picker subcomponents.
+  const pickerPresetPickRef = useRef<(preset: PickerPresetItem) => void>(() => {})
+  const pickerSymmetrySelectRef = useRef<(mode: ColoredPickerSymmetry) => void>(() => {})
+  const applyStopRef = useRef<(index: number) => void>(() => {})
   // Hex field draft (null = show the live hex) + copy-to-clipboard feedback.
   const [hexDraft, setHexDraft] = useState<string | null>(null)
+  hexDraftRef.current = hexDraft
   const [hexCopied, setHexCopied] = useState(false)
   const copyTimerRef = useRef<number | null>(null)
   const nativeColorRef = useRef<HTMLInputElement | null>(null)
+  // Picker-specific Undo stack + Save feedback (kept out of the Space history).
+  const pickerHistoryRef = useRef<ColoredPickerState[]>([])
+  const [pickerCanUndo, setPickerCanUndo] = useState(false)
+  const [pickerSaved, setPickerSaved] = useState(false)
+  const savedTimerRef = useRef<number | null>(null)
+
+  // Palette grid hover is delegated and scroll-aware. Pointer moves only record
+  // coordinates; card hover lives in a data attribute (no React re-render) so
+  // fast scrolling can clear it immediately and re-hit-test once scrolling
+  // settles. Idle cards render no animation at all.
+  const paletteViewRef = useRef<HTMLElement | null>(null)
+  const paletteGridRef = useRef<HTMLDivElement | null>(null)
+  const paletteHoveredRef = useRef<HTMLElement | null>(null)
+  const palettePointerRef = useRef<{ x: number; y: number } | null>(null)
+  const paletteScrollingRef = useRef(false)
+  const paletteScrollTimerRef = useRef<number | null>(null)
+
+  const setPaletteHover = useCallback((card: HTMLElement | null): void => {
+    const previous = paletteHoveredRef.current
+    if (previous === card) return
+    if (previous) previous.removeAttribute('data-hovered')
+    if (card) card.setAttribute('data-hovered', 'true')
+    paletteHoveredRef.current = card
+  }, [])
+
+  // Hover is driven only by real pointer movement. Chromium dispatches
+  // synthetic pointerover/out events when content scrolls under a stationary
+  // cursor (before the scroll listener runs), which used to flash hover onto
+  // cards passing under the pointer. pointermove is not synthesized on scroll,
+  // and ignoring a repeat of the same coordinates also filters any synthetic
+  // move so scrolling can never activate intermediate cards.
+  const handlePalettePointerMove = useCallback(
+    (event: React.PointerEvent<HTMLElement>): void => {
+      const previous = palettePointerRef.current
+      if (previous && previous.x === event.clientX && previous.y === event.clientY) return
+      palettePointerRef.current = { x: event.clientX, y: event.clientY }
+      if (paletteScrollingRef.current) return
+      const grid = paletteGridRef.current
+      const target = event.target instanceof Element ? event.target : null
+      const card = target && grid ? (target.closest('.ts-card') as HTMLElement | null) : null
+      if (card && grid?.contains(card)) setPaletteHover(card)
+      else setPaletteHover(null)
+    },
+    [setPaletteHover]
+  )
+
+  const handlePalettePointerLeave = useCallback((): void => {
+    palettePointerRef.current = null
+    setPaletteHover(null)
+  }, [setPaletteHover])
 
   // Wallpaper preview / library UI state.
   const [wallpaperBusy, setWallpaperBusy] = useState(false)
@@ -627,7 +897,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
       // A color picked from the wallpaper's "From wallpaper" options: persist
       // it as a tint on top of the Space's own base preset (which stays intact
       // for when the wallpaper is removed) and lock the manual override.
-      return {
+      const next: SpaceTheme = {
         ...base,
         grain: 0,
         contrast: pickedTone ? display.contrast : base.contrast,
@@ -642,6 +912,13 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
         wallpaperOverride: true,
         wallpaperTint: display.wallpaperTint ?? base.wallpaperTint
       }
+      // Colored Picker state rides along only when the display theme carries
+      // it (picker interactions); a plain wallpaper-tint swatch clears it.
+      if (display.colorPicker) next.colorPicker = display.colorPicker
+      else delete next.colorPicker
+      if (display.colorTintSource) next.colorTintSource = display.colorTintSource
+      else delete next.colorTintSource
+      return next
     }
     if (display.id !== 'wallpaper') {
       // A manual palette (preset, custom hue, or explicit override): save it
@@ -674,6 +951,10 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
       wallpaperOverride: display.wallpaperOverride === true
     }
     delete next.wallpaperTint
+    if (display.colorPicker) next.colorPicker = display.colorPicker
+    else delete next.colorPicker
+    if (display.colorTintSource) next.colorTintSource = display.colorTintSource
+    else delete next.colorTintSource
     return next
   }
   const toPersistedRef = useRef(toPersisted)
@@ -698,16 +979,81 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
         saveTimerRef.current = null
         updateThemeRef.current(toPersistedRef.current(themeRef.current))
       }
+      if (appearanceTimerRef.current !== null) {
+        window.clearTimeout(appearanceTimerRef.current)
+        appearanceTimerRef.current = null
+        flushAppearanceRef.current()
+      }
+      if (liquidTimerRef.current !== null) {
+        window.clearTimeout(liquidTimerRef.current)
+        liquidTimerRef.current = null
+        if (onUpdateLiquidGlassRef.current && liquidDraftRef.current) {
+          onUpdateLiquidGlassRef.current(liquidDraftRef.current)
+        }
+      }
       if (pickerRafRef.current !== null) window.cancelAnimationFrame(pickerRafRef.current)
+      if (previewRafRef.current !== null) window.cancelAnimationFrame(previewRafRef.current)
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current)
     },
     []
   )
 
-  const commit = (next: SpaceTheme, immediate = false) => {
+  // Fast scrolling under a stationary cursor: clear hover on the first scroll
+  // tick and re-enable it only after scrolling settles (one-shot timer).
+  useEffect(() => {
+    const viewEl = paletteViewRef.current
+    if (!viewEl) return
+    const handleScroll = (): void => {
+      if (!paletteScrollingRef.current) {
+        paletteScrollingRef.current = true
+        viewEl.setAttribute('data-palette-scrolling', 'true')
+      }
+      setPaletteHover(null)
+      if (paletteScrollTimerRef.current !== null) {
+        window.clearTimeout(paletteScrollTimerRef.current)
+      }
+      paletteScrollTimerRef.current = window.setTimeout(() => {
+        paletteScrollTimerRef.current = null
+        paletteScrollingRef.current = false
+        viewEl.removeAttribute('data-palette-scrolling')
+        const pointer = palettePointerRef.current
+        const grid = paletteGridRef.current
+        if (!pointer || !grid) return
+        const hit = document.elementFromPoint(pointer.x, pointer.y)
+        const card = hit instanceof Element ? (hit.closest('.ts-card') as HTMLElement | null) : null
+        if (card && grid.contains(card)) setPaletteHover(card)
+      }, PALETTE_SCROLL_SETTLE_MS)
+    }
+    viewEl.addEventListener('scroll', handleScroll, { passive: true })
+    return () => {
+      viewEl.removeEventListener('scroll', handleScroll)
+      if (paletteScrollTimerRef.current !== null) {
+        window.clearTimeout(paletteScrollTimerRef.current)
+        paletteScrollTimerRef.current = null
+      }
+      paletteScrollingRef.current = false
+      viewEl.removeAttribute('data-palette-scrolling')
+    }
+  }, [setPaletteHover])
+
+  // Leaving the Palettes view clears any hover state and pending scroll timer.
+  useEffect(() => {
+    if (view === 'palettes') return
+    paletteScrollingRef.current = false
+    palettePointerRef.current = null
+    if (paletteScrollTimerRef.current !== null) {
+      window.clearTimeout(paletteScrollTimerRef.current)
+      paletteScrollTimerRef.current = null
+    }
+    paletteViewRef.current?.removeAttribute('data-palette-scrolling')
+    setPaletteHover(null)
+  }, [view, setPaletteHover])
+
+  // Stable identity so memoized preset cards / swatches skip unrelated renders.
+  const commit = useCallback((next: SpaceTheme, immediate = false): void => {
     // Grain stays at 0 so the glass never picks up the dusty texture again.
     const clean: SpaceTheme = { ...next, grain: 0 }
-    const persisted = toPersisted(clean)
     themeRef.current = clean
     setTheme(clean)
     if (saveTimerRef.current !== null) {
@@ -715,14 +1061,22 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
       saveTimerRef.current = null
     }
     if (immediate) {
-      onUpdateTheme(persisted)
+      updateThemeRef.current(toPersistedRef.current(clean))
       return
     }
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null
-      updateThemeRef.current(toPersistedRef.current(clean))
-    }, 220)
-  }
+      updateThemeRef.current(toPersistedRef.current(themeRef.current))
+    }, THEME_COMMIT_DEBOUNCE_MS)
+  }, [])
+
+  /** Persists the latest pending debounced theme edit right now (drag end / close). */
+  const flushThemeSave = useCallback((): void => {
+    if (saveTimerRef.current === null) return
+    window.clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = null
+    updateThemeRef.current(toPersistedRef.current(themeRef.current))
+  }, [])
 
   // The wallpaper palette attached to the Space (null when no wallpaper).
   const wallpaperPalette = drawnTheme.wallpaperPalette ?? sourceTheme.wallpaperPalette ?? null
@@ -858,12 +1212,16 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
   // themeWithWallpaper / resolveUiMode: unset / 'auto' / 'dark' all draw dark).
   const wallpaperTintUiContrast: 'light' | 'dark' =
     resolveUiMode(sourceTheme) === 'light' ? 'dark' : 'light'
-  const wallpaperSwatches = wallpaperPalette
-    ? wallpaperTintSwatches(wallpaperPalette).map((raw) => ({
-        raw,
-        accent: clampAccentForContrast(raw, wallpaperTintUiContrast)
-      }))
-    : []
+  const wallpaperSwatches = useMemo(
+    () =>
+      wallpaperPalette
+        ? wallpaperTintSwatches(wallpaperPalette).map((raw) => ({
+            raw,
+            accent: clampAccentForContrast(raw, wallpaperTintUiContrast)
+          }))
+        : [],
+    [wallpaperPalette, wallpaperTintUiContrast]
+  )
 
   // ---------------------------------------------------------------------------
   // Advanced Color Picker. The card beside the extracted-colors panel is a
@@ -879,6 +1237,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
   // picker's selection in sync when they are applied.
   // ---------------------------------------------------------------------------
   const extractedStops = wallpaperSwatches
+  extractedStopsRef.current = extractedStops
   const stopCount = extractedStops.length
   const hasStops = stopCount > 0
 
@@ -912,75 +1271,396 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
     theme.wallpaperOverride === true && typeof theme.wallpaperTint === 'string'
       ? normalizeHexColor(theme.wallpaperTint)
       : null
-  const pickerHex = (
+  const fallbackPickerHex = (
     pickedTint ??
     (hasStops && theme.wallpaperOverride !== true
       ? extractedStops[nearestStopRaw].raw
       : theme.accent)
   ).toLowerCase()
-  const pickerHexUpper = pickerHex.toUpperCase()
-  const pickerRgb = parseThemeColor(pickerHex) ?? { r: 128, g: 128, b: 128 }
-  const pickerHsl = rgbToHsl(pickerRgb.r, pickerRgb.g, pickerRgb.b)
-  const pickerCol = nearestPickerCol(pickerHsl.h)
-  const pickerRow = nearestPickerRow(pickerHsl.s)
-  const pickerLight = Math.max(PICKER_LIGHT_MIN, Math.min(PICKER_LIGHT_MAX, pickerHsl.l))
-  const pickerHueColor = hslToHex(PICKER_HUES[pickerCol], 0.9, 0.55)
-  // Lightness slider thumb position (0 = top / white, 1 = bottom / black).
-  const pickerLightT = 1 - pickerLight
-  // Index of the extracted stop the current color matches exactly, if any.
-  const matchedStop = extractedStops.findIndex((s) => s.raw.toLowerCase() === pickerHex)
-
-  // Static dot colors: one per (hue column, saturation row) cell.
-  const pickerDots = useMemo(() => {
-    const list: { col: number; row: number; color: string }[] = []
-    for (let row = 0; row < PICKER_ROWS; row++) {
-      for (let col = 0; col < PICKER_COLS; col++) {
-        list.push({ col, row, color: hslToHex(PICKER_HUES[col], PICKER_SATS[row], 0.56) })
+  // Zen-style multi-node picker: stored state when present (legacy profiles
+  // stay without one until the user touches the picker), otherwise derived
+  // from the current accent so the field has a sensible starting node.
+  const storedPickerState = useMemo<ColoredPickerState>(
+    () =>
+      theme.colorPicker
+        ? normalizeColoredPickerState(theme.colorPicker, fallbackPickerHex)
+        : createPickerStateForColor(fallbackPickerHex),
+    [theme.colorPicker, fallbackPickerHex]
+  )
+  // Shared Appearance settings are canonical: picker Grain mirrors Grain
+  // intensity 1:1 and picker Opacity is 100 - Transparency. Stored picker
+  // tuning fields are kept as unit mirrors for derivePickerTheme/persistence.
+  // Local state keeps drags instant while IPC is debounced (see queueAppearance).
+  const initialAppearance = pickerAppearanceFromSettings(
+    grainIntensity !== undefined
+      ? grainIntensity
+      : Math.round((storedPickerState.grain ?? COLORED_PICKER_DEFAULT_GRAIN) * 100),
+    transparency !== undefined
+      ? transparency
+      : opacityToTransparency(
+          Math.round((storedPickerState.opacity ?? COLORED_PICKER_DEFAULT_OPACITY) * 100)
+        )
+  )
+  const [appearance, setAppearance] = useState<{ grainIntensity: number; transparency: number }>(
+    () => ({
+      grainIntensity: initialAppearance.grainIntensity,
+      transparency: initialAppearance.transparency
+    })
+  )
+  const appearanceRef = useRef(appearance)
+  appearanceRef.current = appearance
+  // Last values handed to the settings path (equality guard against loops).
+  const appearanceSentRef = useRef({
+    grainIntensity: initialAppearance.grainIntensity,
+    transparency: initialAppearance.transparency
+  })
+  // Adopt external Appearance changes only while no local IPC is pending, so
+  // our own broadcast can never overwrite or echo back into another update.
+  useEffect(() => {
+    if (appearanceTimerRef.current !== null) return
+    if (grainIntensity === undefined && transparency === undefined) return
+    setAppearance((prev) => {
+      const nextGrain =
+        grainIntensity !== undefined ? normalizeGrainIntensity(grainIntensity) : prev.grainIntensity
+      const nextTransparency =
+        transparency !== undefined ? normalizeTransparency(transparency) : prev.transparency
+      if (
+        nextGrain === prev.grainIntensity &&
+        nextTransparency === prev.transparency
+      ) {
+        return prev
       }
+      appearanceSentRef.current = {
+        grainIntensity: nextGrain,
+        transparency: nextTransparency
+      }
+      return { grainIntensity: nextGrain, transparency: nextTransparency }
+    })
+  }, [grainIntensity, transparency])
+  // Adopt external Liquid Glass tuning once no local IPC is pending.
+  useEffect(() => {
+    if (liquidTimerRef.current !== null) return
+    liquidDraftRef.current = null
+    setLiquidDraft(null)
+  }, [liquidGlass])
+  const canonicalAppearance = useMemo(
+    () => pickerAppearanceFromSettings(appearance.grainIntensity, appearance.transparency),
+    [appearance.grainIntensity, appearance.transparency]
+  )
+  const pickerState = useMemo<ColoredPickerState>(
+    () =>
+      setPickerTuning(storedPickerState, {
+        opacity: canonicalAppearance.opacity,
+        grain: canonicalAppearance.grain
+      }),
+    [storedPickerState, canonicalAppearance.opacity, canonicalAppearance.grain]
+  )
+  if (!pickerDragRef.current) pickerStateRef.current = pickerState
+  const pickerActive = activePickerNode(pickerState)
+  const pickerHex = colorForNode(pickerActive)
+  const pickerHexUpper = pickerHex.toUpperCase()
+  const pickerTintSource = colorTintSourceForState(pickerState)
+  const pickerSymmetry = normalizePickerSymmetry(pickerState.symmetry)
+  const pickerOpacityPercent = canonicalAppearance.opacityPercent
+  const pickerGrainPercent = canonicalAppearance.grainPercent
+  const pickerPolarity: ColoredPickerPolarity = resolveUiMode(theme) === 'light' ? 'light' : 'dark'
+  const canRemovePickerNode =
+    pickerSymmetry === 'single' &&
+    pickerState.nodes.length > 1 &&
+    pickerState.activeId !== COLORED_PICKER_PRIMARY_ID
+  const canAddPickerNode =
+    pickerSymmetry === 'single' && pickerState.nodes.length < COLORED_PICKER_MAX_NODES
+  // Index of the extracted stop the current color matches on the muted field.
+  const matchedStop = useMemo(
+    () => extractedStops.findIndex((s) => fieldMappedPickerHex(s.raw) === pickerHex),
+    [extractedStops, pickerHex]
+  )
+  // Only node geometry / selection changes need the imperative DOM sync; tuning
+  // (opacity/grain) and unrelated theme edits must not force layout reads.
+  const pickerNodesKey =
+    pickerState.nodes.map((n) => `${n.id}:${n.x.toFixed(4)}:${n.y.toFixed(4)}`).join('|') +
+    `|${pickerState.activeId}|${pickerState.symmetry}`
+
+  const [pickerDragging, setPickerDragging] = useState(false)
+  const dragActive = pickerDragging || pickerDragRef.current !== null
+
+  /** Positions the node elements with compositor transforms from pickerStateRef. */
+  const syncPickerNodeDom = useCallback((): void => {
+    const root = pickerRootRef.current
+    const field = pickerFieldRef.current
+    const state = pickerStateRef.current
+    if (!root || !field || !state) return
+    const rect = field.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    pickerRectRef.current = {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height
     }
-    return list
+    root.querySelectorAll<HTMLElement>('[data-picker-node-id]').forEach((el) => {
+      const id = el.getAttribute('data-picker-node-id')
+      const node = state.nodes.find((n) => n.id === id)
+      if (!node) return
+      el.style.transform = `translate3d(${(node.x * rect.width).toFixed(2)}px, ${(node.y * rect.height).toFixed(2)}px, 0) translate(-50%, -50%)`
+      const active = node.id === state.activeId
+      if ((el.getAttribute('data-active') === 'true') !== active) {
+        el.setAttribute('data-active', active ? 'true' : 'false')
+      }
+    })
   }, [])
 
-  /** Applies any picked color as the Space's theme (gradient + accent, live preview, saved). */
-  const applyPickerColor = (raw: string): void => {
-    const hex = normalizeHexColor(raw)
-    if (!hex) return
-    pendingPickRef.current = null
-    if (wallpaperPalette) {
-      handleSelectWallpaperTint(hex)
-      return
-    }
-    // No wallpaper behind the Space: recolor its own theme directly — the
-    // gradient stops follow the picked color, not just the accent.
-    const base = sourceRef.current
-    // Single source of truth: Dark UI unless the Space's Tone is 'light'.
-    const contrast: 'dark' | 'light' = contrastForUiMode(resolveUiMode(base))
-    const accent = clampAccentForContrast(hex, contrast)
-    const colors = colorsFromPickedColor(hex, contrast) ?? base.colors
-    commit(
-      {
-        ...base,
-        id: 'custom',
-        name: 'Custom Theme',
-        colors,
-        accent,
-        presetSource: 'custom'
-      },
-      true
-    )
+  useLayoutEffect(() => {
+    if (view !== 'color' || pickerDragRef.current) return
+    syncPickerNodeDom()
+  }, [pickerNodesKey, view, syncPickerNodeDom])
+
+  useEffect(() => {
+    if (view !== 'color') return
+    const field = pickerFieldRef.current
+    if (!field) return
+    const ro = new ResizeObserver(() => {
+      if (!pickerDragRef.current) syncPickerNodeDom()
+    })
+    ro.observe(field)
+    return () => ro.disconnect()
+  }, [view, visitedViews.color, syncPickerNodeDom])
+
+  const pushPickerHistory = (prev: ColoredPickerState | null): void => {
+    if (!prev) return
+    const stack = pickerHistoryRef.current
+    const last = stack[stack.length - 1]
+    if (last && JSON.stringify(last) === JSON.stringify(prev)) return
+    stack.push(prev)
+    if (stack.length > 30) stack.shift()
+    setPickerCanUndo(true)
   }
 
-  /** Coalesces drag updates to one apply per animation frame. */
-  const queuePick = (hex: string): void => {
-    pendingPickRef.current = hex
+  /**
+   * Applies a picker state: derives ordered gradient stops, accent token,
+   * tint-source and polarity from the node list, then commits the theme once.
+   * Glass details (style, opacity, tint, blur, darken, liquid tuning) are
+   * spread from the existing theme untouched.
+   */
+  const applyPickerTheme = (
+    next: ColoredPickerState,
+    immediate = true,
+    opts: { history?: boolean; polarity?: ColoredPickerPolarity; toneMode?: ToneMode } = {}
+  ): void => {
+    const prev = pickerStateRef.current
+    if (opts.history !== false && prev && JSON.stringify(prev) !== JSON.stringify(next)) {
+      pushPickerHistory(prev)
+    }
+    const base = sourceRef.current
+    const polarity: ColoredPickerPolarity =
+      opts.polarity ?? (resolveUiMode(base) === 'light' ? 'light' : 'dark')
+    const derived = derivePickerTheme(next, { polarity })
+    const hex = activePickerColor(next)
+    const pickerFields = {
+      colorPicker: next,
+      colorTintSource: derived.tintSource
+    }
+    pickerStateRef.current = next
+    setPickerSaved(false)
+    if (wallpaperPalette) {
+      handleSelectWallpaperTint(hex, immediate, pickerFields, derived, opts.toneMode)
+    } else {
+      // No wallpaper palette is active: recolor the Space's own theme from the
+      // ordered picker nodes + polarity + opacity/grain.
+      commit(
+        {
+          ...base,
+          id: 'custom',
+          name: 'Custom Theme',
+          colors: derived.colors,
+          accent: derived.accent,
+          contrast: derived.contrast,
+          toneMode: opts.toneMode ?? base.toneMode ?? polarity,
+          presetSource: 'custom',
+          ...pickerFields
+        },
+        immediate
+      )
+    }
+  }
+
+  /** Moves the active node to the nearest chromatic position for a hex color. */
+  const applyPickerColor = (raw: string, immediate = true): void => {
+    const hex = normalizeHexColor(raw)
+    if (!hex) return
+    const pos = pickerPositionForColor(hex)
+    const current = pickerStateRef.current ?? pickerState
+    applyPickerTheme(moveActivePickerNode(current, pos.x, pos.y), immediate)
+  }
+
+  /**
+   * Paints a drag preview straight onto the DOM (no React render, no theme
+   * commit, no IPC). Runs inside the picker's single rAF per frame.
+   */
+  const paintPickerPreview = useCallback((state: ColoredPickerState, hex: string): void => {
+    const root = pickerRootRef.current
+    const field = pickerFieldRef.current
+    if (!root || !field) return
+    const rect = pickerRectRef.current
+    const tint = colorTintSourceForState(state)
+    root.setAttribute('data-picker-hex', hex)
+    root.setAttribute('data-active-node', state.activeId)
+    root.setAttribute('data-tint-source', tint)
+    // Only the chip + tune slider accents consume --pk-color; writing it on
+    // those two elements avoids invalidating the whole picker per frame.
+    pickerChipRef.current?.style.setProperty('--pk-color', hex)
+    pickerOpacityRangeRef.current?.style.setProperty('--pk-color', hex)
+    pickerGrainRangeRef.current?.style.setProperty('--pk-color', hex)
+    if (rect && rect.width > 0 && rect.height > 0) {
+      root.querySelectorAll<HTMLElement>('[data-picker-node-id]').forEach((el) => {
+        const id = el.getAttribute('data-picker-node-id')
+        const node = state.nodes.find((n) => n.id === id)
+        if (!node) return
+        el.style.transform = `translate3d(${(node.x * rect.width).toFixed(2)}px, ${(node.y * rect.height).toFixed(2)}px, 0) translate(-50%, -50%)`
+        const active = node.id === state.activeId
+        if ((el.getAttribute('data-active') === 'true') !== active) {
+          el.setAttribute('data-active', active ? 'true' : 'false')
+        }
+      })
+      const active = state.nodes.find((n) => n.id === state.activeId) ?? state.nodes[0]
+      field.setAttribute('aria-valuenow', String(Math.round((active?.x ?? 0) * 100)))
+      field.setAttribute(
+        'aria-valuetext',
+        `${hex.toUpperCase()}, ${Math.round((active?.x ?? 0) * 100)}% hue, ${Math.round((active?.y ?? 0) * 100)}% depth`
+      )
+    }
+    const upper = hex.toUpperCase()
+    const input = hexInputRef.current
+    if (input && hexDraftRef.current === null && document.activeElement !== input) {
+      input.value = upper
+    }
+    const native = nativeColorRef.current
+    if (native && native.value.toLowerCase() !== hex) native.value = hex
+    // Cached preset + extracted swatch DOM lists (no per-frame querySelectorAll
+    // and no per-frame color math for every extracted stop).
+    const scope = root.closest('.ts-adv-layout') ?? root
+    const stops = extractedStopsRef.current
+    let cache = swatchCacheRef.current
+    if (
+      !cache ||
+      cache.scope !== scope ||
+      cache.stopsRef !== stops ||
+      cache.extracted.length !== stops.length ||
+      (cache.presets.length > 0 && !cache.presets[0].el.isConnected) ||
+      (cache.extracted.length > 0 && !cache.extracted[0].el.isConnected)
+    ) {
+      cache = {
+        scope,
+        stopsRef: stops,
+        presets: [...scope.querySelectorAll<HTMLElement>('[data-picker-preset]')].map((el) => ({
+          el,
+          hex: (el.getAttribute('data-picker-preset') ?? '').toLowerCase()
+        })),
+        extracted: [...scope.querySelectorAll<HTMLElement>('[data-extracted-color]')].map(
+          (el) => ({
+            el,
+            mapped: fieldMappedPickerHex(el.getAttribute('data-extracted-color') ?? '')
+          })
+        )
+      }
+      swatchCacheRef.current = cache
+    }
+    for (const preset of cache.presets) {
+      const on = preset.hex === hex
+      if ((preset.el.getAttribute('data-on') === 'true') !== on) {
+        preset.el.setAttribute('data-on', on ? 'true' : 'false')
+        preset.el.setAttribute('aria-pressed', on ? 'true' : 'false')
+      }
+    }
+    let matchedExtracted = false
+    for (const item of cache.extracted) {
+      const on = !matchedExtracted && item.mapped === hex
+      if (on) matchedExtracted = true
+      if ((item.el.getAttribute('aria-pressed') === 'true') !== on) {
+        item.el.setAttribute('aria-pressed', on ? 'true' : 'false')
+      }
+    }
+    const count = countRef.current
+    if (count) {
+      const match = cache.extracted.findIndex((item) => item.mapped === hex)
+      count.textContent = match >= 0 ? `${match + 1}/${cache.extracted.length}` : upper
+    }
+  }, [])
+
+  /** Coalesces drag previews to one DOM paint per animation frame. */
+  const queuePickerPreview = (state: ColoredPickerState, hex: string): void => {
+    pendingPickerPreviewRef.current = { state, hex }
     if (pickerRafRef.current !== null) return
     pickerRafRef.current = window.requestAnimationFrame(() => {
       pickerRafRef.current = null
-      const next = pendingPickRef.current
-      pendingPickRef.current = null
-      if (next) applyPickerColor(next)
+      const next = pendingPickerPreviewRef.current
+      pendingPickerPreviewRef.current = null
+      if (next) paintPickerPreview(next.state, next.hex)
     })
   }
+
+  /** Ends a node drag: release capture, paint the final state, commit + save once. */
+  const endPickerDrag = (pointerId?: number): void => {
+    const drag = pickerDragRef.current
+    if (!drag) return
+    if (pointerId !== undefined && pointerId !== drag.pointerId) return
+    pickerDragRef.current = null
+    const el = pickerFieldRef.current
+    if (el) {
+      try {
+        if (el.hasPointerCapture(drag.pointerId)) el.releasePointerCapture(drag.pointerId)
+      } catch {
+        /* capture already released */
+      }
+    }
+    if (pickerRafRef.current !== null) {
+      window.cancelAnimationFrame(pickerRafRef.current)
+      pickerRafRef.current = null
+    }
+    const finalPreview = pendingPickerPreviewRef.current
+    pendingPickerPreviewRef.current = null
+    if (finalPreview) paintPickerPreview(finalPreview.state, finalPreview.hex)
+    setPickerDragging(false)
+    const finalState = finalPreview?.state ?? pickerStateRef.current
+    if (finalState && drag.moved) {
+      applyPickerTheme(finalState, true, { history: !drag.skipHistory })
+    } else syncPickerNodeDom()
+  }
+  endPickerDragRef.current = endPickerDrag
+
+  // Pointer tracking is window-level so a drag keeps following the pointer even
+  // if Chromium drops implicit capture or the window briefly blurs mid-drag
+  // (both observed intermittently on Windows). A drag ends on pointerup/cancel,
+  // when the document is hidden, or as soon as a move reports no buttons held
+  // (and a fresh pointerdown ends any stale drag first), so it cannot get stuck.
+  useEffect(() => {
+    const onWindowMove = (e: PointerEvent): void => {
+      const drag = pickerDragRef.current
+      if (!drag || drag.pointerId !== e.pointerId) return
+      if (e.pointerType === 'mouse' && e.buttons === 0) {
+        endPickerDragRef.current(e.pointerId)
+        return
+      }
+      e.preventDefault()
+      applyPickerDragPointRef.current(e.pointerId, e.clientX, e.clientY)
+    }
+    const onWindowEnd = (e: PointerEvent): void => {
+      endPickerDragRef.current(e.pointerId)
+    }
+    const onVisibilityChange = (): void => {
+      if (document.visibilityState === 'hidden') endPickerDragRef.current()
+    }
+    window.addEventListener('pointermove', onWindowMove, true)
+    window.addEventListener('pointerup', onWindowEnd, true)
+    window.addEventListener('pointercancel', onWindowEnd, true)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('pointermove', onWindowMove, true)
+      window.removeEventListener('pointerup', onWindowEnd, true)
+      window.removeEventListener('pointercancel', onWindowEnd, true)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [])
 
   // Apply the extracted color at `index` (side-panel swatch button).
   const applyStop = (index: number): void => {
@@ -990,79 +1670,302 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
     if (stop) applyPickerColor(stop.raw)
   }
 
-  /** Color for a matrix cell at the given lightness (0..1). */
-  const pickerColorAt = (col: number, row: number, light: number): string =>
-    hslToHex(PICKER_HUES[col], PICKER_SATS[row], light)
-
-  // Drag / click on the dot matrix: snap to the cell under the pointer.
+  // Pointer drag / click on the chromatic field: drag a node under the pointer,
+  // or drag the active node to the clicked position. Coordinates are clamped
+  // strictly to [0, 1] from the measured field rect.
   const handleFieldPointer = (e: React.PointerEvent<HTMLDivElement>): void => {
-    if (e.type === 'pointermove' && e.buttons !== 1) return
     if (e.type === 'pointerdown') {
+      if (e.button !== 0) return
+      // A new press means any previous drag never saw its pointerup (e.g. it
+      // was released outside the window); finish it before starting fresh.
+      if (pickerDragRef.current) endPickerDrag()
+      const el = e.currentTarget
+      const rect = el.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return
+      pickerRectRef.current = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height
+      }
       e.preventDefault()
-      e.currentTarget.setPointerCapture(e.pointerId)
-      e.currentTarget.focus({ preventScroll: true })
+      try {
+        el.setPointerCapture(e.pointerId)
+      } catch {
+        /* capture unavailable: window pointerup fallback still ends the drag */
+      }
+      el.focus({ preventScroll: true })
+      let state = pickerStateRef.current ?? pickerState
+      const target = e.target instanceof Element ? e.target : null
+      const nodeEl = target?.closest('[data-picker-node-id]') as HTMLElement | null
+      const hitId = nodeEl?.getAttribute('data-picker-node-id') ?? ''
+      const hitNode = state.nodes.some((n) => n.id === hitId)
+      let nodeId = state.activeId
+      let skipHistory = false
+      let movedOnDown = false
+      if (hitNode) {
+        nodeId = hitId
+        if (nodeId !== state.activeId) {
+          state = selectPickerNode(state, nodeId)
+          movedOnDown = true
+        }
+      } else if (
+        normalizePickerSymmetry(state.symmetry) === 'single' &&
+        state.nodes.length < COLORED_PICKER_MAX_NODES
+      ) {
+        // Clicking empty field space adds a new node at that point (Zen style)
+        // and immediately starts dragging it. Commit the added node first so
+        // React renders its element before pointermove paints transforms.
+        const clickedX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+        const clickedY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+        const added = addPickerNode(state, { x: clickedX, y: clickedY })
+        if (added.nodes.length > state.nodes.length) {
+          applyPickerTheme(added, true)
+          state = added
+          nodeId = added.activeId
+          skipHistory = true
+          movedOnDown = true
+        }
+      }
+      pickerDragRef.current = {
+        pointerId: e.pointerId,
+        nodeId,
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        // An empty-field click moves (or adds) a node at the pointer position;
+        // a node hit only moves if the pointer actually travels (or selection changed).
+        moved: !hitNode || movedOnDown,
+        skipHistory
+      }
+      pickerStateRef.current = state
+      setPickerDragging(true)
+    } else {
+      // pointerup / pointercancel
+      endPickerDrag(e.pointerId)
+      return
     }
-    const dots = e.currentTarget.querySelector('.ts-picker-dots')
-    if (!dots) return
-    const rect = dots.getBoundingClientRect()
-    if (!rect.width || !rect.height) return
-    const col = Math.max(
-      0,
-      Math.min(PICKER_COLS - 1, Math.floor(((e.clientX - rect.left) / rect.width) * PICKER_COLS))
-    )
-    const row = Math.max(
-      0,
-      Math.min(PICKER_ROWS - 1, Math.floor(((e.clientY - rect.top) / rect.height) * PICKER_ROWS))
-    )
-    queuePick(pickerColorAt(col, row, pickerLight))
+    // On pointerdown, update the node immediately to the pointer position.
+    applyPickerDragPointRef.current(e.pointerId, e.clientX, e.clientY)
   }
 
-  // Keyboard on the dot matrix: arrows step hue (left/right) and saturation
-  // (up/down); Home/End jump to the red / pink end of the hue row.
+  // Moves the dragged node to a viewport point, clamped to the field rect.
+  const applyPickerDragPoint = (pointerId: number, clientX: number, clientY: number): void => {
+    const drag = pickerDragRef.current
+    if (!drag || drag.pointerId !== pointerId || drag.width <= 0 || drag.height <= 0) return
+    const x = Math.max(0, Math.min(1, (clientX - drag.left) / drag.width))
+    const y = Math.max(0, Math.min(1, (clientY - drag.top) / drag.height))
+    const current = pickerStateRef.current
+    if (!current) return
+    const next = movePickerNode(current, drag.nodeId, x, y)
+    const movedNode = next.nodes.find((n) => n.id === drag.nodeId)
+    const prevNode = current.nodes.find((n) => n.id === drag.nodeId)
+    if (
+      movedNode &&
+      prevNode &&
+      (Math.abs(movedNode.x - prevNode.x) > 1e-6 || Math.abs(movedNode.y - prevNode.y) > 1e-6)
+    ) {
+      drag.moved = true
+    }
+    pickerStateRef.current = next
+    queuePickerPreview(next, colorForNode(movedNode ?? next.nodes[0]))
+  }
+  applyPickerDragPointRef.current = applyPickerDragPoint
+
+  // Keyboard on the field: arrows move the active node in 2% steps
+  // (Shift = 10%); Home/End jump across hue.
   const handleFieldKey = (e: React.KeyboardEvent<HTMLDivElement>): void => {
-    let col = pickerCol
-    let row = pickerRow
-    if (e.key === 'ArrowLeft') col -= 1
-    else if (e.key === 'ArrowRight') col += 1
-    else if (e.key === 'ArrowUp') row -= 1
-    else if (e.key === 'ArrowDown') row += 1
-    else if (e.key === 'Home') col = 0
-    else if (e.key === 'End') col = PICKER_COLS - 1
-    else return
-    e.preventDefault()
-    col = Math.max(0, Math.min(PICKER_COLS - 1, col))
-    row = Math.max(0, Math.min(PICKER_ROWS - 1, row))
-    if (col === pickerCol && row === pickerRow) return
-    applyPickerColor(pickerColorAt(col, row, pickerLight))
-  }
-
-  // Drag / click on the lightness slider (top = white, bottom = black).
-  const handleLightPointer = (e: React.PointerEvent<HTMLDivElement>): void => {
-    if (e.type === 'pointermove' && e.buttons !== 1) return
-    if (e.type === 'pointerdown') {
-      e.preventDefault()
-      e.currentTarget.setPointerCapture(e.pointerId)
-      e.currentTarget.focus({ preventScroll: true })
+    const current = pickerStateRef.current ?? pickerState
+    const active = activePickerNode(current)
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (active.id !== COLORED_PICKER_PRIMARY_ID) {
+        e.preventDefault()
+        handleRemoveNode(active.id)
+      }
+      return
     }
-    const rect = e.currentTarget.getBoundingClientRect()
-    if (!rect.height) return
-    const t = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
-    const light = Math.max(PICKER_LIGHT_MIN, Math.min(PICKER_LIGHT_MAX, 1 - t))
-    queuePick(hslToHex(PICKER_HUES[pickerCol], PICKER_SATS[pickerRow], light))
-  }
-
-  // Keyboard on the lightness slider: 5% steps (Shift = 10%), Home/End extremes.
-  const handleLightKey = (e: React.KeyboardEvent<HTMLDivElement>): void => {
-    const step = e.shiftKey ? 0.1 : 0.05
-    let light = pickerLight
-    if (e.key === 'ArrowUp' || e.key === 'ArrowRight') light += step
-    else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') light -= step
-    else if (e.key === 'Home') light = PICKER_LIGHT_MAX
-    else if (e.key === 'End') light = PICKER_LIGHT_MIN
+    const step = e.shiftKey ? 0.1 : 0.02
+    let x = active.x
+    let y = active.y
+    if (e.key === 'ArrowLeft') x -= step
+    else if (e.key === 'ArrowRight') x += step
+    else if (e.key === 'ArrowUp') y -= step
+    else if (e.key === 'ArrowDown') y += step
+    else if (e.key === 'Home') x = 0
+    else if (e.key === 'End') x = 1
     else return
     e.preventDefault()
-    light = Math.max(PICKER_LIGHT_MIN, Math.min(PICKER_LIGHT_MAX, light))
-    applyPickerColor(pickerColorAt(pickerCol, pickerRow, light))
+    x = Math.max(0, Math.min(1, x))
+    y = Math.max(0, Math.min(1, y))
+    if (x === active.x && y === active.y) return
+    applyPickerTheme(moveActivePickerNode(current, x, y), true)
+  }
+
+  const handleSelectNode = (id: string): void => {
+    const current = pickerStateRef.current ?? pickerState
+    if (id === current.activeId) return
+    applyPickerTheme(selectPickerNode(current, id), true)
+  }
+
+  const handleAddNode = (): void => {
+    const current = pickerStateRef.current ?? pickerState
+    if (current.nodes.length >= COLORED_PICKER_MAX_NODES) return
+    const next = addPickerNode(current)
+    if (next.nodes.length === current.nodes.length) return
+    applyPickerTheme(next, true)
+  }
+
+  const handleRemoveNode = (id: string): void => {
+    const current = pickerStateRef.current ?? pickerState
+    if (id === COLORED_PICKER_PRIMARY_ID || current.nodes.length <= 1) return
+    if (normalizePickerSymmetry(current.symmetry) !== 'single') return
+    if (!current.nodes.some((n) => n.id === id)) return
+    const next = removePickerNode(current, id)
+    if (next.nodes.length === current.nodes.length) return
+    applyPickerTheme(next, true)
+  }
+
+  const handleSymmetry = (mode: ColoredPickerSymmetry): void => {
+    const current = pickerStateRef.current ?? pickerState
+    const next = setPickerSymmetry(current, mode)
+    if (JSON.stringify(next) === JSON.stringify(current)) return
+    applyPickerTheme(next, true)
+  }
+
+  // Stable identities for the memoized picker rows (handlers read live refs).
+  pickerPresetPickRef.current = (preset: PickerPresetItem): void => {
+    const current = pickerStateRef.current ?? pickerState
+    applyPickerTheme(moveActivePickerNode(current, preset.x, preset.y), true)
+  }
+  pickerSymmetrySelectRef.current = handleSymmetry
+  applyStopRef.current = applyStop
+  const handlePickerPresetPick = useCallback((preset: PickerPresetItem): void => {
+    pickerPresetPickRef.current(preset)
+  }, [])
+  const handleSymmetrySelect = useCallback((mode: ColoredPickerSymmetry): void => {
+    pickerSymmetrySelectRef.current(mode)
+  }, [])
+  const handleExtractedApply = useCallback((index: number): void => {
+    applyStopRef.current(index)
+  }, [])
+
+  /** Picker state's Opacity % (integer), independent of stale snapshot props. */
+  const pickerOpacityPercentOf = (state: ColoredPickerState | null): number =>
+    normalizeOpacityPercent(
+      Math.round((state?.opacity ?? COLORED_PICKER_DEFAULT_OPACITY) * 100)
+    )
+
+  /** Picker state's Grain % (integer), independent of stale snapshot props. */
+  const pickerGrainPercentOf = (state: ColoredPickerState | null): number =>
+    normalizeGrainIntensity(Math.round((state?.grain ?? COLORED_PICKER_DEFAULT_GRAIN) * 100))
+
+  /** Sends the latest local Appearance values if they differ from what was sent. */
+  const flushAppearance = useCallback((): void => {
+    if (appearanceTimerRef.current !== null) {
+      window.clearTimeout(appearanceTimerRef.current)
+      appearanceTimerRef.current = null
+    }
+    const desired = appearanceRef.current
+    const sent = appearanceSentRef.current
+    const patch = appearancePatch(desired, sent)
+    if (!onUpdateAppearance || Object.keys(patch).length === 0) return
+    appearanceSentRef.current = { ...desired }
+    onUpdateAppearance(patch)
+  }, [onUpdateAppearance])
+  flushAppearanceRef.current = flushAppearance
+
+  // Trailing debounce: a continuous slider drag sends one update on release
+  // (and at most one per ~100 ms pause), while local state stays instant.
+  const queueAppearance = useCallback(
+    (next: { grainIntensity: number; transparency: number }): void => {
+      appearanceRef.current = next
+      setAppearance((prev) =>
+        prev.grainIntensity === next.grainIntensity && prev.transparency === next.transparency
+          ? prev
+          : next
+      )
+      if (appearanceTimerRef.current !== null) {
+        window.clearTimeout(appearanceTimerRef.current)
+      }
+      appearanceTimerRef.current = window.setTimeout(() => {
+        appearanceTimerRef.current = null
+        flushAppearanceRef.current()
+      }, APPEARANCE_DEBOUNCE_MS)
+    },
+    []
+  )
+
+  /** Re-syncs shared Grain/Transparency from a picker state (Undo/Reset). */
+  const syncAppearanceFromPickerState = (state: ColoredPickerState): void => {
+    if (!onUpdateAppearance) return
+    const desired = appearanceRef.current
+    const next = {
+      grainIntensity: pickerGrainPercentOf(state),
+      transparency: opacityToTransparency(pickerOpacityPercentOf(state))
+    }
+    if (
+      next.grainIntensity === desired.grainIntensity &&
+      next.transparency === desired.transparency
+    ) {
+      return
+    }
+    queueAppearance(next)
+    flushAppearanceRef.current()
+  }
+
+  // Picker sliders work in whole percentages (0-100) matching GLASS & GRAIN.
+  // Opacity writes Transparency = 100 - Opacity; Grain writes Grain intensity
+  // directly. Only user input pushes settings, so snapshot broadcasts can never
+  // feed back into another update loop. Compare against the latest local state
+  // (not the last snapshot prop) so a quick reversal is never dropped in flight.
+  const handlePickerTuning = (key: 'opacity' | 'grain', value: number): void => {
+    const current = pickerStateRef.current ?? pickerState
+    const percent =
+      key === 'opacity' ? normalizeOpacityPercent(value) : normalizeGrainIntensity(value)
+    const currentPercent =
+      key === 'opacity' ? pickerOpacityPercentOf(current) : pickerGrainPercentOf(current)
+    if (percent === currentPercent) return
+    const next = setPickerTuning(current, { [key]: percent / 100 })
+    if (JSON.stringify(next) === JSON.stringify(current)) return
+    const nextAppearance =
+      key === 'opacity'
+        ? { ...appearanceRef.current, transparency: opacityToTransparency(percent) }
+        : { ...appearanceRef.current, grainIntensity: percent }
+    queueAppearance(nextAppearance)
+    applyPickerTheme(next, false)
+  }
+
+  const handlePickerUndo = (): void => {
+    const stack = pickerHistoryRef.current
+    const prev = stack.pop()
+    setPickerCanUndo(stack.length > 0)
+    if (!prev) return
+    // Undo restores the picker's tuning too, so re-sync the shared settings.
+    syncAppearanceFromPickerState(prev)
+    applyPickerTheme(prev, true, { history: false })
+  }
+
+  const handlePickerReset = (): void => {
+    const seed = createPickerStateForColor(fallbackPickerHex)
+    // Reset returns the picker (including Opacity/Grain) to its defaults and
+    // syncs the shared Transparency / Grain intensity to match.
+    syncAppearanceFromPickerState(seed)
+    applyPickerTheme(seed, true)
+  }
+
+  const handlePickerSave = (): void => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    updateThemeRef.current(toPersistedRef.current(themeRef.current))
+    setPickerSaved(true)
+    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current)
+    savedTimerRef.current = window.setTimeout(() => {
+      savedTimerRef.current = null
+      setPickerSaved(false)
+    }, 1400)
   }
 
   // The hex field edits a local draft (#rrggbb or #rgb) and commits on Enter.
@@ -1115,13 +2018,13 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
     if (input) input.click()
   }
 
-  const handleSelectPreset = (preset: SpaceTheme): void => {
-    // Each preset opens in the tone it was designed for: dark palettes open in
-    // Dark Mode (the default); a preset carrying `toneMode: 'light'` opens in
-    // Light UI with its paired contrast. Tone > Light/Dark still flips either.
-    const uiMode = resolveUiMode(preset)
-    commit(
-      {
+  const handleSelectPreset = useCallback(
+    (preset: SpaceTheme): void => {
+      // Each preset opens in the tone it was designed for: dark palettes open in
+      // Dark Mode (the default); a preset carrying `toneMode: 'light'` opens in
+      // Light UI with its paired contrast. Tone > Light/Dark still flips either.
+      const uiMode = resolveUiMode(preset)
+      const next: SpaceTheme = {
         ...preset,
         grain: 0,
         contrast: contrastForUiMode(uiMode),
@@ -1132,27 +2035,44 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
         glassStyle: themeRef.current.glassStyle ?? 'acrylic',
         // Frosted Blur + Tint are chrome preferences too: a preset only brings
         // its own glassOpacity, so keep the Space's separate slider values.
-        glassBlur: normalizeGlassBlur(themeRef.current.glassBlur, themeRef.current.glassOpacity ?? 0.25),
-        glassTint: normalizeGlassTint(themeRef.current.glassTint, themeRef.current.glassOpacity ?? 0.25),
+        glassBlur: normalizeGlassBlur(
+          themeRef.current.glassBlur,
+          themeRef.current.glassOpacity ?? 0.25
+        ),
+        glassTint: normalizeGlassTint(
+          themeRef.current.glassTint,
+          themeRef.current.glassOpacity ?? 0.25
+        ),
         // Frosted Darken is a chrome preference too: keep it per Space.
         glassDarken: normalizeGlassDarken(themeRef.current.glassDarken),
         // A preset picked while the wallpaper is drawn becomes a manual
         // override; the palette stays attached so "Wallpaper" can restore it.
         ...(wallpaperPalette ? { wallpaperPalette, wallpaperOverride: true } : {})
-      },
-      true
-    )
-  }
+      }
+      // Picking a new palette resets the Colored Picker; it re-seeds from the
+      // preset's accent on the next render.
+      delete next.colorPicker
+      delete next.colorTintSource
+      pickerHistoryRef.current = []
+      setPickerCanUndo(false)
+      commit(next, true)
+    },
+    [wallpaperPalette, commit]
+  )
 
   /** Returns to the wallpaper palette (clears a manual override). */
-  const handleSelectWallpaper = (): void => {
+  const handleSelectWallpaper = useCallback((): void => {
     const palette = wallpaperPalette
     if (!palette) return
     // Resolve through the shared wallpaper resolver so the drawn theme matches
     // exactly what the main process will broadcast after the save.
     const next = wallpaperDrawnTheme(sourceRef.current, palette)
+    delete next.colorPicker
+    delete next.colorTintSource
+    pickerHistoryRef.current = []
+    setPickerCanUndo(false)
     commit({ ...next, wallpaperOverride: false }, true)
-  }
+  }, [wallpaperPalette, commit])
 
   // Match Wallpaper (per Space): ON draws the wallpaper palette everywhere;
   // OFF locks the Space to its own manually selected preset colors while the
@@ -1174,6 +2094,10 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
       wallpaperOverride: true
     })
     delete manual.wallpaperTint
+    delete manual.colorPicker
+    delete manual.colorTintSource
+    pickerHistoryRef.current = []
+    setPickerCanUndo(false)
     commit(manual, true)
   }
 
@@ -1181,26 +2105,37 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
   // "From wallpaper" row) as a full theme over the wallpaper: gradient stops
   // derived from the color + that color as the accent. Persisted as the base
   // preset plus a wallpaper override tint.
-  const handleSelectWallpaperTint = (raw: string): void => {
+  const handleSelectWallpaperTint = (
+    raw: string,
+    immediate = true,
+    pickerFields?: { colorPicker?: ColoredPickerState; colorTintSource?: string },
+    derived?: PickerThemeDerivation | null,
+    toneModeOverride?: ToneMode
+  ): void => {
     const palette = wallpaperPalette
     if (!palette) return
     const drawn = wallpaperDrawnTheme(sourceRef.current, palette)
-    const contrast: 'dark' | 'light' = contrastForUiMode(resolveUiMode(drawn))
-    const accent = clampAccentForContrast(raw, contrast)
-    const colors = colorsFromPickedColor(raw, contrast) ?? drawn.colors
-    commit(
-      {
-        ...drawn,
-        id: 'wallpaper-tint',
-        name: 'Picked Color',
-        colors,
-        accent,
-        presetSource: 'custom',
-        wallpaperOverride: true,
-        wallpaperTint: raw
-      },
-      true
-    )
+    const contrast: 'dark' | 'light' =
+      derived?.contrast ?? contrastForUiMode(resolveUiMode(drawn))
+    const accent = derived?.accent ?? clampAccentForContrast(raw, contrast)
+    const colors = derived?.colors ?? colorsFromPickedColor(raw, contrast) ?? drawn.colors
+    const next: SpaceTheme = {
+      ...drawn,
+      id: 'wallpaper-tint',
+      name: 'Picked Color',
+      colors,
+      accent,
+      contrast,
+      toneMode: toneModeOverride ?? derived?.toneMode ?? drawn.toneMode,
+      presetSource: 'custom',
+      wallpaperOverride: true,
+      wallpaperTint: raw
+    }
+    if (pickerFields?.colorPicker) next.colorPicker = pickerFields.colorPicker
+    else delete next.colorPicker
+    if (pickerFields?.colorTintSource) next.colorTintSource = pickerFields.colorTintSource
+    else delete next.colorTintSource
+    commit(next, immediate)
   }
 
   // Unset Tone reads as Dark (the default); only an explicit 'light' is Light.
@@ -1210,10 +2145,20 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
     const current = themeRef.current
     const nextTone = mode as ToneMode
     // Dark Mode is always the default: 'light' is the only value that selects
-    // Light UI. 'auto' (and anything else) resolves to Dark UI — it no longer
+    // Light UI. 'auto' (and anything else) resolves to Dark UI - it no longer
     // follows the wallpaper's brightness, the palette luminance or the OS.
     const contrast: SpaceTheme['contrast'] =
       nextTone === 'light' ? 'dark' : 'light'
+    if (current.colorPicker) {
+      // Re-derive the picker theme for the new polarity (charcoal vs mist)
+      // without touching any Glass slider values.
+      applyPickerTheme(normalizeColoredPickerState(current.colorPicker, fallbackPickerHex), true, {
+        history: false,
+        polarity: nextTone === 'light' ? 'light' : 'dark',
+        toneMode: nextTone
+      })
+      return
+    }
     commit({ ...current, contrast, toneMode: nextTone }, true)
   }
 
@@ -1231,16 +2176,56 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
   // tokens (--glass-blur / --glass-alpha / --glass-saturate) over IPC on EVERY
   // input event so the docked sidebar and the floating sidebar overlay update
   // their backdrop blur and tint while dragging — no need to close/reopen.
-  const handleGlassSlider = (value: number): void => {
-    const next: SpaceTheme = { ...themeRef.current, glassOpacity: value }
-    window.lenore.previewGlass(getGlassPreviewVars(next, surfaceLight ?? next.contrast === 'dark'))
-    commit(next)
+  // Pushes the live glass tokens (blur/alpha/saturate + Frostpane tint, blur
+  // and darken) to the sidebars so any slider updates in place. Pointer drags
+  // fire many input events per frame, so previews are coalesced to one IPC
+  // post per animation frame.
+  const previewGlassVars = (next: SpaceTheme): void => {
+    pendingPreviewRef.current = next
+    if (previewRafRef.current !== null) return
+    previewRafRef.current = window.requestAnimationFrame(() => {
+      previewRafRef.current = null
+      const latest = pendingPreviewRef.current
+      pendingPreviewRef.current = null
+      if (!latest) return
+      window.lenore.previewGlass(
+        getGlassPreviewVars(latest, surfaceLight ?? latest.contrast === 'dark')
+      )
+    })
   }
 
-  // Pushes the live glass tokens (blur/alpha/saturate + Frostpane tint, blur
-  // and darken) to the sidebars so any slider updates in place.
-  const previewGlassVars = (next: SpaceTheme): void => {
-    window.lenore.previewGlass(getGlassPreviewVars(next, surfaceLight ?? next.contrast === 'dark'))
+  /** Flushes the pending (debounced) Liquid Glass tuning to settings right now. */
+  const flushLiquidTuning = useCallback((): void => {
+    if (liquidTimerRef.current !== null) {
+      window.clearTimeout(liquidTimerRef.current)
+      liquidTimerRef.current = null
+    }
+    const draft = liquidDraftRef.current
+    const cb = onUpdateLiquidGlassRef.current
+    if (!draft || !cb) return
+    liquidDraftRef.current = null
+    cb(draft)
+  }, [])
+
+  /** Local-first Liquid Glass tuning; IPC is debounced until pause/release. */
+  const queueLiquidTuning = useCallback((next: LiquidGlassTuning): void => {
+    liquidDraftRef.current = next
+    setLiquidDraft(next)
+    if (liquidTimerRef.current !== null) window.clearTimeout(liquidTimerRef.current)
+    liquidTimerRef.current = window.setTimeout(() => {
+      liquidTimerRef.current = null
+      const draft = liquidDraftRef.current
+      const cb = onUpdateLiquidGlassRef.current
+      if (draft && cb) cb(draft)
+    }, THEME_COMMIT_DEBOUNCE_MS)
+  }, [])
+
+  const lgShown = liquidDraft ?? lgTuning
+
+  const handleGlassSlider = (value: number): void => {
+    const next: SpaceTheme = { ...themeRef.current, glassOpacity: value }
+    previewGlassVars(next)
+    commit(next)
   }
 
   // Frosted Blur slider (0..100% → 0px..24px): changes ONLY the backdrop blur
@@ -1288,7 +2273,12 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
   // Same dark obsidian backdrop as the Settings sheet: the two faint glow
   // families are re-hued from the theme being previewed (live), shaded to the
   // original crimson/violet luminance so only the hues move, never the depth.
-  const studioBackdrop = useMemo(() => themeBackdropFor(theme), [theme])
+  const backdropKey = `${theme.id}|${theme.name}|${theme.colors.join(',')}|${theme.accent}|${theme.contrast}|${theme.toneMode ?? ''}`
+  const studioBackdrop = useMemo(
+    () => themeBackdropFor(theme),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [backdropKey]
+  )
 
   return (
     <Sheet variant="studio" label="Lenore Theme Studio" onClose={onClose}>
@@ -1327,7 +2317,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                 className="ts-nav-item"
                 data-ts-nav="palettes"
                 aria-current={view === 'palettes' ? 'page' : undefined}
-                onClick={() => setView('palettes')}
+                onClick={() => selectView('palettes')}
               >
                 <Layers className="ts-nav-icon" aria-hidden="true" />
                 <span className="ts-nav-label">Palettes</span>
@@ -1338,7 +2328,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                 className="ts-nav-item"
                 data-ts-nav="color"
                 aria-current={view === 'color' ? 'page' : undefined}
-                onClick={() => setView('color')}
+                onClick={() => selectView('color')}
               >
                 <SunMoon className="ts-nav-icon" aria-hidden="true" />
                 <span className="ts-nav-label">Color &amp; Mode</span>
@@ -1348,7 +2338,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                 className="ts-nav-item"
                 data-ts-nav="glass"
                 aria-current={view === 'glass' ? 'page' : undefined}
-                onClick={() => setView('glass')}
+                onClick={() => selectView('glass')}
               >
                 <Droplet className="ts-nav-icon" aria-hidden="true" />
                 <span className="ts-nav-label">Glass &amp; Sliders</span>
@@ -1405,11 +2395,17 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
           <div className="ts-viewport">
             {/* ============ 1. PALETTES ============ */}
             <section
+              ref={paletteViewRef}
               className="ts-view"
               data-view="palettes"
               data-active={view === 'palettes'}
               aria-hidden={view !== 'palettes'}
+              onPointerMove={handlePalettePointerMove}
+              onPointerLeave={handlePalettePointerLeave}
+              onPointerCancel={handlePalettePointerLeave}
             >
+              {visitedViews.palettes && (
+                <FreezeWhenInactive active={view === 'palettes'}>
               <div className="ts-toolbar">
                 <label className="ts-search">
                   <Search className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -1440,7 +2436,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                 </div>
               </div>
 
-              <div className="ts-grid">
+              <div ref={paletteGridRef} className="ts-grid">
                 {paletteResults.map((preset) => (
                   <PresetCard
                     key={preset.id}
@@ -1462,6 +2458,8 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   </div>
                 )}
               </div>
+                </FreezeWhenInactive>
+              )}
             </section>
 
             {/* ============ 2. COLOR & MODE ============ */}
@@ -1471,6 +2469,8 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
               data-active={view === 'color'}
               aria-hidden={view !== 'color'}
             >
+              {visitedViews.color && (
+                <FreezeWhenInactive active={view === 'color'}>
               <div className="ts-cols">
                 {/* Color dots + tone pill */}
                 <section className="ts-panel">
@@ -1485,46 +2485,12 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   </div>
                   <div className="ts-panel-divider" />
                   <div className="ts-field-label">Accent swatches</div>
-                  <div className="ts-swatches">
-                    {wallpaperPalette && (
-                      <button
-                        type="button"
-                        onClick={handleSelectWallpaper}
-                        title="Wallpaper"
-                        aria-label="Wallpaper"
-                        aria-pressed={theme.id === 'wallpaper'}
-                        data-theme-dot="wallpaper"
-                        className="ts-swatch"
-                        style={{
-                          background: `linear-gradient(135deg, ${wallpaperPalette.colors.join(', ')})`,
-                          boxShadow:
-                            theme.id === 'wallpaper'
-                              ? '0 0 0 2px #0f0f12, 0 0 0 4px rgba(255, 255, 255, 0.88)'
-                              : 'inset 0 0 0 1px rgba(255, 255, 255, 0.16)'
-                        }}
-                      />
-                    )}
-                    {CURATED_DOTS.map((preset) => {
-                      const selected = theme.id === preset.id
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          onClick={() => handleSelectPreset(preset)}
-                          title={preset.name}
-                          aria-label={preset.name}
-                          aria-pressed={selected}
-                          className="ts-swatch"
-                          style={{
-                            background: `linear-gradient(135deg, ${preset.colors.join(', ')})`,
-                            boxShadow: selected
-                              ? '0 0 0 2px #0f0f12, 0 0 0 4px rgba(255, 255, 255, 0.88)'
-                              : 'inset 0 0 0 1px rgba(255, 255, 255, 0.16)'
-                          }}
-                        />
-                      )
-                    })}
-                  </div>
+                  <AccentSwatches
+                    wallpaperPalette={wallpaperPalette}
+                    selectedId={theme.id}
+                    onSelectWallpaper={handleSelectWallpaper}
+                    onSelectPreset={handleSelectPreset}
+                  />
                   <p className="ts-panel-note">
                     Wallpaper, curated accents, or colors extracted from your wallpaper — the live
                     preview follows instantly.
@@ -1824,200 +2790,326 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   <div className="ts-panel-heading">
                     <span className="lenore-label">Advanced Color Picker</span>
                     <p className="ts-panel-sub">
-                      Pick any color on the dot grid, fine-tune its lightness, or jump straight to a
-                      color extracted from your wallpaper.
+                      Drag the color nodes across the chromatic field, add stops to blend a glass
+                      tint, or jump straight to a color extracted from your wallpaper.
                     </p>
                   </div>
                   <span className="ts-adv-count" title="Selected color or extracted stop">
-                    <span data-dial-count>
+                    <span ref={countRef} data-dial-count>
                       {matchedStop >= 0 ? `${matchedStop + 1}/${stopCount}` : pickerHexUpper}
                     </span>
                   </span>
                 </div>
                 <div className="ts-adv-layout">
                   <div
+                    ref={pickerRootRef}
                     className="ts-picker"
                     data-picker
+                    data-dragging={dragActive ? 'true' : 'false'}
+                    data-polarity={pickerPolarity}
+                    data-symmetry={pickerSymmetry}
                     data-picker-hex={pickerHex}
+                    data-active-node={pickerState.activeId}
+                    data-tint-source={pickerTintSource}
                     style={
                       {
-                        '--pk-color': pickerHex,
-                        '--pk-hue': pickerHueColor,
-                        '--pk-t': pickerLightT
+                        '--pk-tint-source': pickerTintSource
                       } as React.CSSProperties
                     }
                   >
+                    {/* Zen-style top bar: polarity + restrained actions. */}
                     <div className="ts-picker-top">
-                      {/* Lightness: vertical double-pill slider (white -> hue -> black). */}
-                      <div
-                        className="ts-picker-light"
-                        data-picker-light
-                        role="slider"
-                        tabIndex={0}
-                        aria-label="Lightness"
-                        aria-orientation="vertical"
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={Math.round(pickerLight * 100)}
-                        aria-valuetext={`${Math.round(pickerLight * 100)}% lightness`}
-                        data-light={Math.round(pickerLight * 100)}
-                        onPointerDown={handleLightPointer}
-                        onPointerMove={handleLightPointer}
-                        onKeyDown={handleLightKey}
-                      >
-                        <span className="ts-picker-light-seg is-top" aria-hidden="true" />
-                        <span className="ts-picker-light-seg is-bottom" aria-hidden="true" />
-                        <span className="ts-picker-light-thumb" aria-hidden="true" />
-                      </div>
-
-                      {/* Dot matrix: 13 hue columns x 13 saturation rows. */}
-                      <div
-                        className="ts-picker-field"
-                        data-picker-field
-                        role="slider"
-                        tabIndex={0}
-                        aria-label="Hue and saturation"
-                        aria-valuemin={0}
-                        aria-valuemax={PICKER_COLS * PICKER_ROWS - 1}
-                        aria-valuenow={pickerRow * PICKER_COLS + pickerCol}
-                        aria-valuetext={`${pickerHexUpper}, hue column ${pickerCol + 1} of ${PICKER_COLS}, saturation row ${pickerRow + 1} of ${PICKER_ROWS}`}
-                        data-sel-col={pickerCol + 1}
-                        data-sel-row={pickerRow + 1}
-                        data-cols={PICKER_COLS}
-                        data-rows={PICKER_ROWS}
-                        onPointerDown={handleFieldPointer}
-                        onPointerMove={handleFieldPointer}
-                        onKeyDown={handleFieldKey}
-                      >
-                        <span className="ts-picker-dots" aria-hidden="true">
-                          {pickerDots.map((dot) => {
-                            const dc = Math.abs(dot.col - pickerCol)
-                            const dr = Math.abs(dot.row - pickerRow)
-                            const dist = Math.max(dc, dr)
-                            // Spotlight: the selected cell is covered by the ring, its
-                            // neighbours swell, the selected row stays lit all the way
-                            // across, the selected column fades after a few rows and
-                            // everything else stays small and dim.
-                            let tier = 'far'
-                            if (dist === 0) tier = 'sel'
-                            else if (dist === 1) tier = 'near'
-                            else if (dr === 0) tier = 'line'
-                            else if (dc === 0) tier = dr <= 4 ? 'line' : 'aura'
-                            else if (dist === 2) tier = 'halo'
-                            return (
-                              <span
-                                key={`${dot.col}-${dot.row}`}
-                                className="ts-picker-dot"
-                                data-tier={tier}
-                                style={{ background: dot.color }}
-                              />
-                            )
-                          })}
-                        </span>
-                        <span
-                          className="ts-picker-ring"
-                          aria-hidden="true"
-                          style={{
-                            left: `calc(12px + (100% - 24px) * ${(pickerCol + 0.5) / PICKER_COLS})`,
-                            top: `calc(12px + (100% - 24px) * ${(pickerRow + 0.5) / PICKER_ROWS})`
-                          }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="ts-picker-divider" aria-hidden="true" />
-
-                    <div className="ts-picker-readout">
-                      <span className="ts-picker-chip" data-picker-chip aria-hidden="true" />
-                      <div
-                        className="ts-picker-hex"
-                        data-invalid={
-                          hexDraft !== null && !normalizeHexColor(hexDraft) ? 'true' : 'false'
-                        }
-                      >
-                        <input
-                          className="ts-picker-hex-input"
-                          data-picker-hex-input
-                          type="text"
-                          spellCheck={false}
-                          autoComplete="off"
-                          maxLength={7}
-                          value={hexDraft ?? pickerHexUpper}
-                          aria-label="Hex color"
-                          onChange={(e) => setHexDraft(e.target.value)}
-                          onFocus={(e) => e.currentTarget.select()}
-                          onBlur={() => {
-                            commitHexDraft()
-                            setHexDraft(null)
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault()
-                              commitHexDraft()
-                            } else if (e.key === 'Escape') {
-                              setHexDraft(null)
-                              e.currentTarget.blur()
-                            }
-                          }}
-                        />
+                      <div className="ts-picker-pol" role="group" aria-label="Picker polarity">
                         <button
                           type="button"
-                          className="ts-picker-copy"
-                          data-picker-copy
-                          data-copied={hexCopied ? 'true' : 'false'}
-                          onClick={handleCopyHex}
-                          title="Copy hex code"
-                          aria-label="Copy hex code"
+                          className="ts-picker-pol-btn"
+                          data-picker-polarity="light"
+                          aria-pressed={pickerPolarity === 'light'}
+                          title="Light polarity: mist field and airy gradient"
+                          onClick={() => setTone('light')}
                         >
-                          {hexCopied ? (
-                            <Check className="h-[17px] w-[17px]" aria-hidden="true" />
-                          ) : (
-                            <Copy className="h-[17px] w-[17px]" aria-hidden="true" />
-                          )}
+                          <Sun className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Light</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ts-picker-pol-btn"
+                          data-picker-polarity="dark"
+                          aria-pressed={pickerPolarity === 'dark'}
+                          title="Dark polarity: charcoal field and deep gradient"
+                          onClick={() => setTone('dark')}
+                        >
+                          <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Dark</span>
                         </button>
                       </div>
-                      <button
-                        type="button"
-                        className="ts-picker-tool"
-                        data-picker-eyedrop
-                        onClick={handleEyedropper}
-                        title="Pick a color from the screen"
-                        aria-label="Pick a color from the screen"
-                      >
-                        <Pipette className="h-[18px] w-[18px]" aria-hidden="true" />
-                      </button>
-                      <input
-                        ref={nativeColorRef}
-                        type="color"
-                        className="ts-picker-native"
-                        data-picker-native
-                        tabIndex={-1}
-                        aria-hidden="true"
-                        value={pickerHex}
-                        onChange={(e) => applyPickerColor(e.target.value)}
-                      />
+                      <div className="ts-picker-actions" role="group" aria-label="Picker actions">
+                        <button
+                          type="button"
+                          className="ts-picker-act"
+                          data-picker-undo
+                          onClick={handlePickerUndo}
+                          disabled={!pickerCanUndo}
+                          title="Undo picker change"
+                          aria-label="Undo picker change"
+                        >
+                          <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Undo</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ts-picker-act"
+                          data-picker-save
+                          data-saved={pickerSaved ? 'true' : 'false'}
+                          onClick={handlePickerSave}
+                          title="Save Space theme"
+                          aria-label="Save Space theme"
+                        >
+                          {pickerSaved ? (
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>{pickerSaved ? 'Saved' : 'Save'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ts-picker-act"
+                          data-picker-reset
+                          onClick={handlePickerReset}
+                          title="Reset picker color, nodes, Opacity and Grain (syncs Transparency and Grain intensity)"
+                          aria-label="Reset picker and shared Opacity and Grain"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Reset</span>
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="ts-picker-divider" aria-hidden="true" />
-
-                    <div className="ts-picker-presets" role="group" aria-label="Preset colors">
-                      {PICKER_PRESETS.map((preset) => {
-                        const on = preset.hex === pickerHex
-                        return (
+                    {/* Muted atmospheric field framed by a soft pastel rim: mesh,
+                        grid + dot matrix, draggable nodes and Zen +/- controls. */}
+                    <div className="ts-picker-stage" data-polarity={pickerPolarity}>
+                      <div
+                        ref={pickerFieldRef}
+                        className="ts-picker-field"
+                        data-picker-field
+                        data-polarity={pickerPolarity}
+                        role="slider"
+                        tabIndex={0}
+                        aria-label="Muted chromatic color field"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(pickerActive.x * 100)}
+                        aria-valuetext={`${pickerHexUpper}, ${Math.round(pickerActive.x * 100)}% hue, ${Math.round(pickerActive.y * 100)}% depth`}
+                        onPointerDown={handleFieldPointer}
+                        onPointerUp={handleFieldPointer}
+                        onPointerCancel={handleFieldPointer}
+                        onKeyDown={handleFieldKey}
+                      >
+                        <span className="ts-picker-mesh" aria-hidden="true" />
+                        <span className="ts-picker-grid" aria-hidden="true" />
+                        <span className="ts-picker-dots" aria-hidden="true" />
+                        {pickerState.nodes.map((node) => {
+                          const nodeHex = colorForNode(node)
+                          const active = node.id === pickerState.activeId
+                          const primary = node.id === COLORED_PICKER_PRIMARY_ID
+                          return (
+                            <span
+                              key={node.id}
+                              className="ts-picker-node"
+                              data-picker-node-id={node.id}
+                              data-active={active ? 'true' : 'false'}
+                              data-primary={primary ? 'true' : 'false'}
+                              style={{ '--pk-node': nodeHex } as React.CSSProperties}
+                            />
+                          )
+                        })}
+                        <div
+                          className="ts-picker-fieldctl"
+                          role="group"
+                          aria-label="Node controls"
+                          onPointerDown={(e) => e.stopPropagation()}
+                        >
                           <button
-                            key={preset.hex}
                             type="button"
-                            className="ts-picker-preset"
-                            data-picker-preset={preset.hex}
-                            data-on={on ? 'true' : 'false'}
-                            aria-pressed={on}
-                            aria-label={`${preset.name} ${preset.hex.toUpperCase()}`}
-                            title={`${preset.name} ${preset.hex.toUpperCase()}`}
-                            style={{ '--pk-swatch': preset.hex } as React.CSSProperties}
-                            onClick={() => applyPickerColor(preset.hex)}
+                            className="ts-picker-fieldbtn"
+                            data-picker-remove-node={canRemovePickerNode ? pickerActive.id : undefined}
+                            data-picker-node-remove={canRemovePickerNode ? pickerActive.id : undefined}
+                            onClick={() => {
+                              if (canRemovePickerNode) handleRemoveNode(pickerActive.id)
+                            }}
+                            disabled={!canRemovePickerNode}
+                            title={
+                              canRemovePickerNode
+                                ? 'Remove selected node (Delete)'
+                                : pickerSymmetry !== 'single'
+                                  ? 'Switch to Single to remove nodes'
+                                  : 'The primary node always stays'
+                            }
+                            aria-label="Remove selected node"
+                          >
+                            <Minus className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="ts-picker-fieldbtn"
+                            data-picker-add-node
+                            onClick={handleAddNode}
+                            disabled={!canAddPickerNode}
+                            title={
+                              pickerSymmetry !== 'single'
+                                ? 'Switch to Single to add independent nodes'
+                                : pickerState.nodes.length >= COLORED_PICKER_MAX_NODES
+                                  ? `Up to ${COLORED_PICKER_MAX_NODES} nodes`
+                                  : 'Add a color node'
+                            }
+                            aria-label="Add a color node"
+                          >
+                            <Plus className="h-4 w-4" aria-hidden="true" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="ts-picker-footer">
+                      <div className="ts-picker-row ts-picker-row--main">
+                        <PickerSymmetryRow
+                          symmetry={pickerSymmetry}
+                          onSelect={handleSymmetrySelect}
+                        />
+
+                        <div className="ts-picker-readout">
+                          <span
+                            ref={pickerChipRef}
+                            className="ts-picker-chip"
+                            data-picker-chip
+                            aria-hidden="true"
+                            style={{ '--pk-color': pickerHex } as React.CSSProperties}
                           />
-                        )
-                      })}
+                          <div
+                            className="ts-picker-hex"
+                            data-invalid={
+                              hexDraft !== null && !normalizeHexColor(hexDraft) ? 'true' : 'false'
+                            }
+                          >
+                            <input
+                              ref={hexInputRef}
+                              className="ts-picker-hex-input"
+                              data-picker-hex-input
+                              type="text"
+                              spellCheck={false}
+                              autoComplete="off"
+                              maxLength={7}
+                              value={hexDraft ?? pickerHexUpper}
+                              aria-label="Hex color"
+                              onChange={(e) => setHexDraft(e.target.value)}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onBlur={() => {
+                                commitHexDraft()
+                                setHexDraft(null)
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault()
+                                  commitHexDraft()
+                                } else if (e.key === 'Escape') {
+                                  setHexDraft(null)
+                                  e.currentTarget.blur()
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="ts-picker-copy"
+                              data-picker-copy
+                              data-copied={hexCopied ? 'true' : 'false'}
+                              onClick={handleCopyHex}
+                              title="Copy hex code"
+                              aria-label="Copy hex code"
+                            >
+                              {hexCopied ? (
+                                <Check className="h-[16px] w-[16px]" aria-hidden="true" />
+                              ) : (
+                                <Copy className="h-[16px] w-[16px]" aria-hidden="true" />
+                              )}
+                            </button>
+                          </div>
+                          <button
+                            type="button"
+                            className="ts-picker-tool"
+                            data-picker-eyedrop
+                            onClick={handleEyedropper}
+                            title="Pick a color from the screen"
+                            aria-label="Pick a color from the screen"
+                          >
+                            <Pipette className="h-[17px] w-[17px]" aria-hidden="true" />
+                          </button>
+                          <input
+                            ref={nativeColorRef}
+                            type="color"
+                            className="ts-picker-native"
+                            data-picker-native
+                            tabIndex={-1}
+                            aria-hidden="true"
+                            value={pickerHex}
+                            onChange={(e) => applyPickerColor(e.target.value)}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="ts-picker-row ts-picker-row--tune">
+                        <label className="ts-picker-tune" title="Gradient opacity / droplet">
+                          <Droplet className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span className="ts-picker-tune-label">Opacity</span>
+                          <input
+                            ref={pickerOpacityRangeRef}
+                            type="range"
+                            data-picker-opacity
+                            aria-label="Gradient opacity"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={pickerOpacityPercent}
+                            style={{ '--pk-color': pickerHex } as React.CSSProperties}
+                            onChange={(e) => handlePickerTuning('opacity', Number(e.target.value))}
+                            onPointerUp={flushAppearance}
+                            onPointerCancel={flushAppearance}
+                            onKeyUp={flushAppearance}
+                            onBlur={flushAppearance}
+                          />
+                          <span className="ts-picker-tune-val">
+                            {pickerOpacityPercent}%
+                          </span>
+                        </label>
+                        <label className="ts-picker-tune" title="Grain / texture softness">
+                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span className="ts-picker-tune-label">Grain</span>
+                          <input
+                            ref={pickerGrainRangeRef}
+                            type="range"
+                            data-picker-grain
+                            aria-label="Grain softness"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={pickerGrainPercent}
+                            style={{ '--pk-color': pickerHex } as React.CSSProperties}
+                            onChange={(e) => handlePickerTuning('grain', Number(e.target.value))}
+                            onPointerUp={flushAppearance}
+                            onPointerCancel={flushAppearance}
+                            onKeyUp={flushAppearance}
+                            onBlur={flushAppearance}
+                          />
+                          <span className="ts-picker-tune-val">
+                            {pickerGrainPercent}%
+                          </span>
+                        </label>
+                      </div>
+
+                      <PickerPresetsRow
+                        selectedHex={pickerHex}
+                        onPick={handlePickerPresetPick}
+                      />
                     </div>
                   </div>
 
@@ -2057,34 +3149,11 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                       </div>
 
                       {hasStops ? (
-                        <div
-                          role="group"
-                          aria-label="Extracted wallpaper colors"
-                          className="ts-adv-swatches"
-                        >
-                          {extractedStops.map((stop, i) => {
-                            const selected = stop.raw.toLowerCase() === pickerHex
-                            return (
-                              <button
-                                key={stop.raw}
-                                type="button"
-                                onClick={() => applyStop(i)}
-                                title={`Apply ${stop.raw.toUpperCase()} (color ${i + 1} / ${stopCount})`}
-                                aria-label={`Extracted color ${i + 1} of ${stopCount}: ${stop.raw.toUpperCase()}`}
-                                aria-pressed={selected}
-                                data-extracted-color={stop.raw}
-                                data-stop-index={i + 1}
-                                className="ts-adv-swatch"
-                                style={{
-                                  background: stop.raw,
-                                  boxShadow: selected
-                                    ? `0 0 0 2px #111114, 0 0 0 4px ${stop.raw}, 0 0 18px -2px ${stop.raw}`
-                                    : 'inset 0 1px 0 rgba(255,255,255,0.3), 0 2px 6px rgba(0,0,0,0.45)'
-                                }}
-                              />
-                            )
-                          })}
-                        </div>
+                        <ExtractedSwatches
+                          stops={extractedStops}
+                          selectedIndex={matchedStop}
+                          onApply={handleExtractedApply}
+                        />
                       ) : (
                         <p className="ts-panel-note" data-extracted-empty>
                           Set a wallpaper to extract its dominant colors. They will show up here
@@ -2104,7 +3173,18 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                       <div className="ts-fact">
                         <span className="ts-fact-label">Wallpaper color</span>
                         <span className="ts-fact-value" data-adv-stop>
-                          {matchedStop >= 0 ? `${matchedStop + 1} / ${stopCount}` : '—'}
+                          {matchedStop >= 0 ? `${matchedStop + 1} / ${stopCount}` : '-'}
+                        </span>
+                      </div>
+                      <div className="ts-fact">
+                        <span className="ts-fact-label">Tint source</span>
+                        <span className="ts-fact-value ts-fact-accent" data-picker-tint-source>
+                          <span
+                            className="ts-mini-dot"
+                            aria-hidden="true"
+                            style={{ background: pickerTintSource }}
+                          />
+                          {pickerTintSource.toUpperCase()}
                         </span>
                       </div>
                       <div className="ts-fact">
@@ -2154,6 +3234,8 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   </div>
                 </div>
               </section>
+                </FreezeWhenInactive>
+              )}
             </section>
 
             {/* ============ 3. GLASS & SLIDERS ============ */}
@@ -2163,6 +3245,8 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
               data-active={view === 'glass'}
               aria-hidden={view !== 'glass'}
             >
+              {visitedViews.glass && (
+                <FreezeWhenInactive active={view === 'glass'}>
               <div className="ts-glass-layout">
                 {/* NOTE: [data-sidebar-style-row] and the Glass section below must stay
                     direct siblings — probes locate the Glass row through the sidebar
@@ -2255,49 +3339,38 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
 
                     {glassStyleValue === 'liquid-glass' && onUpdateLiquidGlass ? (
                       <div className="ts-tuning" data-liquid-tuning>
-                        <div className="ts-row">
+                        {/* Bipolar Glass tint: left = lighter white glass, center =
+                            transparent, right = darker black glass. */}
+                        <div className="ts-slider-row" data-liquid-row="tint">
                           <span
-                            className="lenore-label"
-                            title="Tint painted over the refracted glass"
+                            className="ts-slider-label"
+                            title="Negative lightens the glass, 0 is transparent, positive darkens it"
                           >
                             Glass tint
                           </span>
-                          <Segmented
-                            options={LIQUID_GLASS_TINT_OPTIONS}
-                            value={lgTuning.tint}
-                            onChange={(next) =>
-                              onUpdateLiquidGlass({ ...lgTuning, tint: next as LiquidGlassTint })
-                            }
-                          />
-                        </div>
-                        {/* Tint slider: opacity of the active theme color layered over the
-                            refracted glass, on top of the Transparent / White / Black base tint. */}
-                        <div className="ts-slider-row" data-liquid-row="tintOpacity">
-                          <span
-                            className="ts-slider-label"
-                            title="Opacity of the active theme color layered over the refracted glass"
-                          >
-                            Tint
-                          </span>
                           <input
                             type="range"
-                            min={LIQUID_GLASS_RANGES.tintOpacity.min}
-                            max={LIQUID_GLASS_RANGES.tintOpacity.max}
+                            min={LIQUID_GLASS_RANGES.tint.min}
+                            max={LIQUID_GLASS_RANGES.tint.max}
                             step={1}
-                            value={lgTuning.tintOpacity}
+                            value={lgShown.tint}
                             aria-label="Liquid Glass tint"
-                            aria-valuetext={`${Math.round(lgTuning.tintOpacity)}%`}
+                            aria-valuetext={formatLiquidGlassTint(lgShown.tint)}
                             onChange={(e) =>
-                              onUpdateLiquidGlass({
-                                ...lgTuning,
-                                tintOpacity: parseFloat(e.target.value)
+                              queueLiquidTuning({
+                                ...lgShown,
+                                tint: parseFloat(e.target.value)
                               })
                             }
+                            onPointerUp={flushLiquidTuning}
+                            onPointerCancel={flushLiquidTuning}
+                            onKeyUp={flushLiquidTuning}
+                            onBlur={flushLiquidTuning}
                             className="lenore-range min-w-0 flex-1"
                             style={{ '--lenore-range-thumb': theme.accent } as React.CSSProperties}
                           />
                           <span className="ts-slider-value">
-                            {Math.round(lgTuning.tintOpacity)}%
+                            {formatLiquidGlassTint(lgShown.tint)}
                           </span>
                         </div>
                         {LIQUID_GLASS_SLIDERS.map((s) => (
@@ -2308,20 +3381,24 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                               min={s.min}
                               max={s.max}
                               step={s.step}
-                              value={lgTuning[s.key]}
+                              value={lgShown[s.key]}
                               aria-label={`Liquid Glass ${s.label}`}
                               onChange={(e) =>
-                                onUpdateLiquidGlass({
-                                  ...lgTuning,
+                                queueLiquidTuning({
+                                  ...lgShown,
                                   [s.key]: parseFloat(e.target.value)
                                 })
                               }
+                              onPointerUp={flushLiquidTuning}
+                              onPointerCancel={flushLiquidTuning}
+                              onKeyUp={flushLiquidTuning}
+                              onBlur={flushLiquidTuning}
                               className="lenore-range min-w-0 flex-1"
                               style={
                                 { '--lenore-range-thumb': theme.accent } as React.CSSProperties
                               }
                             />
-                            <span className="ts-slider-value">{s.format(lgTuning[s.key])}</span>
+                            <span className="ts-slider-value">{s.format(lgShown[s.key])}</span>
                           </div>
                         ))}
                         <div className="ts-tuning-note">
@@ -2348,6 +3425,10 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                             aria-label="Frosted blur"
                             aria-valuetext={`${frostedBlurPx}px`}
                             onChange={(e) => handleFrostedBlurSlider(parseFloat(e.target.value))}
+                            onPointerUp={flushThemeSave}
+                            onPointerCancel={flushThemeSave}
+                            onKeyUp={flushThemeSave}
+                            onBlur={flushThemeSave}
                             className="lenore-range min-w-0 flex-1"
                             style={{ '--lenore-range-thumb': theme.accent } as React.CSSProperties}
                           />
@@ -2371,6 +3452,10 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                             aria-label="Frosted tint"
                             aria-valuetext={`${Math.round(frostedTintShown * 100)}%`}
                             onChange={(e) => handleFrostedTintSlider(parseFloat(e.target.value))}
+                            onPointerUp={flushThemeSave}
+                            onPointerCancel={flushThemeSave}
+                            onKeyUp={flushThemeSave}
+                            onBlur={flushThemeSave}
                             className="lenore-range min-w-0 flex-1"
                             style={{ '--lenore-range-thumb': theme.accent } as React.CSSProperties}
                           />
@@ -2397,6 +3482,10 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                             onChange={(e) =>
                               handleFrostedDarkenSlider(parseFloat(e.target.value))
                             }
+                            onPointerUp={flushThemeSave}
+                            onPointerCancel={flushThemeSave}
+                            onKeyUp={flushThemeSave}
+                            onBlur={flushThemeSave}
                             className="lenore-range min-w-0 flex-1"
                             style={{ '--lenore-range-thumb': theme.accent } as React.CSSProperties}
                           />
@@ -2421,6 +3510,10 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                             value={theme.glassOpacity}
                             aria-label="Glass blur and tint"
                             onChange={(e) => handleGlassSlider(parseFloat(e.target.value))}
+                            onPointerUp={flushThemeSave}
+                            onPointerCancel={flushThemeSave}
+                            onKeyUp={flushThemeSave}
+                            onBlur={flushThemeSave}
                             className="lenore-range min-w-0 flex-1"
                             style={{ '--lenore-range-thumb': theme.accent } as React.CSSProperties}
                           />
@@ -2439,7 +3532,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   <div className="ts-info-name">{glassStyleLabel}</div>
                   <p className="ts-panel-sub">
                     {glassStyleValue === 'liquid-glass'
-                      ? 'Liquid Glass refracts the page behind the floating sidebar. Tune the base tint and the five sliders to taste.'
+                      ? 'Liquid Glass refracts the page behind the floating sidebar. Tune the glass tint and the four refraction sliders to taste.'
                       : glassStyleValue === 'frosted'
                         ? 'Frosted blurs and tints the page behind the floating sidebar. Blur, Tint and Darken are independent.'
                         : glassStyleValue === 'solid'
@@ -2498,6 +3591,8 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   </p>
                 </aside>
               </div>
+                </FreezeWhenInactive>
+              )}
             </section>
           </div>
         </section>

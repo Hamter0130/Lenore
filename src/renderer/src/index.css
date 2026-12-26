@@ -51,13 +51,12 @@
    (SURFACE_RADIUS in src/shared/sidebarStyle.ts is the same default). */
 :root {
   --lenore-radius: 17px;
-  /* Global Appearance tuning (Settings > Appearance). The main shell writes
-     the live values inline on [data-lenore-shell]: --lenore-grain-opacity is
-     the effective grain layer opacity (0.034 at the 15% default) and
-     --lenore-transparency is the slider scale 0-1 (0.7 default). The floating
-     sidebar overlay never reads either variable. */
-  --lenore-grain-opacity: 0.034;
-  --lenore-transparency: 0.7;
+  /* Global Appearance tuning (Settings > Appearance) lives inline on
+     [data-lenore-shell]: --lenore-grain-opacity is the effective grain layer
+     opacity (0.034 at the 15% default) and --lenore-transparency is the
+     slider scale 0-1 (0.7 default). The variables are intentionally not
+     declared here so the floating sidebar overlay never receives them; the
+     shell-scoped rules below carry their own tuned fallbacks. */
   /* Floating sidebar open/close spring: bouncy iOS-style reveal with overshoot
      (520ms) and a quick tuck back off-screen (280ms). */
   --spring-duration: 520ms;
@@ -445,6 +444,106 @@
   animation: homeEnter 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* Homepage search suggestions: frosted dropdown under the search pill.
+   Colors/blur come from inline variables set by HomePage so OLED, Light and
+   dark/wallpaper themes keep their own glass treatment. */
+@keyframes homeSuggestIn {
+  0% {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.home-suggestions {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 30;
+  padding: 6px;
+  border-radius: 18px;
+  border: 1px solid transparent;
+  overflow: hidden;
+  transform-origin: top center;
+  animation: homeSuggestIn 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.home-suggestion {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  appearance: none;
+  transition: background 100ms ease;
+}
+
+.home-suggestion:hover {
+  background: var(--hs-hover, rgba(128, 128, 128, 0.08));
+}
+
+.home-suggestion[data-active='true'] {
+  background: var(--hs-active, rgba(128, 128, 128, 0.14));
+}
+
+.home-suggestion:focus-visible {
+  outline: none;
+}
+
+.home-suggestion-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  border-radius: 8px;
+  background: var(--hs-icon-bg, rgba(128, 128, 128, 0.1));
+  opacity: 0.86;
+}
+
+.home-suggestion-text {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+
+.home-suggestion-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.35;
+}
+
+.home-suggestion-detail {
+  flex: 0 1 45%;
+  max-width: 45%;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11.5px;
+  opacity: 0.56;
+  text-align: right;
+}
+
 /* Homepage monochrome logo mark: 900x700 canvas (logical units, backed by
    900*dpr x 700*dpr so it stays sharp on high-DPI screens) whose flame is
    drawn at the 112px logo slot and morphs into the traced LENORE word. The
@@ -474,7 +573,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .home-enter {
+  .home-enter,
+  .home-suggestions {
     animation: none;
   }
 }
@@ -1023,6 +1123,7 @@ select.lenore-field option {
   border-radius: 999px;
   background: var(--lenore-range-thumb, #f4f4f5);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  transition: none;
 }
 
 .lenore-range:focus {
@@ -1898,13 +1999,9 @@ select.lenore-field option {
     opacity var(--spring-close-duration) ease;
 }
 
-.sidebar-liquid-glass[data-liquid-tint='white'] {
-  background: #fafafa60;
-}
-
-.sidebar-liquid-glass[data-liquid-tint='black'] {
-  background: #09090b80;
-}
+/* The panel fill for a numeric bipolar tint (-100..100) is written inline
+   from themeAccent's liquidGlassTintFill(); only the specular overlay needs
+   a lighter treatment when the tint moves toward white. */
 
 /* Specular overlay layer: sits above the sidebar content (the Sidebar <aside>
    is z-1), is purely decorative and click-through so every control in the
@@ -1925,7 +2022,7 @@ select.lenore-field option {
   transition: opacity 220ms ease;
 }
 
-.sidebar-liquid-glass[data-liquid-tint='white'] .sidebar-liquid-glass-overlay {
+.sidebar-liquid-glass[data-liquid-tint^='-'] .sidebar-liquid-glass-overlay {
   background: linear-gradient(
     140deg,
     rgba(255, 255, 255, 0.48) 0%,
@@ -2628,7 +2725,7 @@ select.lenore-field option {
   --fp-glass-blur: 4px;
   --fp-glass-tint: 25%;
   --fp-glass-darken: 0%;
-  --fp-theme-color: var(--accent, #1a2e2a);
+  --fp-theme-color: var(--glass-tint-source, var(--accent, #1a2e2a));
   --fp-glass-bg: color-mix(in srgb, var(--fp-theme-color) var(--fp-glass-tint), transparent);
   --fp-glass-highlight: rgba(255, 255, 255, 0.75);
   --fp-glass-saturate: 120%;
@@ -3105,10 +3202,6 @@ select.lenore-field option {
   font-weight: 500;
   color: #a1a1aa;
   text-align: left;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease,
-    box-shadow 140ms ease;
 }
 
 .ts-nav-item:hover {
@@ -3243,9 +3336,7 @@ select.lenore-field option {
   color: #0a0a0c;
   font-size: 12px;
   font-weight: 600;
-  transition:
-    background-color 140ms ease,
-    transform 140ms ease;
+  transition: transform 140ms ease;
 }
 
 .ts-back-btn:hover {
@@ -3430,12 +3521,14 @@ select.lenore-field option {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+  content-visibility: hidden;
 }
 
 .ts-view[data-active='true'] {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
+  content-visibility: visible;
 }
 
 /* Keep grid/flex children from forcing the scrolling pane wider than it is. */
@@ -3509,10 +3602,6 @@ select.lenore-field option {
   border: 1px solid var(--ts-line);
   background: #121216;
   color: #8b8b95;
-  transition:
-    border-color 140ms ease,
-    box-shadow 140ms ease,
-    color 140ms ease;
 }
 
 .ts-search:focus-within {
@@ -3562,9 +3651,6 @@ select.lenore-field option {
   font-weight: 500;
   letter-spacing: 0.01em;
   color: #8b8b95;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease;
 }
 
 .ts-filter-btn:hover {
@@ -3591,6 +3677,7 @@ select.lenore-field option {
 
 .ts-card {
   --ts-primary: #a78bfa;
+  --ts-card-hover-rim: rgba(255, 255, 255, 0.16);
   position: relative;
   isolation: isolate;
   overflow: hidden;
@@ -3607,18 +3694,35 @@ select.lenore-field option {
   background: var(--ts-card);
   text-align: left;
   cursor: pointer;
-  transition:
-    border-color 180ms ease,
-    background-color 180ms ease,
-    transform 180ms ease,
-    box-shadow 180ms ease;
+  /* Off-screen cards skip layout/paint until scrolled near the viewport. The
+     intrinsic size matches the fixed card height so scroll height stays put. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 218px;
+  /* Hover is hover-only and compositor-friendly: the card lift is transform,
+     while surface + rim fade on a single ::before layer. No background, border
+     or box-shadow transition repaints cards as the pointer moves or scrolls. */
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.ts-card:hover {
+.ts-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
   background: var(--ts-card-hover);
-  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 0 0 1px var(--ts-card-hover-rim);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+.ts-card[data-hovered='true'] {
   transform: translateY(-2px);
-  box-shadow: 0 22px 44px -26px rgba(0, 0, 0, 0.85);
+}
+
+.ts-card[data-hovered='true']::before {
+  opacity: 1;
 }
 
 .ts-card[aria-pressed='true'] {
@@ -3629,7 +3733,8 @@ select.lenore-field option {
 }
 
 /* Soft radial ambient glow in the top-right corner, in the palette's primary
-   colour: 0.42 at rest, 0.62 on hover / active. */
+   colour: 0.42 at rest, 0.62 on hover / active. The stronger glow is a separate
+   layer faded with opacity so hover never swaps a radial-gradient background. */
 .ts-card-glow {
   position: absolute;
   inset: 0;
@@ -3641,17 +3746,25 @@ select.lenore-field option {
     color-mix(in srgb, var(--ts-primary) 14%, transparent) 40%,
     transparent 72%
   );
-  transition: opacity 200ms ease;
 }
 
-.ts-card:hover .ts-card-glow,
-.ts-card[aria-pressed='true'] .ts-card-glow {
+.ts-card-glow::after {
+  content: '';
+  position: absolute;
+  inset: 0;
   background: radial-gradient(
     360px 265px at 100% 0%,
     color-mix(in srgb, var(--ts-primary) 62%, transparent) 0%,
     color-mix(in srgb, var(--ts-primary) 20%, transparent) 42%,
     transparent 74%
   );
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.ts-card[data-hovered='true'] .ts-card-glow::after,
+.ts-card[aria-pressed='true'] .ts-card-glow::after {
+  opacity: 1;
 }
 
 /* Faint Lenore flame watermark anchored in the top-right corner of the upper
@@ -3679,7 +3792,7 @@ select.lenore-field option {
   transition: opacity 200ms ease;
 }
 
-.ts-card:hover .ts-card-watermark,
+.ts-card[data-hovered='true'] .ts-card-watermark,
 .ts-card[aria-pressed='true'] .ts-card-watermark {
   opacity: 0.18;
 }
@@ -3715,10 +3828,6 @@ select.lenore-field option {
     0 8px 18px -8px rgba(0, 0, 0, 0.75);
 }
 
-.ts-card-badge svg {
-  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.45));
-}
-
 .ts-card-pill {
   display: inline-flex;
   align-items: center;
@@ -3730,10 +3839,8 @@ select.lenore-field option {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: rgba(244, 244, 245, 0.82);
-  background: rgba(10, 10, 12, 0.45);
+  background: rgba(10, 10, 12, 0.62);
   border: 1px solid rgba(255, 255, 255, 0.1);
-  -webkit-backdrop-filter: blur(6px);
-  backdrop-filter: blur(6px);
 }
 
 .ts-card-pill.is-vivid {
@@ -3808,13 +3915,14 @@ select.lenore-field option {
 .ts-card-connect-label {
   font-size: 11.5px;
   font-weight: 500;
-  color: #a1a1aa;
-  transition: color 160ms ease;
+  color: #e4e4e7;
+  opacity: 0.72;
+  transition: opacity 160ms ease;
 }
 
 .ts-card[aria-pressed='true'] .ts-card-connect-label,
-.ts-card:hover .ts-card-connect-label {
-  color: #e4e4e7;
+.ts-card[data-hovered='true'] .ts-card-connect-label {
+  opacity: 1;
 }
 
 /* iOS-style apply switch (decorative: the whole card is the button). */
@@ -3828,9 +3936,6 @@ select.lenore-field option {
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.1);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
-  transition:
-    background-color 180ms ease,
-    box-shadow 180ms ease;
 }
 
 .ts-switch-knob {
@@ -3895,9 +4000,6 @@ select.lenore-field option {
   font-size: 11.5px;
   font-weight: 500;
   color: #e4e4e7;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease;
 }
 
 .ts-pill-btn:hover {
@@ -4013,9 +4115,7 @@ select.lenore-field option {
   aspect-ratio: 1 / 1;
   flex: 0 0 auto;
   border-radius: 50%;
-  transition:
-    transform 150ms ease,
-    box-shadow 150ms ease;
+  transition: transform 150ms ease;
 }
 
 .ts-swatch:hover {
@@ -4035,9 +4135,6 @@ select.lenore-field option {
   font-size: 11.5px;
   font-weight: 500;
   color: #d4d4d8;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease;
 }
 
 .ts-link-btn:hover {
@@ -4060,9 +4157,6 @@ select.lenore-field option {
   border: 1px solid rgba(255, 255, 255, 0.08);
   background: #0c0c10;
   isolation: isolate;
-  transition:
-    border-color 150ms ease,
-    box-shadow 150ms ease;
 }
 
 .ts-wallpaper-preview[data-drag-over='true'] {
@@ -4147,10 +4241,6 @@ select.lenore-field option {
   text-overflow: ellipsis;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  transition:
-    color 150ms ease,
-    background-color 150ms ease,
-    border-color 150ms ease;
 }
 
 .ts-wallpaper-preview[data-drag-over='true'] .ts-wallpaper-hint {
@@ -4255,10 +4345,7 @@ select.lenore-field option {
   border: 1px solid rgba(255, 255, 255, 0.08);
   background: #0c0c10;
   cursor: pointer;
-  transition:
-    box-shadow 150ms ease,
-    border-color 150ms ease,
-    transform 150ms ease;
+  transition: transform 150ms ease;
 }
 
 .ts-saved-apply img {
@@ -4306,7 +4393,6 @@ select.lenore-field option {
   pointer-events: none;
   transition:
     opacity 140ms ease,
-    background-color 140ms ease,
     transform 140ms ease;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -4552,206 +4638,439 @@ select.lenore-field option {
   white-space: nowrap;
 }
 
-/* ---------- Advanced Color Picker card: dot-matrix HSL field + lightness slider ---------- */
+/* ---------- Zen "Colored" Picker card: muted pastel rim, dot-matrix field, compact chrome ---------- */
 .ts-picker {
   --pk-pad: 12px;
+  --pk-surface: #17171a;
+  --pk-surface-2: #1e1e22;
+  --pk-surface-3: #28282d;
+  --pk-text: #f2f0ec;
+  --pk-muted: #a5a19d;
+  --pk-line: rgba(255, 255, 255, 0.08);
+  --pk-line-strong: rgba(255, 255, 255, 0.18);
+  --pk-glow: rgba(255, 255, 255, 0.035);
+  --pk-field-veil-a: rgba(21, 21, 25, 0.46);
+  --pk-field-veil-b: rgba(17, 17, 20, 0.66);
+  --pk-grid-line: rgba(255, 255, 255, 0.09);
+  --pk-dot: rgba(255, 255, 255, 0.2);
+  --pk-node-outline: rgba(12, 12, 15, 0.62);
+  --pk-ctl-bg: rgba(20, 20, 24, 0.62);
+  --pk-btn: rgba(255, 255, 255, 0.055);
+  --pk-btn-hover: rgba(255, 255, 255, 0.11);
+  --pk-shadow: rgba(0, 0, 0, 0.75);
+  --pk-saved: #8fdcae;
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   width: 100%;
   min-width: 0;
   overflow: hidden;
-  padding: 18px;
+  padding: 14px;
   border-radius: var(--ts-radius-card, 26px);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--pk-line);
   background:
-    radial-gradient(90% 70% at 50% 0%, rgba(255, 255, 255, 0.035), transparent 70%),
-    #151519;
-  box-shadow: 0 24px 48px -30px rgba(0, 0, 0, 0.9);
+    radial-gradient(90% 70% at 50% 0%, var(--pk-glow), transparent 70%),
+    var(--pk-surface);
+  color: var(--pk-text);
+  box-shadow: 0 24px 48px -30px var(--pk-shadow);
   user-select: none;
+  -webkit-user-select: none;
 }
 
+.ts-picker[data-polarity='light'] {
+  --pk-surface: #f3f0eb;
+  --pk-surface-2: #ece8e2;
+  --pk-surface-3: #e3ded7;
+  --pk-text: #28252b;
+  --pk-muted: #736e6b;
+  --pk-line: rgba(30, 26, 34, 0.1);
+  --pk-line-strong: rgba(30, 26, 34, 0.2);
+  --pk-glow: rgba(255, 255, 255, 0.5);
+  --pk-field-veil-a: rgba(252, 250, 246, 0.44);
+  --pk-field-veil-b: rgba(244, 241, 236, 0.62);
+  --pk-grid-line: rgba(32, 28, 36, 0.1);
+  --pk-dot: rgba(32, 28, 36, 0.2);
+  --pk-node-outline: rgba(34, 29, 38, 0.36);
+  --pk-ctl-bg: rgba(248, 246, 242, 0.72);
+  --pk-btn: rgba(30, 26, 34, 0.055);
+  --pk-btn-hover: rgba(30, 26, 34, 0.11);
+  --pk-shadow: rgba(52, 44, 40, 0.28);
+  --pk-saved: #367a55;
+}
+
+/* Top bar: Light/Dark polarity + Undo / Save / Reset. */
 .ts-picker-top {
-  display: grid;
-  grid-template-columns: 62px minmax(0, 1fr);
-  gap: 18px;
-  align-items: stretch;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   min-width: 0;
 }
 
-/* Lightness slider: two stacked gradient pills with a pill thumb in the gap. */
-.ts-picker-light {
-  position: relative;
-  width: 62px;
-  border-radius: 16px;
-  cursor: ns-resize;
-  touch-action: none;
-}
-
-.ts-picker-light:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.55);
-}
-
-.ts-picker-light-seg {
-  position: absolute;
-  left: 0;
-  right: 0;
-  border-radius: 16px;
-  pointer-events: none;
-}
-
-.ts-picker-light-seg.is-top {
-  top: 0;
-  height: max(0px, calc(var(--pk-t) * 100% - 11px));
-  background: linear-gradient(to bottom, #ffffff 0%, var(--pk-hue) 100%);
-}
-
-.ts-picker-light-seg.is-bottom {
-  top: calc(var(--pk-t) * 100% + 11px);
-  bottom: 0;
-  background: linear-gradient(to bottom, var(--pk-hue) 0%, #000000 100%);
-}
-
-.ts-picker-light-thumb {
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: calc(var(--pk-t) * 100%);
-  height: 10px;
-  transform: translateY(-50%);
+.ts-picker-pol,
+.ts-picker-actions,
+.ts-picker-sym {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 3px;
   border-radius: 999px;
-  background: var(--pk-hue);
-  box-shadow:
-    0 0 0 3px #151519,
-    0 4px 10px rgba(0, 0, 0, 0.5);
-  pointer-events: none;
+  border: 1px solid var(--pk-line);
+  background: var(--pk-surface-2);
 }
 
-/* Dot matrix: 13 hue columns x 13 saturation rows. */
+.ts-picker-actions {
+  gap: 4px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+}
+
+.ts-picker-pol-btn,
+.ts-picker-act,
+.ts-picker-sym-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pk-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+
+.ts-picker-pol-btn {
+  padding: 0 10px;
+}
+
+.ts-picker-act {
+  height: 31px;
+  padding: 0 10px;
+  border: 1px solid var(--pk-line);
+  background: var(--pk-btn);
+}
+
+.ts-picker-pol-btn:hover,
+.ts-picker-act:hover:not(:disabled),
+.ts-picker-sym-btn:hover {
+  color: var(--pk-text);
+  background: var(--pk-btn-hover);
+}
+
+.ts-picker-pol-btn[aria-pressed='true'],
+.ts-picker-sym-btn[data-on='true'] {
+  color: var(--pk-text);
+  background: var(--pk-surface-3);
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.06),
+    inset 0 0 0 1px var(--pk-line);
+}
+
+.ts-picker-act:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+
+.ts-picker-act[data-saved='true'] {
+  color: var(--pk-saved);
+}
+
+/* Muted pastel spectrum rim framing the rounded inner field. */
+.ts-picker-stage {
+  position: relative;
+  padding: 5px;
+  border-radius: 24px;
+  background: conic-gradient(
+    from 210deg,
+    #d9b9b2,
+    #ddc9a9,
+    #cfd4ae,
+    #b8d1c3,
+    #b6cad9,
+    #c1c0da,
+    #d4bdd1,
+    #dcb9c0,
+    #d9b9b2
+  );
+  box-shadow:
+    0 0 0 1px var(--pk-line),
+    0 12px 28px -18px var(--pk-shadow);
+}
+
+.ts-picker-stage[data-polarity='light'] {
+  background: conic-gradient(
+    from 210deg,
+    #e3cbc5,
+    #e6d6be,
+    #dce0c1,
+    #cbded4,
+    #c9d9e4,
+    #d1d0e4,
+    #e0cedc,
+    #e6cdd2,
+    #e3cbc5
+  );
+}
+
 .ts-picker-field {
   position: relative;
-  aspect-ratio: 1 / 1;
   width: 100%;
+  aspect-ratio: 1 / 0.82;
+  /* Keep corner nodes and their rings visible and grabbable at (0,0)/(1,1).
+     The mesh/grid/dot layers clip themselves with border-radius: inherit. */
+  overflow: visible;
+  isolation: isolate;
   border-radius: 20px;
-  background: #1b1b20;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  background: #8b8784;
   cursor: crosshair;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
 }
 
 .ts-picker-field:focus-visible {
   outline: none;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.04),
-    0 0 0 1.5px rgba(255, 255, 255, 0.38);
+    inset 0 0 0 1px rgba(255, 255, 255, 0.24),
+    0 0 0 2px var(--pk-text);
+}
+
+/* Desaturated atmospheric chromatic mesh. */
+.ts-picker-mesh {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(58% 62% at 12% 14%, hsla(8, 46%, 76%, 0.8), transparent 72%),
+    radial-gradient(52% 58% at 42% 4%, hsla(48, 42%, 78%, 0.68), transparent 72%),
+    radial-gradient(48% 60% at 82% 12%, hsla(140, 34%, 72%, 0.82), transparent 72%),
+    radial-gradient(52% 58% at 92% 56%, hsla(188, 38%, 76%, 0.72), transparent 72%),
+    radial-gradient(58% 62% at 68% 94%, hsla(236, 38%, 76%, 0.82), transparent 74%),
+    radial-gradient(54% 60% at 20% 92%, hsla(296, 32%, 76%, 0.78), transparent 74%),
+    linear-gradient(
+      118deg,
+      hsl(18, 40%, 74%) 0%,
+      hsl(52, 38%, 76%) 18%,
+      hsl(128, 32%, 75%) 38%,
+      hsl(190, 34%, 76%) 56%,
+      hsl(236, 36%, 75%) 74%,
+      hsl(300, 32%, 76%) 100%
+    );
+}
+
+/* Polarity wash: charcoal in Dark, mist/alabaster in Light. */
+.ts-picker-mesh::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, var(--pk-field-veil-a), var(--pk-field-veil-b));
+}
+
+.ts-picker-grid,
+.ts-picker-dots {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.ts-picker-grid {
+  background-image:
+    linear-gradient(to right, var(--pk-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--pk-grid-line) 1px, transparent 1px);
+  background-size: 12.5% 12.5%;
+  box-shadow: inset 0 0 0 1px var(--pk-grid-line);
+  opacity: 0.78;
 }
 
 .ts-picker-dots {
+  background-image: radial-gradient(circle, var(--pk-dot) 1px, transparent 1.4px);
+  background-size: 10px 10px;
+  opacity: 0.46;
+}
+
+/* Draggable color nodes. Position is written imperatively as a compositor
+   translate3d(); the CSS default keeps them centered before the first paint. */
+.ts-picker-node {
   position: absolute;
-  inset: var(--pk-pad);
-  display: grid;
-  grid-template-columns: repeat(13, minmax(0, 1fr));
-  grid-template-rows: repeat(13, minmax(0, 1fr));
-  place-items: center;
-  pointer-events: none;
-}
-
-.ts-picker-dot {
-  display: block;
-  width: 6px;
-  height: 6px;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  width: 23px;
+  height: 23px;
   border-radius: 50%;
-  opacity: 0.3;
-  transition:
-    width 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    height 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
-    opacity 160ms ease;
+  background: var(--pk-node);
+  box-shadow:
+    0 0 0 2.5px #ffffff,
+    0 0 0 4.5px var(--pk-node-outline),
+    0 6px 14px -4px rgba(0, 0, 0, 0.5);
+  transform: translate3d(0, 0, 0) translate(-50%, -50%);
+  will-change: transform;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
 }
 
-.ts-picker-dot[data-tier='sel'] {
-  opacity: 0;
+.ts-picker-node[data-primary='false'] {
+  width: 17px;
+  height: 17px;
 }
 
-.ts-picker-dot[data-tier='near'] {
-  width: 10px;
-  height: 10px;
-  opacity: 1;
-}
-
-.ts-picker-dot[data-tier='line'] {
-  width: 9px;
-  height: 9px;
-  opacity: 1;
-}
-
-.ts-picker-dot[data-tier='aura'] {
-  width: 8px;
-  height: 8px;
-  opacity: 0.6;
-}
-
-.ts-picker-dot[data-tier='halo'] {
-  width: 8px;
-  height: 8px;
-  opacity: 0.72;
-}
-
-/* Big selection ring: shows the picked color and sits on the selected cell. */
-.ts-picker-ring {
-  position: absolute;
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  transform: translate(-50%, -50%);
-  background: var(--pk-color);
+.ts-picker-node[data-active='true'] {
+  z-index: 3;
+  width: 27px;
+  height: 27px;
   box-shadow:
     0 0 0 3px #ffffff,
-    0 6px 18px rgba(0, 0, 0, 0.5);
-  pointer-events: none;
+    0 0 0 5.5px var(--pk-node-outline),
+    0 8px 18px -4px rgba(0, 0, 0, 0.55);
 }
 
-.ts-picker-divider {
-  height: 1px;
-  background: rgba(255, 255, 255, 0.06);
+.ts-picker-node[data-active='true'][data-primary='false'] {
+  width: 21px;
+  height: 21px;
 }
 
-/* Readout row: preview chip + hex field (copy) + eyedropper. */
-.ts-picker-readout {
-  position: relative;
-  display: flex;
+/* While dragging, nodes, preview chip, sliders and swatches track the pointer
+   directly with no per-move transition backlog. */
+.ts-picker[data-dragging='true'] .ts-picker-node,
+.ts-picker[data-dragging='true'] .ts-picker-chip,
+.ts-picker[data-dragging='true'] .ts-picker-preset,
+.ts-picker[data-dragging='true'] .ts-picker-fieldbtn {
+  transition: none;
+}
+
+.ts-picker[data-dragging='true'] .ts-picker-node {
+  cursor: grabbing;
+}
+
+/* Zen-style minus / plus controls floating at the bottom of the field. */
+.ts-picker-fieldctl {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  z-index: 4;
+  display: inline-flex;
   align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--pk-line);
+  background: var(--pk-ctl-bg);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 6px 18px -12px rgba(0, 0, 0, 0.55);
+  transform: translateX(-50%);
+}
+
+.ts-picker-fieldbtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--pk-text);
+  cursor: pointer;
+  transition: opacity 140ms ease;
+}
+
+.ts-picker-fieldbtn:hover:not(:disabled) {
+  background: var(--pk-btn-hover);
+}
+
+.ts-picker-fieldbtn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+/* Footer: symmetry + hex readout, tuning sliders, muted preset swatches. */
+.ts-picker-footer {
+  display: flex;
+  flex-direction: column;
   gap: 10px;
   min-width: 0;
 }
 
+.ts-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ts-picker-row--main {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.ts-picker-sym {
+  flex: 0 0 auto;
+}
+
+.ts-picker-sym-btn {
+  height: 25px;
+  padding: 0 8px;
+  font-size: 10px;
+  letter-spacing: 0.01em;
+}
+
+.ts-picker-readout {
+  position: relative;
+  display: flex;
+  flex: 1 1 210px;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
 .ts-picker-chip {
-  flex: 0 0 46px;
-  width: 46px;
-  height: 46px;
-  border-radius: 14px;
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
   background: var(--pk-color);
   box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.14),
-    0 6px 16px -8px rgba(0, 0, 0, 0.7);
+    inset 0 0 0 1px rgba(255, 255, 255, 0.2),
+    0 6px 14px -9px var(--pk-shadow);
 }
 
 .ts-picker-hex {
-  flex: 1 1 auto;
-  min-width: 0;
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
-  height: 46px;
-  padding: 0 6px 0 16px;
-  border-radius: 15px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: #1b1b20;
-  transition: border-color 140ms ease;
+  min-width: 104px;
+  max-width: 168px;
+  height: 36px;
+  padding: 0 4px 0 11px;
+  border-radius: 11px;
+  border: 1px solid var(--pk-line);
+  background: var(--pk-surface-2);
 }
 
 .ts-picker-hex:focus-within {
-  border-color: rgba(255, 255, 255, 0.22);
+  border-color: var(--pk-line-strong);
 }
 
 .ts-picker-hex[data-invalid='true'] {
@@ -4767,17 +5086,17 @@ select.lenore-field option {
   border: 0;
   outline: none;
   background: transparent;
-  color: #f4f4f5;
+  color: var(--pk-text);
   font-family: inherit;
-  font-size: 15px;
-  font-weight: 500;
+  font-size: 12.5px;
+  font-weight: 600;
   letter-spacing: 0.05em;
   font-variant-numeric: tabular-nums;
   text-transform: uppercase;
 }
 
 .ts-picker-hex-input::selection {
-  background: rgba(255, 255, 255, 0.25);
+  background: var(--pk-btn-hover);
 }
 
 .ts-picker-copy,
@@ -4786,31 +5105,30 @@ select.lenore-field option {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  border-radius: 12px;
-  color: #a1a1aa;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease,
-    transform 140ms ease;
+  color: var(--pk-muted);
+  transition: transform 140ms ease;
 }
 
 .ts-picker-copy {
-  width: 34px;
-  height: 34px;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
 }
 
 .ts-picker-tool {
-  width: 46px;
-  height: 46px;
-  border-radius: 15px;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: #1b1b20;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--pk-line);
+  border-radius: 11px;
+  background: var(--pk-surface-2);
 }
 
 .ts-picker-copy:hover,
 .ts-picker-tool:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.1);
+  color: var(--pk-text);
+  background: var(--pk-btn-hover);
 }
 
 .ts-picker-copy:active,
@@ -4819,14 +5137,57 @@ select.lenore-field option {
 }
 
 .ts-picker-copy[data-copied='true'] {
-  color: #86efac;
+  color: var(--pk-saved);
 }
 
 .ts-picker-copy:focus-visible,
 .ts-picker-tool:focus-visible,
+.ts-picker-pol-btn:focus-visible,
+.ts-picker-act:focus-visible,
+.ts-picker-sym-btn:focus-visible,
+.ts-picker-fieldbtn:focus-visible,
 .ts-picker-preset:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.55);
+  box-shadow: 0 0 0 2px var(--pk-text);
+}
+
+.ts-picker-row--tune {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+}
+
+.ts-picker-tune {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 26px;
+  color: var(--pk-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+}
+
+.ts-picker-tune-label {
+  flex: 0 0 auto;
+}
+
+.ts-picker-tune input[type='range'] {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 3px;
+  margin: 0;
+  accent-color: var(--pk-color);
+  cursor: pointer;
+}
+
+.ts-picker-tune-val {
+  flex: 0 0 30px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--pk-text);
 }
 
 /* Hidden native color input: eyedropper fallback when the runtime has no
@@ -4843,27 +5204,27 @@ select.lenore-field option {
   pointer-events: none;
 }
 
-/* Preset swatches. */
+/* Muted preset swatches. */
 .ts-picker-presets {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px;
   min-width: 0;
-  padding: 2px 6px 2px 4px;
+  padding: 0 2px;
 }
 
 .ts-picker-preset {
   position: relative;
-  width: 34px;
-  height: 34px;
+  width: 28px;
+  height: 28px;
   flex-shrink: 0;
   border-radius: 50%;
   background: var(--pk-swatch);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
-  transition:
-    transform 140ms ease,
-    box-shadow 140ms ease;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.2),
+    0 4px 10px -8px var(--pk-shadow);
+  transition: transform 140ms ease;
 }
 
 .ts-picker-preset:hover {
@@ -4873,13 +5234,13 @@ select.lenore-field option {
 /* Selected preset: the swatch becomes a ring around a dot of its color. */
 .ts-picker-preset[data-on='true'] {
   background: transparent;
-  box-shadow: inset 0 0 0 3px var(--pk-swatch);
+  box-shadow: inset 0 0 0 2.5px var(--pk-swatch);
 }
 
 .ts-picker-preset[data-on='true']::after {
   content: '';
   position: absolute;
-  inset: 8px;
+  inset: 7px;
   border-radius: 50%;
   background: var(--pk-swatch);
 }
@@ -4967,9 +5328,7 @@ select.lenore-field option {
   aspect-ratio: 1 / 1;
   flex: 0 0 auto;
   border-radius: 50%;
-  transition:
-    transform 150ms ease,
-    box-shadow 150ms ease;
+  transition: transform 150ms ease;
 }
 
 .ts-adv-swatch:hover {
@@ -5183,14 +5542,46 @@ select.lenore-field option {
     padding: 18px;
   }
   .ts-picker {
-    padding: 14px;
+    gap: 10px;
+    padding: 10px;
+    border-radius: 20px;
   }
-  .ts-picker-ring {
-    width: 32px;
-    height: 32px;
+  .ts-picker-stage {
+    padding: 4px;
+    border-radius: 18px;
+  }
+  .ts-picker-field {
+    aspect-ratio: 1 / 0.92;
+    border-radius: 15px;
+  }
+  .ts-picker-fieldctl {
+    bottom: 8px;
+  }
+  .ts-picker-node {
+    width: 22px;
+    height: 22px;
+  }
+  .ts-picker-node[data-active='true'] {
+    width: 26px;
+    height: 26px;
+  }
+  .ts-picker-top {
+    gap: 6px;
+  }
+  .ts-picker-act,
+  .ts-picker-pol-btn {
+    padding: 0 8px;
+  }
+  .ts-picker-row--tune {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
   }
   .ts-picker-presets {
-    gap: 6px;
+    gap: 4px;
+  }
+  .ts-picker-preset {
+    width: 24px;
+    height: 24px;
   }
   .ts-slider-label {
     flex-basis: 70px;
@@ -5210,7 +5601,7 @@ select.lenore-field option {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }
-  .ts-card:hover {
+  .ts-card[data-hovered='true'] {
     transform: none;
   }
 }
@@ -5928,6 +6319,590 @@ select.lenore-field option {
   color: #d7d3de;
   white-space: nowrap;
   box-sizing: border-box;
+}
+
+
+/* ---------- Settings: Keyboard Shortcuts ---------- */
+.st-shortcuts {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 6px;
+}
+
+.st-shortcuts > .st-section {
+  margin-top: 8px;
+}
+
+.st-shortcut-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.st-shortcut-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.st-shortcut-search-icon {
+  position: absolute;
+  left: 11px;
+  width: 14px;
+  height: 14px;
+  color: #8a8590;
+  pointer-events: none;
+}
+
+.st-shortcut-search-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 34px 0 32px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: linear-gradient(180deg, rgba(30, 24, 30, 0.6) 0%, rgba(22, 18, 22, 0.45) 100%);
+  -webkit-backdrop-filter: blur(16px) saturate(1.12);
+  backdrop-filter: blur(16px) saturate(1.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 10px 26px -22px rgba(0, 0, 0, 0.7);
+  color: #f1edf4;
+  font-size: 12.5px;
+  outline: none;
+  box-sizing: border-box;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.st-shortcut-search-input::placeholder {
+  color: #7d7884;
+}
+
+.st-shortcut-search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.st-shortcut-search-input:focus {
+  border-color: color-mix(in srgb, var(--color-emerald-400, #34d399) 52%, rgba(255, 255, 255, 0.16));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-emerald-400, #34d399) 15%, transparent);
+}
+
+.st-shortcut-search-clear {
+  position: absolute;
+  right: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: #9a94a1;
+  cursor: pointer;
+}
+
+.st-shortcut-search-clear svg {
+  width: 12px;
+  height: 12px;
+}
+
+.st-shortcut-search-clear:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.st-shortcut-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  flex-shrink: 0;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  color: #e7e3ec;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    transform 120ms ease;
+}
+
+.st-shortcut-btn svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.st-shortcut-btn:hover {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+
+.st-shortcut-btn:active {
+  transform: translateY(0.5px);
+}
+
+.st-shortcut-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35);
+}
+
+.st-shortcut-btn--primary {
+  background: color-mix(in srgb, var(--color-emerald-400, #34d399) 22%, rgba(255, 255, 255, 0.06));
+  border-color: color-mix(in srgb, var(--color-emerald-400, #34d399) 42%, rgba(255, 255, 255, 0.12));
+  color: #fff;
+}
+
+.st-shortcut-btn--primary:hover {
+  background: color-mix(in srgb, var(--color-emerald-400, #34d399) 30%, rgba(255, 255, 255, 0.08));
+  border-color: color-mix(in srgb, var(--color-emerald-400, #34d399) 55%, rgba(255, 255, 255, 0.14));
+}
+
+.st-shortcut-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 4px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: linear-gradient(180deg, rgba(30, 24, 30, 0.58) 0%, rgba(22, 18, 22, 0.42) 100%);
+  -webkit-backdrop-filter: blur(16px) saturate(1.12);
+  backdrop-filter: blur(16px) saturate(1.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 16px 34px -26px rgba(0, 0, 0, 0.75);
+  box-sizing: border-box;
+}
+
+.st-shortcut-preset {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #b6b0bc;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.st-shortcut-preset:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.st-shortcut-preset--active,
+.st-shortcut-preset--active:hover {
+  color: #fff;
+  background: color-mix(in srgb, var(--color-emerald-400, #34d399) 20%, rgba(255, 255, 255, 0.07));
+  border-color: color-mix(in srgb, var(--color-emerald-400, #34d399) 38%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 8px 18px -12px color-mix(in srgb, var(--color-emerald-400, #34d399) 55%, transparent);
+}
+
+.st-shortcut-preset:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35);
+}
+
+.st-shortcut-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 12px 14px;
+  border-radius: 14px;
+}
+
+.st-shortcut-note-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: #a59ba5;
+}
+
+.st-shortcut-note--warn {
+  border-color: rgba(245, 180, 80, 0.2);
+  background: linear-gradient(180deg, rgba(48, 36, 24, 0.52) 0%, rgba(30, 24, 20, 0.42) 100%);
+}
+
+.st-shortcut-note--warn .st-shortcut-note-icon {
+  color: #f2b25c;
+}
+
+.st-shortcut-note-body {
+  min-width: 0;
+}
+
+.st-shortcut-note-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #f1edf4;
+}
+
+.st-shortcut-note-text {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #b7afba;
+}
+
+.st-shortcut-note-text code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.07);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 10.5px;
+  color: #e9e2ed;
+  white-space: nowrap;
+}
+
+.st-shortcut-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 13px 15px;
+  border-radius: 14px;
+  border-color: rgba(245, 180, 80, 0.24);
+  background: linear-gradient(180deg, rgba(54, 38, 22, 0.6) 0%, rgba(32, 24, 18, 0.48) 100%);
+}
+
+.st-shortcut-alert-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+}
+
+.st-shortcut-alert-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: #f2b25c;
+}
+
+.st-shortcut-alert-title {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: #fff;
+}
+
+.st-shortcut-alert-text {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: #c9bfc3;
+}
+
+.st-shortcut-alert-actions {
+  display: flex;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.st-shortcut-row {
+  align-items: center;
+  gap: 14px;
+  min-height: 56px;
+  padding: 11px 16px;
+  transition: background-color 140ms ease;
+}
+
+.st-shortcut-row--recording {
+  background: color-mix(in srgb, var(--color-emerald-400, #34d399) 7%, rgba(255, 255, 255, 0.025));
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--color-emerald-400, #34d399) 65%, transparent);
+}
+
+.st-shortcut-row--unsupported {
+  opacity: 0.55;
+}
+
+.st-shortcut-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.st-shortcut-label-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.st-shortcut-label-line .st-row-label {
+  color: #e4dfe9;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.st-shortcut-desc {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #8f8996;
+  overflow-wrap: anywhere;
+}
+
+.st-shortcut-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.055);
+  color: #b9b2bf;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.st-shortcut-tag svg {
+  width: 10px;
+  height: 10px;
+}
+
+.st-shortcut-tag--warn {
+  color: #f4c078;
+  border-color: rgba(245, 180, 80, 0.25);
+  background: rgba(245, 180, 80, 0.1);
+}
+
+.st-shortcut-tag--danger {
+  color: #ff9d9d;
+  border-color: rgba(255, 120, 120, 0.28);
+  background: rgba(255, 100, 100, 0.1);
+}
+
+.st-shortcut-recording-hint {
+  margin-top: 2px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--color-emerald-300, #6ee7b7) 74%, #ffffff 12%);
+}
+
+.st-shortcut-recording-hint--error {
+  color: #f4a0a0;
+}
+
+.st-shortcut-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.st-shortcut-recorder {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 132px;
+  min-height: 34px;
+  padding: 4px 8px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  color: #d7d3de;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.st-shortcut-recorder:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.065);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.st-shortcut-recorder:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-emerald-400, #34d399) 55%, transparent);
+}
+
+.st-shortcut-recorder:disabled {
+  cursor: default;
+}
+
+.st-shortcut-recorder--recording {
+  border-color: color-mix(in srgb, var(--color-emerald-400, #34d399) 62%, rgba(255, 255, 255, 0.15));
+  background: color-mix(in srgb, var(--color-emerald-400, #34d399) 14%, rgba(255, 255, 255, 0.05));
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--color-emerald-400, #34d399) 15%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.st-shortcut-recorder-prompt {
+  padding: 0 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--color-emerald-300, #6ee7b7) 75%, #ffffff 15%);
+  white-space: nowrap;
+}
+
+.st-shortcut-unbound {
+  padding: 0 4px;
+  font-size: 10.5px;
+  font-style: italic;
+  color: #7f7a86;
+  white-space: nowrap;
+}
+
+.st-shortcut-row-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #8f8996;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.st-shortcut-row-reset svg {
+  width: 13px;
+  height: 13px;
+}
+
+.st-shortcut-row-reset:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.st-shortcut-row-reset:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.35);
+}
+
+.st-shortcut-select {
+  min-width: 148px;
+  height: 32px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background-color: rgba(16, 13, 18, 0.78);
+  color: #e9e5ee;
+  font-size: 11.5px;
+  outline: none;
+  cursor: pointer;
+  color-scheme: dark;
+  transition:
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.st-shortcut-select:focus-visible {
+  border-color: color-mix(in srgb, var(--color-emerald-400, #34d399) 55%, rgba(255, 255, 255, 0.15));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-emerald-400, #34d399) 15%, transparent);
+}
+
+.st-shortcut-inline-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.04);
+  font-size: 11px;
+  line-height: 1.5;
+  color: #e6bd83;
+  background: rgba(245, 180, 80, 0.055);
+}
+
+.st-shortcut-inline-warning svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: #f2b25c;
+}
+
+.st-shortcut-inline-warning strong {
+  color: #f8d8a8;
+  font-weight: 600;
+}
+
+.st-shortcut-empty {
+  padding: 26px 12px;
+  border-radius: 14px;
+  border: 1px dashed rgba(255, 255, 255, 0.09);
+  color: #8a8590;
+  font-size: 12px;
+  text-align: center;
+}
+
+@container stmain (max-width: 600px) {
+  .st-shortcut-row {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .st-shortcut-controls {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .st-shortcut-recorder {
+    justify-content: center;
+    flex: 1 1 auto;
+  }
+
+  .st-shortcut-select {
+    width: 100%;
+  }
+
+  .st-shortcut-alert-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 
 /* ---------- Responsive: container queries on the main column ---------- */
@@ -8250,13 +9225,9 @@ select.lenore-field option {
 
 /* --- Palette preview cards: dark swatch cards on the paper sheet */
 [data-ui-skin='journal'] .ts-card {
+  --ts-card-hover-rim: rgba(138, 90, 43, 0.62);
   border-color: rgba(90, 74, 53, 0.38) !important;
   box-shadow: 0 14px 28px -22px rgba(46, 36, 24, 0.55);
-}
-
-[data-ui-skin='journal'] .ts-card:hover {
-  border-color: rgba(138, 90, 43, 0.62) !important;
-  box-shadow: 0 18px 34px -22px rgba(46, 36, 24, 0.6) !important;
 }
 
 [data-ui-skin='journal'] .ts-card[aria-pressed='true'] {
@@ -8430,7 +9401,27 @@ select.lenore-field option {
 }
 
 /* --- Advanced colour picker card */
+/* Journal skin paper is always warm cream, so the picker keeps light-paper
+   variables here regardless of the stored Light/Dark polarity. */
 [data-ui-skin='journal'] .ts-picker {
+  --pk-surface: #fbf4e3;
+  --pk-surface-2: #f6ecd4;
+  --pk-surface-3: #efe1c3;
+  --pk-text: var(--jn-ink, #3d2f22);
+  --pk-muted: var(--jn-ink-soft, #7b6a56);
+  --pk-line: rgba(90, 74, 53, 0.2);
+  --pk-line-strong: rgba(90, 74, 53, 0.38);
+  --pk-glow: rgba(255, 255, 255, 0.5);
+  --pk-field-veil-a: rgba(253, 248, 236, 0.44);
+  --pk-field-veil-b: rgba(246, 238, 220, 0.62);
+  --pk-grid-line: rgba(70, 52, 30, 0.12);
+  --pk-dot: rgba(70, 52, 30, 0.24);
+  --pk-node-outline: rgba(60, 44, 24, 0.38);
+  --pk-ctl-bg: rgba(253, 248, 236, 0.74);
+  --pk-btn: rgba(90, 74, 53, 0.06);
+  --pk-btn-hover: rgba(90, 74, 53, 0.12);
+  --pk-shadow: rgba(46, 36, 24, 0.45);
+  --pk-saved: var(--jn-moss, #4e6a45);
   border-color: var(--jn-rule-strong) !important;
   background: linear-gradient(
     180deg,
@@ -8440,13 +9431,22 @@ select.lenore-field option {
   box-shadow: 0 14px 28px -22px rgba(46, 36, 24, 0.5) !important;
 }
 
-[data-ui-skin='journal'] .ts-picker-field {
-  background: #efe6cf !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5) !important;
-}
-
-[data-ui-skin='journal'] .ts-picker-divider {
-  background: var(--jn-rule) !important;
+[data-ui-skin='journal'] .ts-picker-stage {
+  background: conic-gradient(
+    from 210deg,
+    #e6d2bd,
+    #eadcc0,
+    #dde0c4,
+    #cfe0d2,
+    #cfd9df,
+    #dcd0dd,
+    #e6d0d2,
+    #e6cfc4,
+    #e6d2bd
+  ) !important;
+  box-shadow:
+    0 0 0 1px rgba(46, 36, 24, 0.25),
+    0 10px 22px -16px rgba(46, 36, 24, 0.55) !important;
 }
 
 [data-ui-skin='journal'] .ts-picker-hex {
@@ -8491,6 +9491,17 @@ select.lenore-field option {
   color: var(--jn-ink) !important;
 }
 
+[data-ui-skin='journal'] .ts-picker-act {
+  color: var(--jn-ink-soft);
+}
+
+[data-ui-skin='journal'] .ts-picker-pol-btn:hover,
+[data-ui-skin='journal'] .ts-picker-act:hover:not(:disabled),
+[data-ui-skin='journal'] .ts-picker-sym-btn:hover,
+[data-ui-skin='journal'] .ts-picker-fieldbtn:hover:not(:disabled) {
+  color: var(--jn-ink);
+}
+
 [data-ui-skin='journal'] .ts-adv-thumb {
   border-color: var(--jn-rule-strong) !important;
 }
@@ -8508,7 +9519,10 @@ select.lenore-field option {
 [data-ui-skin='journal'] .ts-filter-btn:focus-visible,
 [data-ui-skin='journal'] .ts-hue-swatch:focus-visible,
 [data-ui-skin='journal'] .ts-swatch:focus-visible,
-[data-ui-skin='journal'] .ts-picker-light:focus-visible,
+[data-ui-skin='journal'] .ts-picker-pol-btn:focus-visible,
+[data-ui-skin='journal'] .ts-picker-act:focus-visible,
+[data-ui-skin='journal'] .ts-picker-sym-btn:focus-visible,
+[data-ui-skin='journal'] .ts-picker-fieldbtn:focus-visible,
 [data-ui-skin='journal'] .ts-picker-copy:focus-visible,
 [data-ui-skin='journal'] .ts-picker-tool:focus-visible,
 [data-ui-skin='journal'] .ts-picker-preset:focus-visible,
@@ -10007,10 +11021,6 @@ select.lenore-field option {
   box-shadow:
     2.5px 3px 0 var(--jn-shadow-soft),
     0 14px 28px -22px rgba(42, 24, 13, 0.5) !important;
-}
-
-[data-ui-skin='journal'] .ts-picker-field {
-  background: var(--jn-paper-deep) !important;
 }
 
 [data-ui-skin='journal'] .ts-picker-hex {

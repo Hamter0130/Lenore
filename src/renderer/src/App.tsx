@@ -309,8 +309,21 @@ const MainBrowserShell: React.FC = () => {
         toggleBookmarkRef.current()
       } else if (action === 'url-copied') {
         showToast('Link copied')
+      } else if (action === 'url-markdown-copied') {
+        showToast('Link copied as Markdown')
       } else if (action === 'copy-url-empty') {
         showToast('No page link to copy', 'error')
+      } else if (action === 'compact-mode-on') {
+        showToast('Compact mode on')
+      } else if (action === 'compact-mode-off') {
+        showToast('Compact mode off')
+      } else if (action === 'floating-sidebar-on') {
+        showToast('Floating sidebar on')
+      } else if (action === 'floating-sidebar-off') {
+        showToast('Floating sidebar off')
+      } else if (action === 'open-settings') {
+        setCommandBarOpen(false)
+        setSettingsTab('general')
       } else if (action === 'tab-pinned') {
         showToast('Pinned as a Persistent tab in this Space')
       } else if (action === 'tab-unpinned') {
@@ -561,6 +574,9 @@ const MainBrowserShell: React.FC = () => {
       if (vars['--glass-blur']) el.style.setProperty('--glass-blur', vars['--glass-blur'])
       if (vars['--glass-alpha']) el.style.setProperty('--glass-alpha', vars['--glass-alpha'])
       if (vars['--glass-saturate']) el.style.setProperty('--glass-saturate', vars['--glass-saturate'])
+      if (vars['--glass-tint-source'] !== undefined) {
+        el.style.setProperty('--glass-tint-source', vars['--glass-tint-source'])
+      }
     }
     return window.lenore.onGlassPreview(apply)
   }, [])
@@ -849,6 +865,9 @@ const MainBrowserShell: React.FC = () => {
             tabId={tab.id}
             transparency={transparencySetting}
             grainOpacity={grainOpacity}
+            history={snapshot.history}
+            bookmarks={snapshot.bookmarks}
+            searchEngineUrl={snapshot.settings.searchEngineUrl}
           />
         ) : null}
       </div>
@@ -1495,6 +1514,9 @@ const MainBrowserShell: React.FC = () => {
               tabId={activeTab?.id ?? null}
               transparency={transparencySetting}
               grainOpacity={grainOpacity}
+              history={snapshot.history}
+              bookmarks={snapshot.bookmarks}
+              searchEngineUrl={snapshot.settings.searchEngineUrl}
             />
           ) : null}
           {/* Seasonal sticker overlays (experimental journal skin): purely
@@ -1592,6 +1614,9 @@ const MainBrowserShell: React.FC = () => {
           onUpdateLiquidGlass={(next) => window.lenore.updateSettings({ liquidGlass: next })}
           homeWallpaper={wallpaper}
           savedWallpapers={snapshot.settings.savedWallpapers ?? []}
+          grainIntensity={grainIntensitySetting}
+          transparency={transparencySetting}
+          onUpdateAppearance={(patch) => window.lenore.updateSettings(patch)}
           onClose={() => setThemeStudioOpen(false)}
           onUpdateTheme={handleUpdateTheme}
         />

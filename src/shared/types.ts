@@ -1,3 +1,9 @@
+import type {
+  LinkClickModifier,
+  ShortcutOverrides,
+  ShortcutPresetId
+} from './shortcutRegistry'
+
 /**
  * Tab lifetime inside the Space model (Arc parity):
  * - `favorite`: app-wide Favorites, visible in every Space.
@@ -25,6 +31,7 @@ export type SettingsTab =
   | 'history'
   | 'bookmarks'
   | 'archive'
+  | 'shortcuts'
   | 'about'
 
 export type ThemeMode = 'dark' | 'light' | 'auto'
@@ -68,9 +75,6 @@ export type JournalStickers = 'auto' | 'spring' | 'summer' | 'autumn' | 'winter'
  */
 export type EdgeToEdgeMode = 'off' | 'hide-sidebar' | 'hide-toolbar' | 'hide-both'
 
-/** Tint painted on top of the refracted Liquid Glass surface. */
-export type LiquidGlassTint = 'transparent' | 'white' | 'black'
-
 /** Tuning for the Liquid Glass glass mode (floating sidebar only). */
 export interface LiquidGlassTuning {
   /** Refraction depth in px (0-40, default 10). */
@@ -81,14 +85,11 @@ export interface LiquidGlassTuning {
   chromaticAberration: number
   /** Blur in px (0-20, default 2). */
   blur: number
-  /** Surface tint (default 'transparent'). */
-  tint: LiquidGlassTint
   /**
-   * Tint slider 0..100 (default 0): opacity of the active Space theme colour
-   * layered over the refracted glass, on top of the `tint` base colour. 0% keeps
-   * the glass exactly as it was before the slider existed.
+   * Bipolar surface tint -100..100 (default 0): negative lightens/whitens the
+   * refracted glass, 0 leaves it transparent, positive darkens/blackens it.
    */
-  tintOpacity: number
+  tint: number
 }
 
 /**
@@ -148,6 +149,8 @@ export interface GlassPreviewVars {
   '--glass-blur': string
   '--glass-alpha': string
   '--glass-saturate': string
+  /** Chromatic tint source from the Colored Picker (gated by the mode's own tint slider). */
+  '--glass-tint-source'?: string
   /** Frostpane theme-color tint strength (Frosted only): 0%..100% from the Tint slider. */
   '--fp-glass-tint'?: string
   /** Frostpane backdrop blur radius (Frosted only): 0px..24px from the Blur slider. */
@@ -277,6 +280,41 @@ export interface SpaceTheme {
    * that preset cleanly.
    */
   wallpaperTint?: string
+  /**
+   * Zen-style multi-node Colored Picker state for this Space. Nodes store
+   * clamped normalized coordinates on the 2D chromatic field; the active
+   * node drives the picked accent, while all nodes blend into colorTintSource.
+   */
+  colorPicker?: ColoredPickerState
+  /**
+   * Active/blended picker color exposed as the floating sidebar Glass tint
+   * source. Never overrides the per-mode Glass sliders: each mode applies it
+   * only through its own tint control (and at zero applies no chromatic tint).
+   */
+  colorTintSource?: string
+}
+
+export type ColoredPickerSymmetry = 'single' | 'mirror-x' | 'mirror-y' | 'quad'
+export type ColoredPickerPolarity = 'dark' | 'light'
+
+export interface ColoredPickerNode {
+  id: string
+  /** Normalized field coordinates, strictly clamped to [0, 1]. */
+  x: number
+  y: number
+}
+
+export interface ColoredPickerState {
+  /** At least one node (the primary is always first); up to the picker cap. */
+  nodes: ColoredPickerNode[]
+  /** Id of the node the hex readout / swatch edits target. */
+  activeId: string
+  /** Layout symmetry: independent nodes or mirrored pairs/quad. */
+  symmetry?: ColoredPickerSymmetry
+  /** Gradient opacity / droplet strength (0..1); defaults to 0.72. */
+  opacity?: number
+  /** Grain / texture softness (0..1); defaults to 0. */
+  grain?: number
 }
 
 export type SpaceIsolation = 'persistent' | 'ephemeral'
@@ -898,6 +936,17 @@ export interface BrowserSettings {
    * background Today tab instead. The explicit Peek API is unaffected.
    */
   linkPeekEnabled: boolean
+  /**
+   * Keyboard shortcut configuration (Settings > Keyboard Shortcuts).
+   * `shortcutPreset` selects the base binding set; `shortcutOverrides` maps
+   * action id -> combos (empty array = disabled) and wins over the preset.
+   */
+  shortcutPreset: ShortcutPresetId
+  shortcutOverrides: ShortcutOverrides
+  /** Left-click modifier that opens Peek on links ('Disabled' turns it off). */
+  linkPeekModifier: LinkClickModifier
+  /** Left-click modifier that opens a link in Split View. */
+  linkSplitModifier: LinkClickModifier
   /** What Lenore opens on launch: restore tabs, New Tab page, or specific pages */
   startupBehavior: 'continue' | 'newtab' | 'urls'
   /** Pages opened on launch when startupBehavior is 'urls' */

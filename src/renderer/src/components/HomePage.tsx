@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, Image as ImageIcon, Search, X } from 'lucide-react'
-import type { HomeWallpaper, SpaceTheme } from '../../../shared/types'
+import { ArrowRight, Bookmark as BookmarkIcon, Clock, Image as ImageIcon, Search, X } from 'lucide-react'
+import type { Bookmark, HistoryEntry, HomeWallpaper, SpaceTheme } from '../../../shared/types'
+import { getHomeSuggestions } from '../../../shared/homeSuggestions'
 import { getGrainTexture } from '../../../shared/themes'
 import { isPureBlackTheme, themeGradientStops } from '../../../shared/themeTokens'
 import { transparencyAlphaFactor } from '../../../shared/appearance'
@@ -25,6 +26,12 @@ interface HomePageProps {
   transparency: number
   /** Effective grain layer opacity from the global Grain intensity slider. */
   grainOpacity: number
+  /** Browsing history used to rank homepage search suggestions. */
+  history: readonly HistoryEntry[]
+  /** Bookmarks used to rank homepage search suggestions. */
+  bookmarks: readonly Bookmark[]
+  /** Default search engine template (`%s` placeholder) for Search suggestions. */
+  searchEngineUrl?: string
 }
 
 /**
@@ -39,10 +46,15 @@ export const HomePage: React.FC<HomePageProps> = ({
   wallpaper,
   tabId,
   transparency,
-  grainOpacity
+  grainOpacity,
+  history,
+  bookmarks,
+  searchEngineUrl
 }) => {
   const [query, setQuery] = useState('')
   const [focused, setFocused] = useState(false)
+  const [suggestionsHidden, setSuggestionsHidden] = useState(false)
+  const [activeSuggestion, setActiveSuggestion] = useState(-1)
   const [wallpaperBusy, setWallpaperBusy] = useState(false)
   const [wallpaperError, setWallpaperError] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -51,11 +63,23 @@ export const HomePage: React.FC<HomePageProps> = ({
   useEffect(() => {
     setQuery('')
     setFocused(false)
+    setSuggestionsHidden(false)
+    setActiveSuggestion(-1)
     const frame = window.requestAnimationFrame(() => {
       inputRef.current?.focus({ preventScroll: true })
     })
     return () => window.cancelAnimationFrame(frame)
   }, [tabId])
+
+  const suggestions = useMemo(
+    () => getHomeSuggestions(query, { history, bookmarks, searchEngineUrl }),
+    [query, history, bookmarks, searchEngineUrl]
+  )
+  const showSuggestions = focused && !suggestionsHidden && suggestions.length > 0
+  const activeSuggestionId =
+    showSuggestions && activeSuggestion >= 0 && activeSuggestion < suggestions.length
+      ? `home-suggestion-${activeSuggestion}`
+      : undefined
 
   const accent = useMemo(() => getFloatingAccent(theme, isLightBg), [theme, isLightBg])
   const accentColor = useMemo(() => getThemeAccentColor(theme), [theme])
@@ -189,17 +213,75 @@ export const HomePage: React.FC<HomePageProps> = ({
         : 'text-white hover:brightness-110'
   }`
 
-  const submit = (event: React.FormEvent): void => {
-    event.preventDefault()
-    const value = query.trim()
-    if (!value) return
+  const navigateTo = (value: string): void => {
+    const target = value.trim()
+    if (!target) return
     if (tabId) {
-      window.lenore.navigateTab(tabId, value)
+      window.lenore.navigateTab(tabId, target)
     } else {
-      void window.lenore.createTab({ url: value, tier: 'today', activate: true })
+      void window.lenore.createTab({ url: target, tier: 'today', activate: true })
     }
     setQuery('')
+    setSuggestionsHidden(false)
+    setActiveSuggestion(-1)
   }
+
+  const submit = (event: React.FormEvent): void => {
+    event.preventDefault()
+    navigateTo(query)
+  }
+
+  const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'Escape') {
+      if (suggestions.length > 0) {
+        event.preventDefault()
+        setSuggestionsHidden(true)
+        setActiveSuggestion(-1)
+      }
+      return
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      if (suggestions.length === 0) return
+      event.preventDefault()
+      const down = event.key === 'ArrowDown'
+      if (suggestionsHidden) {
+        setSuggestionsHidden(false)
+        setActiveSuggestion(down ? 0 : suggestions.length - 1)
+        return
+      }
+      setActiveSuggestion((prev) =>
+        prev < 0 ? (down ? 0 : suggestions.length - 1) : (prev + (down ? 1 : -1) + suggestions.length) % suggestions.length
+      )
+      return
+    }
+    if (
+      event.key === 'Enter' &&
+      showSuggestions &&
+      activeSuggestion >= 0 &&
+      activeSuggestion < suggestions.length
+    ) {
+      event.preventDefault()
+      navigateTo(suggestions[activeSuggestion].url)
+    }
+  }
+
+  const suggestionMenuStyle = {
+    background: isOled
+      ? '#0A0A0E'
+      : isLightBg
+        ? `color-mix(in srgb, ${accentHex} 7%, rgba(255,255,255,0.9))`
+        : `color-mix(in srgb, ${accentHex} 10%, rgba(16,17,26,0.86))`,
+    borderColor: isLightBg ? 'rgba(23,22,28,0.12)' : 'rgba(255,255,255,0.12)',
+    backdropFilter: pillBlur,
+    WebkitBackdropFilter: pillBlur,
+    boxShadow: isLightBg
+      ? '0 20px 48px -22px rgba(23,22,28,0.42)'
+      : '0 24px 56px -24px rgba(0,0,0,0.78)',
+    color: isOled ? '#ECEAEF' : isLightBg ? '#18181b' : '#f4f4f5',
+    '--hs-hover': isLightBg ? 'rgba(23,22,28,0.055)' : 'rgba(255,255,255,0.065)',
+    '--hs-active': isLightBg ? 'rgba(23,22,28,0.09)' : 'rgba(255,255,255,0.115)',
+    '--hs-icon-bg': isLightBg ? 'rgba(23,22,28,0.07)' : 'rgba(255,255,255,0.08)'
+  } as React.CSSProperties
 
   // Acrylic search plate for the wallpaper homepage: a full-bleed photo is
   // busy and saturated, so the plain frost disappears into it. The pill gets a
@@ -383,7 +465,7 @@ export const HomePage: React.FC<HomePageProps> = ({
           />
         </div>
 
-        <form data-home-search-form onSubmit={submit} className="w-full">
+        <form data-home-search-form onSubmit={submit} className="relative w-full">
           <div
             data-home-search-shell
             data-acrylic={wallpaper && !isOled ? 'true' : undefined}
@@ -409,11 +491,27 @@ export const HomePage: React.FC<HomePageProps> = ({
               data-home-search
               type="text"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onFocus={() => setFocused(true)}
-              onBlur={() => setFocused(false)}
+              onChange={(e) => {
+                setQuery(e.target.value)
+                setSuggestionsHidden(false)
+                setActiveSuggestion(-1)
+              }}
+              onFocus={() => {
+                setFocused(true)
+                setSuggestionsHidden(false)
+              }}
+              onBlur={() => {
+                setFocused(false)
+                setActiveSuggestion(-1)
+              }}
+              onKeyDown={handleSearchKeyDown}
               placeholder="Search the web or type a URL"
               aria-label="Search the web or type a URL"
+              role="combobox"
+              aria-expanded={showSuggestions}
+              aria-controls="home-suggestions"
+              aria-autocomplete="list"
+              aria-activedescendant={activeSuggestionId}
               autoComplete="off"
               autoCorrect="off"
               autoCapitalize="off"
@@ -448,6 +546,53 @@ export const HomePage: React.FC<HomePageProps> = ({
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>
+          {showSuggestions && (
+            <div
+              id="home-suggestions"
+              role="listbox"
+              data-home-suggestions
+              aria-label="Search suggestions"
+              className="home-suggestions"
+              style={suggestionMenuStyle}
+            >
+              {suggestions.map((suggestion, index) => {
+                const active = index === activeSuggestion
+                return (
+                  <button
+                    key={suggestion.id}
+                    id={`home-suggestion-${index}`}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    data-home-suggestion
+                    data-suggestion-kind={suggestion.kind}
+                    data-suggestion-url={suggestion.url}
+                    data-active={active ? 'true' : 'false'}
+                    className="home-suggestion"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onMouseEnter={() => setActiveSuggestion(index)}
+                    onClick={() => navigateTo(suggestion.url)}
+                  >
+                    <span className="home-suggestion-icon" aria-hidden="true">
+                      {suggestion.kind === 'search' ? (
+                        <Search className="w-3.5 h-3.5" />
+                      ) : suggestion.kind === 'bookmark' ? (
+                        <BookmarkIcon className="w-3.5 h-3.5" />
+                      ) : suggestion.kind === 'history' ? (
+                        <Clock className="w-3.5 h-3.5" />
+                      ) : (
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      )}
+                    </span>
+                    <span className="home-suggestion-text">
+                      <span className="home-suggestion-label">{suggestion.label}</span>
+                      <span className="home-suggestion-detail">{suggestion.detail}</span>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
         </form>
 
         {wallpaperError ? (

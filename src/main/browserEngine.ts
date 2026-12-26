@@ -132,7 +132,20 @@ import {
   websiteViewBackground
 } from './websiteTheme'
 import { HOME_URL, isHomeUrl } from '../shared/internalPages'
-import { shortcutActionFor } from '../shared/shortcuts'
+import {
+  DEFAULT_LINK_MODIFIERS,
+  getEffectiveCombos,
+  legacyRelayActionAllowed,
+  legacyRelayToActionId,
+  linkModifierFromMouseEvent,
+  normalizeCombo,
+  normalizeLinkModifier,
+  normalizeShortcutOverrides,
+  normalizeShortcutPreset,
+  resolveLinkModifierAction,
+  resolveShortcutAction,
+  type LinkClickModifier
+} from '../shared/shortcutRegistry'
 import { TAB_SPLIT_DWELL_MS, tabSplitDropZone } from '../shared/tabDragSplit'
 import {
   FULLSCREEN_EXIT_POLL_MS,
@@ -143,8 +156,17 @@ import { buildCertInterstitialDataUrl } from './certInterstitial'
 import { buildLoadErrorDataUrl } from './loadErrorPage'
 import { isExternalHttpUrl } from '../shared/ublockGate'
 import { normalizeUrlInput } from '../shared/urlInput'
+import {
+  MEDIA_EMPTY_GRACE_MS,
+  buildFallbackMediaState,
+  normalizeMediaReport
+} from '../shared/mediaState'
 import { normalizeMemoryBadgeThreshold } from '../shared/memoryFormat'
-import { normalizeGrainIntensity, normalizeTransparency } from '../shared/appearance'
+import {
+  normalizeGrainIntensity,
+  normalizeTransparency,
+  pickerAppearanceFromSettings
+} from '../shared/appearance'
 import {
   EDGE_KEEP_OPEN_SLACK_PX as EDGE_TOOLBAR_KEEP_OPEN_SLACK_PX,
   EDGE_REVEAL_PX as EDGE_TOOLBAR_REVEAL_PX,
@@ -609,6 +631,8 @@ export class BrowserEngine {
   private windowOpenProbes = new Set<BrowserWindow>()
   /** Now-playing state per tab webContents id, feeding the sidebar media bar. */
   private mediaEntries = new Map<number, { tabId: string; state: MediaState }>()
+  /** One-shot timers that clear an entry after a transient "no media" report. */
+  private mediaGraceTimers = new Map<number, ReturnType<typeof setTimeout>>()
   private lastMediaPushKey = '\u0000init'
   private lastMediaPushAt = 0
   private lastMediaPushPos = -1
@@ -768,6 +792,20 @@ export class BrowserEngine {
   private extActionWaiters = new Map<string, (ok: boolean) => void>()
   /** Split-focus guard: keeps programmatic view attachment from promoting a pane's tab. */
   private splitFocusGuard: { tabId: string; until: number } | null = null
+  /** Transient: Settings is recording a shortcut; shell keys pass through. Never persisted. */
+  private shortcutRecording = false
+  /** Last time a registry action ran from a live key event (suppresses stale relay echoes). */
+  private lastShortcutRun = new Map<string, number>()
+  /** Fresh left-button mouse-down modifier per page webContents id (link click actions). */
+  private lastLinkMouse = new Map<number, { modifier: LinkClickModifier | null; at: number }>()
+  private static readonly LINK_MOUSE_TTL_MS = 1500
+  /**
+   * Held keyboard modifiers mirrored from before-input-event. Electron's
+   * before-mouse-event does not carry modifier flags on Windows, so the live
+   * key state is the source of truth for link-click modifiers (Peek / Split).
+   */
+  private heldLinkModifierKeys = { shift: false, control: false, alt: false, meta: false, at: 0 }
+  private static readonly HELD_MODIFIER_TTL_MS = 15000
   /** Rate-limited [ext-api] missing-API log keys (extId + api). */
   private extApiMissingWarned = new Map<string, number>()
   /**
@@ -1011,6 +1049,10 @@ export class BrowserEngine {
 
   async init(mainWin: BrowserWindow): Promise<void> {
     this.mainWin = mainWin
+    // Held modifier keys are global to the window; clear them whenever the
+    // window loses focus so a missed keyUp (Alt+Tab, lock screen) cannot turn
+    // the next plain link click into Peek / Split View.
+    mainWin.on('blur', () => this.clearLinkModifierKeys())
     // Downloads: the default session is hooked eagerly, every Space partition
     // the moment its session is created (lazily on first use, so no idle
     // renderer processes), including partitions created by other modules.
@@ -1177,6 +1219,8 @@ export class BrowserEngine {
       }
     }
     this.views.clear()
+    for (const timer of this.mediaGraceTimers.values()) clearTimeout(timer)
+    this.mediaGraceTimers.clear()
     this.mediaEntries.clear()
     // In-flight downloads: keep part folders (resume after restart) but drop
     // every socket; external yt-dlp/ffmpeg children are stopped.
@@ -1389,8 +1433,18 @@ export class BrowserEngine {
       }
     }
     debugLog(`[Downloads] will-download attached to session "${label}"`)
-    ses.on('will-download', (_event, item) => {
-      // Never event.preventDefault() here: that silently drops the download.
+    ses.on('will-download', (event, item, sourceWc) => {
+      // A modifier-click (Alt+Click by default) on a link is turned into a
+      // Chromium "download link" action, so it never reaches will-navigate.
+      // Reroute those clicks into Peek / Split View and cancel the download;
+      // genuine downloads (no fresh link modifier) fall through untouched.
+      try {
+        if (this.handleLinkModifierDownload(event, item, sourceWc)) return
+      } catch (err) {
+        debugLog('[Shortcuts] Link modifier download reroute failed:', err)
+      }
+      // Never event.preventDefault() here for ordinary downloads: that
+      // silently drops the download.
       try {
         this.handleWillDownload(ses, item)
       } catch (err) {
@@ -4609,7 +4663,52 @@ export class BrowserEngine {
     // open dismisses it first (like Chrome/Edge), then the click proceeds to
     // the page. Only press/wheel events count: 'before-mouse-event' also fires
     // for pointer movement, which must not dismiss the popup.
+    // Live keyboard shortcuts for a focused page view, resolved through the
+    // shared registry/preset/overrides. before-input-event runs ahead of the
+    // page and its preload; consumed keys never reach page scripts. Modifier
+    // key state is mirrored for link-click modifiers (Peek / Split View).
+    wc.on('before-input-event', (event, input) => {
+      this.noteLinkModifierInput(input)
+      if (input.type !== 'keyDown' || this.shortcutRecording) return
+      if (
+        this.runShortcutFromInput({
+          key: input.key,
+          control: input.control,
+          meta: input.meta,
+          alt: input.alt,
+          shift: input.shift
+        })
+      ) {
+        event.preventDefault()
+      }
+    })
+
     wc.on('before-mouse-event', (_event, mouse) => {
+      // Remember the exact modifier set on a left press so link clicks can be
+      // classified (Peek / Split / normal) without trusting page scripts.
+      if (mouse.type === 'mouseDown' && mouse.button === 'left') {
+        const mods = new Set(mouse.modifiers || [])
+        const held = this.heldLinkModifierKeys
+        const heldFresh = this.heldLinkModifierKeysFresh()
+        const modifier = linkModifierFromMouseEvent({
+          control:
+            mods.has('control') || mods.has('ctrl') || (heldFresh && held.control),
+          meta:
+            mods.has('meta') ||
+            mods.has('command') ||
+            mods.has('cmd') ||
+            (heldFresh && held.meta),
+          alt: mods.has('alt') || (heldFresh && held.alt),
+          shift: mods.has('shift') || (heldFresh && held.shift)
+        })
+        this.lastLinkMouse.set(wc.id, { modifier, at: Date.now() })
+        if (this.lastLinkMouse.size > 64) {
+          const cutoff = Date.now() - BrowserEngine.LINK_MOUSE_TTL_MS
+          for (const [id, entry] of this.lastLinkMouse) {
+            if (entry.at < cutoff) this.lastLinkMouse.delete(id)
+          }
+        }
+      }
       // A docked rail hover tooltip floats over the page view: any pointer
       // activity that lands on the page means the pointer left the rail.
       if (this.dockedFlyoutState?.kind === 'tooltip') this.dismissDockedSidebarFlyout('tooltip')
@@ -4657,6 +4756,9 @@ export class BrowserEngine {
           }
         }
       }
+      // Modifier-clicked target=_blank / window.open links follow the same
+      // Peek / Split View rules as ordinary link clicks.
+      if (this.consumeLinkModifierNavigation(wc, url)) return { action: 'deny' }
       const meta = shieldManager.getMeta(wc.id)
       const stripped = meta ? shieldManager.stripTrackers(url, meta.partition) : { url, strippedParams: [] }
       if (stripped.strippedParams.length > 0) {
@@ -4722,6 +4824,7 @@ export class BrowserEngine {
     // External http(s) navigations also wait on the shared uBlock readiness
     // gate (fail-closed); internal/local URLs bypass it.
     wc.on('will-navigate', (event, navUrl) => {
+      if (this.consumeLinkModifierNavigation(wc, navUrl, event)) return
       this.guardExternalNavigation(wc, navUrl, event, 'navigate')
     })
     wc.on('will-redirect', (event, navUrl, _isInPlace, isMainFrame) => {
@@ -4790,6 +4893,7 @@ export class BrowserEngine {
     })
     wc.once('destroyed', () => {
       this.dropMediaForWebContents(wc.id)
+      this.lastLinkMouse.delete(wc.id)
       this.httpsFallback.delete(wc.id)
       this.certInterstitials.delete(wc.id)
       this.certHistoryCleanup.delete(wc.id)
@@ -4916,6 +5020,7 @@ export class BrowserEngine {
       const t = storeManager.get().tabs.find((x) => x.id === tab.id)
       if (t) {
         t.isAudioPlaying = true
+        this.markMediaPlaying(wc.id, tab.id)
         this.broadcastSnapshot()
       }
     })
@@ -4924,6 +5029,7 @@ export class BrowserEngine {
       const t = storeManager.get().tabs.find((x) => x.id === tab.id)
       if (t) {
         t.isAudioPlaying = false
+        this.markMediaPaused(wc.id, tab.id)
         this.broadcastSnapshot()
       }
     })
@@ -6408,15 +6514,19 @@ export class BrowserEngine {
     // Keyboard shortcuts while the floating sidebar has focus (the shell's own
     // before-input-event handler only sees the shell webContents).
     wc.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown') return
-      const action = shortcutActionFor({
-        key: input.key,
-        ctrl: input.control,
-        meta: input.meta,
-        alt: input.alt,
-        shift: input.shift
-      })
-      if (action && this.runShortcut(action)) event.preventDefault()
+      this.noteLinkModifierInput(input)
+      if (input.type !== 'keyDown' || this.shortcutRecording) return
+      if (
+        this.runShortcutFromInput({
+          key: input.key,
+          control: input.control,
+          meta: input.meta,
+          alt: input.alt,
+          shift: input.shift
+        })
+      ) {
+        event.preventDefault()
+      }
     })
     wc.on('did-finish-load', () => {
       // Re-announce presence after every load; earlier messages were sent
@@ -7380,10 +7490,308 @@ export class BrowserEngine {
     })
   }
 
+  /** Transient recording flag set by the Settings shortcut recorder. */
+  isShortcutRecording(): boolean {
+    return this.shortcutRecording
+  }
+
   /**
-   * Runs one shortcut action (see shared/shortcuts.ts) coming from the shell's
-   * before-input-event, the floating sidebar overlay or a page's preload
-   * relay. Returns true when the key press was consumed.
+   * Resolves a live key event through the active preset + overrides and runs
+   * it. Returns true when the key press should be consumed by the browser.
+   */
+  runShortcutFromInput(input: {
+    key: string
+    control?: boolean
+    meta?: boolean
+    alt?: boolean
+    shift?: boolean
+  }): boolean {
+    const store = storeManager.get()
+    const action = resolveShortcutAction(
+      {
+        key: input.key,
+        ctrl: Boolean(input.control),
+        meta: Boolean(input.meta),
+        alt: Boolean(input.alt),
+        shift: Boolean(input.shift)
+      },
+      normalizeShortcutPreset(store.settings.shortcutPreset),
+      normalizeShortcutOverrides(store.settings.shortcutOverrides)
+    )
+    if (!action) return false
+    this.lastShortcutRun.set(action, Date.now())
+    return this.runShortcut(action)
+  }
+
+  /**
+   * Legacy action relay from the frozen page preload. Accepted only while one
+   * of the action's legacy static combos is still bound in the active preset /
+   * overrides, and suppressed briefly after the same live key ran in main.
+   */
+  runShortcutFromLegacyRelay(legacyAction: string): void {
+    const store = storeManager.get()
+    const actionId = legacyRelayToActionId(legacyAction)
+    if (!actionId) return
+    const preset = normalizeShortcutPreset(store.settings.shortcutPreset)
+    const overrides = normalizeShortcutOverrides(store.settings.shortcutOverrides)
+    if (!legacyRelayActionAllowed(legacyAction, preset, overrides)) return
+    const last = this.lastShortcutRun.get(actionId) ?? 0
+    if (Date.now() - last < 150) return
+    this.lastShortcutRun.set(actionId, Date.now())
+    this.runShortcut(actionId)
+  }
+
+  private linkModifierActionFor(modifier: LinkClickModifier | null): 'peek' | 'split' | null {
+    return resolveLinkModifierAction(modifier, storeManager.get().settings)
+  }
+
+  /**
+   * Keep the mirror of currently held keyboard modifiers in sync for link
+   * clicks. Called for both page views and the shell so holding Alt/Shift on
+   * either surface is seen when a link is clicked in a page. Key-up of a
+   * modifier adjusts that flag after syncing the event's modifier flags.
+   */
+  noteLinkModifierInput(input: {
+    type: string
+    key: string
+    control?: boolean
+    meta?: boolean
+    alt?: boolean
+    shift?: boolean
+  }): void {
+    const type = input.type || ''
+    const down = type === 'keyDown' || type === 'rawKeyDown'
+    const up = type === 'keyUp'
+    if (!down && !up) return
+    const held = this.heldLinkModifierKeys
+    held.control = Boolean(input.control)
+    held.meta = Boolean(input.meta)
+    held.alt = Boolean(input.alt)
+    held.shift = Boolean(input.shift)
+    const key = (input.key || '').toLowerCase()
+    if (key === 'shift') held.shift = down
+    else if (key === 'control' || key === 'ctrl') held.control = down
+    else if (key === 'alt' || key === 'option') held.alt = down
+    else if (
+      key === 'meta' ||
+      key === 'command' ||
+      key === 'cmd' ||
+      key === 'super' ||
+      key === 'os'
+    ) {
+      held.meta = down
+    } else if (key === 'altgraph') {
+      held.alt = down
+      held.control = down
+    }
+    held.at = Date.now()
+  }
+
+  private heldLinkModifierKeysFresh(): boolean {
+    const held = this.heldLinkModifierKeys
+    if (held.at <= 0) return false
+    if (Date.now() - held.at > BrowserEngine.HELD_MODIFIER_TTL_MS) {
+      this.clearLinkModifierKeys()
+      return false
+    }
+    return held.shift || held.control || held.alt || held.meta
+  }
+
+  clearLinkModifierKeys(): void {
+    const held = this.heldLinkModifierKeys
+    held.shift = false
+    held.control = false
+    held.alt = false
+    held.meta = false
+    held.at = 0
+  }
+
+  /**
+   * Consume the fresh left-button mouse-down modifier for a page webContents.
+   * Returns undefined when there is no fresh click state.
+   */
+  private takeLinkMouseModifier(wcId: number): LinkClickModifier | null | undefined {
+    const entry = this.lastLinkMouse.get(wcId)
+    if (!entry) return undefined
+    this.lastLinkMouse.delete(wcId)
+    if (Date.now() - entry.at > BrowserEngine.LINK_MOUSE_TTL_MS) return undefined
+    return entry.modifier
+  }
+
+  /** Open a link in the split pane beside its source tab (ublock-gated path). */
+  private openLinkInSplit(url: string, sourceTabId: string | null): void {
+    void (async () => {
+      const store = storeManager.get()
+      if (sourceTabId && store.tabs.some((t) => t.id === sourceTabId)) {
+        if (store.activeTabId !== sourceTabId) await this.activateTab(sourceTabId)
+      }
+      const created = await this.createTab({
+        url: this.normalizeUrl(url),
+        tier: 'today',
+        spaceId: storeManager.get().activeSpaceId,
+        activate: false
+      })
+      await this.splitWithTab(created.id)
+    })().catch(() => undefined)
+  }
+
+  /**
+   * IPC relay from the sandboxed page preload: the user Shift+clicked an
+   * http(s) link. The preload already prevented the default click; decide from
+   * the real mouse-down modifiers whether that is Peek, Split View or an
+   * ordinary navigation in the sending tab.
+   */
+  handleWebviewPeek(sender: WebContents, url: string): void {
+    if (!url || sender.isDestroyed()) return
+    const store = storeManager.get()
+    const peekWc =
+      this.peekView && !this.peekView.webContents.isDestroyed() ? this.peekView.webContents : null
+    const tabId =
+      this.tabIdForWebContents(sender) ??
+      (peekWc && peekWc.id === sender.id ? this.peekState.sourceTabId ?? store.activeTabId : null)
+    if (!tabId) return
+    const modifier = this.takeLinkMouseModifier(sender.id) ?? 'Shift+Click'
+    const action = this.linkModifierActionFor(modifier)
+    if (action === 'peek') {
+      void this.openPeek(url, tabId)
+    } else if (action === 'split') {
+      this.openLinkInSplit(url, tabId)
+    } else {
+      // Unmapped or disabled modifier: behave like an ordinary click in the tab.
+      this.navigateTab(tabId, url)
+    }
+  }
+
+  /**
+   * Chromium treats Alt+Click on a link as "download link" instead of a
+   * navigation, so will-navigate never fires for the default Split View
+   * chord. The session will-download handler forwards the source webContents
+   * here: when that page has a fresh left-button modifier state mapped to
+   * Peek or Split View, cancel the download and open the URL through the
+   * normal gated Peek / Split paths instead.
+   */
+  private handleLinkModifierDownload(
+    event: Electron.Event,
+    item: Electron.DownloadItem,
+    sourceWc: Electron.WebContents | undefined
+  ): boolean {
+    if (!sourceWc || sourceWc.isDestroyed()) return false
+    const url = item.getURL()
+    if (!/^https?:\/\//i.test(url || '')) return false
+    const entry = this.lastLinkMouse.get(sourceWc.id)
+    if (!entry) return false
+    if (Date.now() - entry.at > BrowserEngine.LINK_MOUSE_TTL_MS) {
+      this.lastLinkMouse.delete(sourceWc.id)
+      return false
+    }
+    const action = this.linkModifierActionFor(entry.modifier)
+    if (!action) return false
+    this.lastLinkMouse.delete(sourceWc.id)
+    event.preventDefault()
+    const peekWc =
+      this.peekView && !this.peekView.webContents.isDestroyed() ? this.peekView.webContents : null
+    const sourceTabId =
+      this.tabIdForWebContents(sourceWc) ??
+      (peekWc && peekWc.id === sourceWc.id
+        ? this.peekState.sourceTabId ?? storeManager.get().activeTabId
+        : null)
+    if (action === 'peek') void this.openPeek(url, sourceTabId)
+    else this.openLinkInSplit(url, sourceTabId)
+    return true
+  }
+
+  /**
+   * will-navigate / window-open interception for link-click modifiers the
+   * frozen page preload does not catch itself (Alt+Click, Ctrl+Alt+Click...).
+   * Returns true when the navigation was consumed by Peek or Split View.
+   */
+  private consumeLinkModifierNavigation(
+    wc: WebContents,
+    url: string,
+    event?: { preventDefault: () => void }
+  ): boolean {
+    if (!/^https?:\/\//i.test(url || '')) return false
+    const modifier = this.takeLinkMouseModifier(wc.id)
+    if (modifier === undefined) return false
+    const action = this.linkModifierActionFor(modifier)
+    if (!action) return false
+    event?.preventDefault()
+    const peekWc =
+      this.peekView && !this.peekView.webContents.isDestroyed() ? this.peekView.webContents : null
+    const sourceTabId =
+      this.tabIdForWebContents(wc) ??
+      (peekWc && peekWc.id === wc.id
+        ? this.peekState.sourceTabId ?? storeManager.get().activeTabId
+        : null)
+    if (action === 'peek') void this.openPeek(url, sourceTabId)
+    else this.openLinkInSplit(url, sourceTabId)
+    return true
+  }
+
+  /** Cycle through tabs ordered by most-recent activation. */
+  private cycleRecentTab(delta: number): void {
+    const store = storeManager.get()
+    const tabs = this.shortcutTabOrder()
+    if (tabs.length <= 1) return
+    const ordered = [...tabs].sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+    const idx = ordered.findIndex((t) => t.id === store.activeTabId)
+    const next = ordered[((idx === -1 ? 0 : idx) + delta + ordered.length) % ordered.length]
+    if (next && next.id !== store.activeTabId) {
+      void this.activateTab(next.id).then(() => this.focusActiveSurface())
+    }
+  }
+
+  /** Cycle through Spaces (wrapping) via the normal Space switch path. */
+  private cycleSpace(delta: number): void {
+    const store = storeManager.get()
+    if (store.spaces.length <= 1) return
+    const idx = store.spaces.findIndex((s) => s.id === store.activeSpaceId)
+    const next =
+      store.spaces[((idx === -1 ? 0 : idx) + delta + store.spaces.length) % store.spaces.length]
+    if (next && next.id !== store.activeSpaceId) void this.switchSpace(next.id)
+  }
+
+  /** Zoom the focused page (and same-host awake views / Peek) by one step. */
+  private zoomActivePage(direction: 1 | -1 | 0): void {
+    const store = storeManager.get()
+    const activeId = store.activeTabId
+    const entry = activeId ? this.views.get(activeId) : undefined
+    const wc = entry && !entry.view.webContents.isDestroyed() ? entry.view.webContents : null
+    if (!wc) return
+    const current = wc.getZoomFactor()
+    const next =
+      direction === 0
+        ? 1
+        : Math.max(0.25, Math.min(3, Math.round((current * (direction > 0 ? 1.1 : 1 / 1.1)) * 100) / 100))
+    const host = this.hostOfUrl(wc.getURL())
+    const targets: WebContents[] = [wc]
+    if (host) {
+      for (const other of this.views.values()) {
+        const otherWc = other.view.webContents
+        if (otherWc.id !== wc.id && !otherWc.isDestroyed() && this.hostOfUrl(otherWc.getURL()) === host) {
+          targets.push(otherWc)
+        }
+      }
+      const peekWc =
+        this.peekView && !this.peekView.webContents.isDestroyed() ? this.peekView.webContents : null
+      if (peekWc && peekWc.id !== wc.id && this.hostOfUrl(peekWc.getURL()) === host) {
+        targets.push(peekWc)
+      }
+    }
+    for (const target of targets) {
+      try {
+        target.setZoomFactor(next)
+      } catch {
+        // view went away mid-zoom
+      }
+    }
+  }
+
+  /**
+   * Runs one shortcut action (registry ids in shared/shortcutRegistry.ts, plus
+   * legacy ids from older callers) coming from the shell's before-input-event,
+   * the floating sidebar overlay or a page view. Returns true when the key
+   * press was consumed.
    */
   runShortcut(action: string): boolean {
     const store = storeManager.get()
@@ -7445,6 +7853,14 @@ export class BrowserEngine {
       case 'close-tab':
         if (activeId) void this.closeTab(activeId)
         return true
+      case 'reopen-tab': {
+        const newest = store.archivedTabs[0]
+        if (newest) void this.restoreArchivedTab(newest.id)
+        return true
+      }
+      case 'clear-today-tabs':
+        this.clearTodayTabs(store.activeSpaceId)
+        return true
       case 'toggle-tab-layout': {
         // Cycles Vertical Sidebar → Horizontal Classic → Horizontal Compact →
         // Vertical Sidebar so every layout is reachable from the shortcut
@@ -7458,11 +7874,44 @@ export class BrowserEngine {
       case 'toggle-split':
         void this.toggleSplit()
         return true
+      case 'split-close':
+        this.closeSplit()
+        return true
+      case 'toggle-compact-mode': {
+        const next = store.settings.edgeToEdge === 'hide-both' ? 'off' : 'hide-both'
+        this.updateSettings({ edgeToEdge: next })
+        this.emitShellEvent(
+          'lenore:shortcut',
+          next === 'off' ? 'compact-mode-off' : 'compact-mode-on'
+        )
+        return true
+      }
+      case 'toggle-floating-sidebar': {
+        const next = store.settings.sidebarMode === 'floating' ? 'docked' : 'floating'
+        this.updateSettings({ sidebarMode: next })
+        this.emitShellEvent(
+          'lenore:shortcut',
+          next === 'floating' ? 'floating-sidebar-on' : 'floating-sidebar-off'
+        )
+        return true
+      }
       case 'next-tab':
         this.cycleTab(1)
         return true
       case 'prev-tab':
         this.cycleTab(-1)
+        return true
+      case 'next-recent-tab':
+        this.cycleRecentTab(1)
+        return true
+      case 'prev-recent-tab':
+        this.cycleRecentTab(-1)
+        return true
+      case 'prev-space':
+        this.cycleSpace(-1)
+        return true
+      case 'next-space':
+        this.cycleSpace(1)
         return true
       case 'last-tab':
         this.jumpToTab('last')
@@ -7470,7 +7919,36 @@ export class BrowserEngine {
       case 'reload':
       case 'hard-reload':
       case 'devtools':
+      case 'back':
+      case 'forward':
         if (activeId) this.tabAction(activeId, action)
+        return true
+      case 'copy-url-markdown': {
+        const tab = activeId ? store.tabs.find((t) => t.id === activeId) : undefined
+        if (!tab || !tab.url || isHomeUrl(tab.url) || tab.url.startsWith('lenore://easel/')) {
+          this.emitShellEvent('lenore:shortcut', 'copy-url-empty')
+          return true
+        }
+        const rawTitle = tab.customTitle || tab.title || tab.url
+        const title = rawTitle.replace(/([\[\]\\])/g, '\\$1')
+        clipboard.writeText(`[${title}](${tab.url})`)
+        this.emitShellEvent('lenore:shortcut', 'url-markdown-copied')
+        return true
+      }
+      case 'find-next':
+        this.findStep(true)
+        return true
+      case 'find-prev':
+        this.findStep(false)
+        return true
+      case 'zoom-in':
+        this.zoomActivePage(1)
+        return true
+      case 'zoom-out':
+        this.zoomActivePage(-1)
+        return true
+      case 'zoom-reset':
+        this.zoomActivePage(0)
         return true
       case 'print':
         if (activeId) this.printTab(activeId)
@@ -7478,14 +7956,26 @@ export class BrowserEngine {
       case 'find':
         this.openFindBar()
         return true
+      case 'open-settings':
+        this.emitShellEvent('lenore:shortcut', 'open-settings')
+        return true
       case 'escape':
         this.handleEscape()
         return false
     }
     if (action.startsWith('jump-tab:')) {
       const index = Number(action.slice('jump-tab:'.length))
-      if (Number.isInteger(index) && index >= 0 && index <= 7) {
-        this.jumpToTab(index)
+      if (Number.isInteger(index) && index >= 0 && index <= 8) {
+        if (index === 8) this.jumpToTab('last')
+        else this.jumpToTab(index)
+        return true
+      }
+    }
+    if (action.startsWith('jump-space:')) {
+      const index = Number(action.slice('jump-space:'.length))
+      if (Number.isInteger(index) && index >= 0 && index <= 8) {
+        const space = store.spaces[index]
+        if (space) void this.switchSpace(space.id)
         return true
       }
     }
@@ -7735,6 +8225,10 @@ export class BrowserEngine {
         if (typeof incoming.glassTint === 'number') merged.glassTint = incoming.glassTint
         if (typeof incoming.glassDarken === 'number') merged.glassDarken = incoming.glassDarken
         if (incoming.websiteAppearance !== undefined) merged.websiteAppearance = incoming.websiteAppearance
+        // Colored Picker state / tint source: copy when the caller sends them,
+        // otherwise keep the Space's stored picker on the merged theme.
+        if (incoming.colorPicker !== undefined) merged.colorPicker = incoming.colorPicker
+        if (incoming.colorTintSource !== undefined) merged.colorTintSource = incoming.colorTintSource
         if (typeof incoming.wallpaperOverride === 'boolean') merged.wallpaperOverride = incoming.wallpaperOverride
         // A tint is only kept when the caller explicitly sends one; the plain
         // Wallpaper theme clears any previous tint.
@@ -11268,16 +11762,19 @@ export class BrowserEngine {
     wc.on('before-input-event', (event, input) => {
       if (input.type !== 'keyDown') return
       // Browser shortcuts keep working while the Find bar owns keyboard focus.
-      const action = shortcutActionFor({
-        key: input.key,
-        ctrl: input.control,
-        meta: input.meta,
-        alt: input.alt,
-        shift: input.shift
-      })
-      if (action && this.runShortcut(action)) {
-        event.preventDefault()
-        return
+      if (!this.shortcutRecording) {
+        if (
+          this.runShortcutFromInput({
+            key: input.key,
+            control: input.control,
+            meta: input.meta,
+            alt: input.alt,
+            shift: input.shift
+          })
+        ) {
+          event.preventDefault()
+          return
+        }
       }
       // Esc closes the bar (and clears the highlights) from anywhere inside it.
       if (input.key === 'Escape' && !input.control && !input.meta && !input.alt) {
@@ -11700,7 +12197,78 @@ export class BrowserEngine {
   // Sidebar media controller
   // ---------------------------------------------------------------------------
   private dropMediaForWebContents(wcId: number): void {
+    this.clearMediaGraceTimer(wcId)
     if (this.mediaEntries.delete(wcId)) this.pushMediaState(true)
+  }
+
+  private clearMediaGraceTimer(wcId: number): void {
+    const timer = this.mediaGraceTimers.get(wcId)
+    if (timer === undefined) return
+    clearTimeout(timer)
+    this.mediaGraceTimers.delete(wcId)
+  }
+
+  /**
+   * A page hook can briefly report "no media" while a player swaps elements
+   * (Spotify, YouTube navigations). Keep the entry for a short one-shot grace
+   * window instead of blinking the sidebar; a real resume cancels the timer.
+   */
+  private scheduleMediaGraceClear(wcId: number): void {
+    if (this.mediaGraceTimers.has(wcId)) return
+    const timer = setTimeout(() => {
+      this.mediaGraceTimers.delete(wcId)
+      if (this.mediaEntries.delete(wcId)) this.pushMediaState(true)
+    }, MEDIA_EMPTY_GRACE_MS)
+    this.mediaGraceTimers.set(wcId, timer)
+  }
+
+  /** Live URL + stored title for a tab view. */
+  private mediaPageInfo(
+    viewEntry: LiveViewEntry | undefined,
+    tab: BrowserTab | undefined
+  ): { pageUrl: string; documentTitle: string } {
+    let liveUrl = ''
+    try {
+      const wc = viewEntry?.view.webContents
+      if (wc && !wc.isDestroyed()) liveUrl = wc.getURL() || ''
+    } catch {
+      // ignore destroyed / transitioning views
+    }
+    const pageUrl = /^https?:\/\//i.test(liveUrl) ? liveUrl : tab?.url || liveUrl || ''
+    return { pageUrl, documentTitle: tab?.title || '' }
+  }
+
+  /** Chromium says this tab became audible: cancel grace and show something now. */
+  private markMediaPlaying(wcId: number, tabId: string): void {
+    this.clearMediaGraceTimer(wcId)
+    const existing = this.mediaEntries.get(wcId)
+    if (existing && existing.tabId === tabId) {
+      existing.state = { ...existing.state, paused: false, reportedAt: Date.now() }
+      this.pushMediaState(false)
+      return
+    }
+    if (existing) this.mediaEntries.delete(wcId)
+    const tab = storeManager.get().tabs.find((t) => t.id === tabId)
+    const page = this.mediaPageInfo(this.views.get(tabId), tab)
+    const fallback = buildFallbackMediaState({
+      pageUrl: page.pageUrl,
+      tabTitle: page.documentTitle || tab?.title || '',
+      isPlaying: true
+    })
+    if (!fallback) return
+    this.mediaEntries.set(wcId, {
+      tabId,
+      state: { tabId, ...fallback, isActiveTab: false }
+    })
+    this.pushMediaState(false)
+  }
+
+  /** Tab went silent: keep the entry paused; never cancel a pending empty timer. */
+  private markMediaPaused(wcId: number, tabId: string): void {
+    const existing = this.mediaEntries.get(wcId)
+    if (!existing || existing.tabId !== tabId || existing.state.paused) return
+    existing.state = { ...existing.state, paused: true, reportedAt: Date.now() }
+    this.pushMediaState(false)
   }
 
   /** Receives a now-playing report from a tab's page hook (via its preload). */
@@ -11709,42 +12277,33 @@ export class BrowserEngine {
       (v) => !v.view.webContents.isDestroyed() && v.view.webContents.id === senderId
     )
     if (!viewEntry) return
-    if (!raw || typeof raw !== 'object') return
-    const data = raw as Record<string, unknown>
-    if (!data.hasMedia) {
-      if (this.mediaEntries.delete(senderId)) this.pushMediaState(true)
+    const tab = storeManager.get().tabs.find((t) => t.id === viewEntry.tabId)
+    const page = this.mediaPageInfo(viewEntry, tab)
+    const normalized = normalizeMediaReport(raw, {
+      pageUrl: page.pageUrl,
+      documentTitle: page.documentTitle,
+      now: Date.now()
+    })
+    if (!normalized) return
+    if (!normalized.hasMedia) {
+      // Existing entries get one short grace window; a repeated empty report
+      // does not extend it. Fallback/audible state is re-derived in getMediaState.
+      if (this.mediaEntries.has(senderId)) this.scheduleMediaGraceClear(senderId)
+      else this.clearMediaGraceTimer(senderId)
       return
     }
-    const text = (value: unknown, max: number): string =>
-      typeof value === 'string' ? value.trim().slice(0, max) : ''
-    const num = (value: unknown): number =>
-      typeof value === 'number' && Number.isFinite(value) ? value : 0
-
-    let artworkUrl = text(data.artworkUrl, 900_000)
-    if (artworkUrl && !/^(https?:\/\/|data:image\/)/i.test(artworkUrl)) artworkUrl = ''
+    this.clearMediaGraceTimer(senderId)
+    let artworkUrl = normalized.state.artworkUrl
     // Remote artwork is fetched by the main process through the tab's own
     // Space session (lenore-asset://) instead of by the shell's default session.
     if (/^https?:\/\//i.test(artworkUrl)) {
       artworkUrl = buildAssetUrl('artwork', viewEntry.partition, artworkUrl) || artworkUrl
     }
-    const duration = Math.max(0, num(data.duration))
-    const rawPosition = Math.max(0, num(data.position))
-    const position = duration > 0 ? Math.min(duration, rawPosition) : rawPosition
-
     const state: MediaState = {
       tabId: viewEntry.tabId,
-      title: text(data.title, 240),
-      artist: text(data.artist, 160),
-      album: text(data.album, 160),
+      ...normalized.state,
       artworkUrl,
-      duration,
-      position,
-      paused: Boolean(data.paused),
-      rate: Math.min(4, Math.max(0.25, num(data.rate) || 1)),
-      canNext: Boolean(data.canNext),
-      canPrev: Boolean(data.canPrev),
-      isActiveTab: false,
-      reportedAt: Date.now()
+      isActiveTab: false
     }
     this.mediaEntries.set(senderId, { tabId: viewEntry.tabId, state })
     this.pushMediaState(false)
@@ -11752,18 +12311,44 @@ export class BrowserEngine {
 
   /**
    * The media the sidebar should control: audio actually playing wins, then
-   * the active tab, then the most recently reported paused player.
+   * the active tab, then the most recently reported paused player. Audible tabs
+   * without a page report get a generic fallback entry so playback is still
+   * visible (and controllable) on pages with opaque MediaSession players.
    */
   getMediaState(): MediaState | null {
     const store = storeManager.get()
-    const aliveIds = new Set(store.tabs.map((t) => t.id))
+    const tabsById = new Map(store.tabs.map((t) => [t.id, t]))
     const candidates: MediaState[] = []
+    const covered = new Set<string>()
     for (const [wcId, entry] of [...this.mediaEntries.entries()]) {
-      if (!aliveIds.has(entry.tabId)) {
+      const tab = tabsById.get(entry.tabId)
+      if (!tab) {
+        this.clearMediaGraceTimer(wcId)
         this.mediaEntries.delete(wcId)
         continue
       }
-      candidates.push({ ...entry.state, isActiveTab: entry.tabId === store.activeTabId })
+      covered.add(entry.tabId)
+      candidates.push({
+        ...entry.state,
+        // Chromium's audible flag is the tie-breaker for stale "paused" reports.
+        paused: entry.state.paused && !tab.isAudioPlaying,
+        isActiveTab: entry.tabId === store.activeTabId
+      })
+    }
+    for (const tab of store.tabs) {
+      if (!tab.isAudioPlaying || covered.has(tab.id)) continue
+      const fallback = buildFallbackMediaState({
+        pageUrl: tab.url,
+        tabTitle: tab.title,
+        isPlaying: true,
+        now: Date.now()
+      })
+      if (!fallback) continue
+      candidates.push({
+        tabId: tab.id,
+        ...fallback,
+        isActiveTab: tab.id === store.activeTabId
+      })
     }
     if (!candidates.length) return null
     const playing = candidates.filter((c) => !c.paused)
@@ -12381,7 +12966,45 @@ export class BrowserEngine {
 
   updateSettings(patch: Partial<BrowserSettings>): void {
     const store = storeManager.get()
+    // Transient shortcut-recorder flag: honored in memory, never persisted or
+    // broadcast with the settings snapshot.
+    const rawPatch = patch as Partial<BrowserSettings> & { shortcutRecording?: unknown }
+    if (rawPatch.shortcutRecording !== undefined) {
+      this.shortcutRecording = rawPatch.shortcutRecording === true
+    }
+    patch = { ...rawPatch }
+    delete (patch as Record<string, unknown>).shortcutRecording
+    if (Object.keys(patch).length === 0) return
     Object.assign(store.settings, patch)
+    if (patch.shortcutPreset !== undefined) {
+      store.settings.shortcutPreset = normalizeShortcutPreset(patch.shortcutPreset)
+    }
+    if (patch.shortcutOverrides !== undefined) {
+      store.settings.shortcutOverrides = normalizeShortcutOverrides(patch.shortcutOverrides)
+    }
+    if (patch.linkPeekModifier !== undefined) {
+      const peek = normalizeLinkModifier(
+        patch.linkPeekModifier,
+        store.settings.linkPeekEnabled === false ? 'Disabled' : DEFAULT_LINK_MODIFIERS.peek
+      )
+      store.settings.linkPeekModifier = peek
+      store.settings.linkPeekEnabled = peek !== 'Disabled'
+    } else if (patch.linkPeekEnabled !== undefined) {
+      const enabled = patch.linkPeekEnabled !== false
+      store.settings.linkPeekEnabled = enabled
+      store.settings.linkPeekModifier = enabled
+        ? normalizeLinkModifier(store.settings.linkPeekModifier, DEFAULT_LINK_MODIFIERS.peek)
+        : 'Disabled'
+      if (enabled && store.settings.linkPeekModifier === 'Disabled') {
+        store.settings.linkPeekModifier = DEFAULT_LINK_MODIFIERS.peek
+      }
+    }
+    if (patch.linkSplitModifier !== undefined) {
+      store.settings.linkSplitModifier = normalizeLinkModifier(
+        patch.linkSplitModifier,
+        DEFAULT_LINK_MODIFIERS.split
+      )
+    }
     if (patch.sidebarStyle !== undefined) {
       store.settings.sidebarStyle = normalizeSidebarStyle(patch.sidebarStyle)
       // Switching styles swaps the sidebar component; any rail flyout from the
@@ -12564,6 +13187,23 @@ export class BrowserEngine {
       }
       if (patch.transparency !== undefined) {
         store.settings.transparency = normalizeTransparency(patch.transparency)
+      }
+      // Colored Picker Opacity/Grain are views of these canonical settings.
+      // Mirror the 0..1 tuning fields on every stored picker state so
+      // store.json never carries conflicting legacy values; the renderer
+      // derives its sliders directly from the snapshot settings.
+      const mirror = pickerAppearanceFromSettings(
+        store.settings.grainIntensity,
+        store.settings.transparency
+      )
+      for (const space of store.spaces) {
+        const picker = space.theme?.colorPicker
+        if (!picker) continue
+        if (picker.opacity === mirror.opacity && picker.grain === mirror.grain) continue
+        space.theme = {
+          ...space.theme,
+          colorPicker: { ...picker, opacity: mirror.opacity, grain: mirror.grain }
+        }
       }
     }
     this.syncFloatingSidebar()

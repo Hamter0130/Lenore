@@ -621,11 +621,11 @@ function installPageFingerprintGuard(config: { seed: number }): void {
   try {
     replaceGetter(Navigator.prototype, 'hardwareConcurrency', (real) => {
       if (typeof real !== 'number' || !(real >= 1)) return real
-      const max = Math.floor(real)
-      if (max <= 1) return max
-      // Uniform over 2..max (never above the real core count): an origin gets
-      // a plausible value that is unlikely to match another origin's.
-      return 2 + Math.floor(makeRng('hardware')() * (max - 1))
+      // Pick a plausible even logical-core count (2..64). Deriving the range
+      // from the real core count gave too few outcomes: first- and
+      // third-party origins then reported the same number often enough that
+      // fingerprinting tests treated the value as a stable identifier.
+      return 2 * (1 + Math.floor(makeRng('hardware')() * 32))
     })
   } catch {
     // ignore
@@ -643,7 +643,7 @@ function installPageFingerprintGuard(config: { seed: number }): void {
   }
 
   // --- Plugin list: per-origin subset of the built-in PDF viewers -----------
-  // Keeps the reported plugins plausible while varying how many are exposed.
+  // Keeps the reported plugins plausible while varying which are exposed.
   try {
     replaceGetter(Navigator.prototype, 'plugins', (real) => {
       try {
@@ -651,14 +651,28 @@ function installPageFingerprintGuard(config: { seed: number }): void {
         if (!list || typeof list.length !== 'number') return real
         const n = list.length
         if (!n) return real
-        const count = 1 + Math.floor(makeRng('plugins:' + n)() * n)
+        // Seeded non-empty subset of the exposed plugins (2^n - 1 outcomes)
+        // rather than just a prefix of the list. A prefix only had n possible
+        // serializations, so first- and third-party origins collided often
+        // (1 in n) and the plugin string stayed a stable cross-site value.
+        const rng = makeRng('plugins:' + n)
+        let picks: (i: number) => boolean
+        if (n <= 20) {
+          const mask = 1 + Math.floor(rng() * ((1 << n) - 1))
+          picks = (i) => (mask & (1 << i)) !== 0
+        } else {
+          picks = () => rng() < 0.5
+        }
         type PluginList = unknown[] & {
           item?: (i: number) => unknown
           namedItem?: (name: string) => unknown
           refresh?: () => void
         }
         const out: PluginList = []
-        for (let i = 0; i < count; i++) out.push(list[i])
+        for (let i = 0; i < n; i++) {
+          if (picks(i)) out.push(list[i])
+        }
+        if (!out.length) out.push(list[0])
         out.item = (i: number) => (i >= 0 && i < out.length ? out[i] : null)
         out.namedItem = (name: string) =>
           out.find((p) => p && (p as { name?: string }).name === name) ?? null

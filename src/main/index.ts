@@ -1,4 +1,13 @@
-import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, net, protocol } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  ipcMain,
+  nativeTheme,
+  net,
+  protocol,
+  screen
+} from 'electron'
 import { release } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -15,8 +24,15 @@ import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigatio
 import { WALLPAPER_SCHEME, resolveWallpaperPath } from './wallpaper'
 import { normalizeWebsiteTheme, websiteThemeToSource } from './websiteTheme'
 import type { BrowserSettings, GlassPreviewVars, MediaToolName, ShieldSiteRule } from '../shared/types'
-import { shortcutActionFor } from '../shared/shortcuts'
 import { scopeSettingsPatch } from '../shared/settingsScope'
+import {
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  defaultWindowBounds,
+  normalizeWindowBounds,
+  resolveWindowBounds,
+  type WindowBounds
+} from '../shared/windowState'
 import { EXIT_FULLSCREEN_ACTION } from '../shared/fullscreenExitOverlay'
 import {
   OVERLAY_SCROLLBAR_RELAUNCH_ENV,
@@ -212,12 +228,16 @@ function bootstrapApp(): void {
   let forgetFlushed = false
   app.on('before-quit', (event) => {
     quitting = true
+    // Capture the final geometry before the store is written so quitting
+    // through any path (app menu, OS shutdown, window close) remembers it.
+    persistMainWindowState()
     if (!forgetFlushed && engine) {
       // "Forget me when I close this site": clear marked sites before exit,
       // but never hold shutdown hostage for more than a moment.
       event.preventDefault()
       forgetFlushed = true
       const finish = (): void => {
+        persistMainWindowState()
         storeManager.saveImmediate()
         engine?.destroy()
         app.quit()
@@ -259,6 +279,71 @@ function osMicaAvailable(): boolean {
   return Number.isFinite(build) && build >= 22621
 }
 
+/** Snapshot a window's normal bounds and maximized state into the store. */
+function persistWindowGeometry(win: BrowserWindow | null): void {
+  if (!win || win.isDestroyed() || win.isFullScreen()) return
+  const normal = win.getNormalBounds()
+  const data = storeManager.get()
+  data.windowBounds = {
+    x: normal.x,
+    y: normal.y,
+    width: normal.width,
+    height: normal.height
+  }
+  data.windowMaximized = win.isMaximized()
+}
+
+function persistMainWindowState(): void {
+  persistWindowGeometry(mainWindow)
+}
+
+/**
+ * Apply bounds and nudge for Electron's Windows rounding: on scaled displays
+ * setBounds()/getBounds() can round a frameless window a pixel or two larger
+ * than requested, and saving that rounded result every launch makes the
+ * window creep. Re-query the real bounds and correct the request until it
+ * matches the target (or stops improving).
+ */
+function applyWindowBounds(win: BrowserWindow, target: WindowBounds): void {
+  const tried = new Set<string>()
+  let request: WindowBounds = { ...target }
+  let bestRequest: WindowBounds = { ...target }
+  let bestDiff = Number.POSITIVE_INFINITY
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const key = `${request.x},${request.y},${request.width},${request.height}`
+    if (tried.has(key)) break
+    tried.add(key)
+    win.setBounds(request)
+    const actual = win.getBounds()
+    const diff =
+      Math.abs(actual.x - target.x) +
+      Math.abs(actual.y - target.y) +
+      Math.abs(actual.width - target.width) +
+      Math.abs(actual.height - target.height)
+    if (diff === 0) return
+    if (diff < bestDiff) {
+      bestDiff = diff
+      bestRequest = { ...request }
+    }
+    const next: WindowBounds = {
+      x: request.x + (target.x - actual.x),
+      y: request.y + (target.y - actual.y),
+      width: request.width + (target.width - actual.width),
+      height: request.height + (target.height - actual.height)
+    }
+    if (
+      next.x === request.x &&
+      next.y === request.y &&
+      next.width === request.width &&
+      next.height === request.height
+    ) {
+      break
+    }
+    request = next
+  }
+  win.setBounds(bestRequest)
+}
+
 function createMainWindow(): BrowserWindow {
   // Note: the backdrop material needs `backgroundColor: '#00000000'` with
   // `backgroundMaterial`, never `transparent: true` (layered windows disable
@@ -268,12 +353,22 @@ function createMainWindow(): BrowserWindow {
   // translucent shell, homepage and docked sidebar are built to sit on. Mica
   // is only a dim, system-tinted derivative of the wallpaper and reads almost
   // opaque under any theme tint.
+  const persisted = storeManager.get()
+  const savedBounds = resolveWindowBounds(
+    normalizeWindowBounds(persisted.windowBounds),
+    screen.getAllDisplays().map((display) => display.workArea)
+  )
+  const initialBounds =
+    savedBounds ?? defaultWindowBounds(screen.getPrimaryDisplay().workArea)
+  const restoreMaximized = persisted.windowMaximized === true
   const useOsMica = osMicaAvailable()
   const win = new BrowserWindow({
-    width: 1420,
-    height: 900,
-    minWidth: 920,
-    minHeight: 620,
+    x: initialBounds.x,
+    y: initialBounds.y,
+    width: initialBounds.width,
+    height: initialBounds.height,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     frame: false,
     titleBarStyle: 'hidden',
     backgroundColor: useOsMica ? '#00000000' : '#0e0e14',
@@ -296,23 +391,52 @@ function createMainWindow(): BrowserWindow {
     isAllowedUrl: createRendererUrlGuard(join(__dirname, '../renderer/index.html'), devRendererUrl)
   })
 
+  // Geometry events fired while the window is still being constructed or
+  // positioned must not overwrite the saved state with intermediate values.
+  let geometryReady = false
   win.once('ready-to-show', () => {
+    // Correct any high-DPI rounding before the window is ever visible, then
+    // re-maximize before showing so it never flashes at its normal size.
+    applyWindowBounds(win, initialBounds)
+    if (restoreMaximized) win.maximize()
     win.show()
+    geometryReady = true
   })
 
-  // Shell keyboard shortcuts (shared table in shared/shortcuts.ts). The same
-  // actions are reachable from a focused page through the webview preload
-  // relay below, and from the floating sidebar overlay in browserEngine.
+  // Remember normal size/position and maximized state across launches. The
+  // normal bounds are kept while maximized so unmaximizing after a restart
+  // returns to the size the user last had.
+  const rememberGeometry = (): void => {
+    if (!geometryReady) return
+    persistWindowGeometry(win)
+    storeManager.scheduleSave()
+  }
+  win.on('resize', rememberGeometry)
+  win.on('move', rememberGeometry)
+  win.on('maximize', rememberGeometry)
+  win.on('unmaximize', rememberGeometry)
+  win.on('close', rememberGeometry)
+
+  // Shell keyboard shortcuts (shared registry in shared/shortcutRegistry.ts).
+  // The same actions are reachable from a focused page through the webview
+  // preload relay below, and from the floating sidebar overlay in browserEngine.
+  // While the Settings shortcut recorder is armed, keys reach the shell
+  // renderer untouched so it can capture the chord.
   win.webContents.on('before-input-event', (event, input) => {
+    if (engine) engine.noteLinkModifierInput(input)
     if (input.type !== 'keyDown') return
-    const action = shortcutActionFor({
-      key: input.key,
-      ctrl: input.control,
-      meta: input.meta,
-      alt: input.alt,
-      shift: input.shift
-    })
-    if (action && engine?.runShortcut(action)) event.preventDefault()
+    if (!engine || engine.isShortcutRecording()) return
+    if (
+      engine.runShortcutFromInput({
+        key: input.key,
+        control: input.control,
+        meta: input.meta,
+        alt: input.alt,
+        shift: input.shift
+      })
+    ) {
+      event.preventDefault()
+    }
   })
 
   const devUrl = process.env['ELECTRON_RENDERER_URL']
@@ -474,24 +598,12 @@ function registerIpc(eng: BrowserEngine): void {
   )
 
   // WebView preload relays
-  on('lenore:webview-peek', (_e, url: string) => {
+  on('lenore:webview-peek', (event, url: string) => {
     if (typeof url !== 'string' || !url) return
-    const store = storeManager.get()
-    if (store.settings.linkPeekEnabled === false) {
-      // Peek turned off: Shift+Click on a page link opens it in a background
-      // Today tab in the active Space instead of the Peek overlay.
-      void eng.createTab({
-        url,
-        tier: 'today',
-        spaceId: store.activeSpaceId,
-        activate: false
-      })
-      return
-    }
-    void eng.openPeek(url, store.activeTabId)
+    eng.handleWebviewPeek(event.sender, url)
   })
   on('lenore:webview-shortcut', (_e, action: string) => {
-    eng.runShortcut(String(action || ''))
+    eng.runShortcutFromLegacyRelay(String(action || ''))
   })
 
   // Sidebar media controller (tab preload -> main -> shell/sidebar)
@@ -814,6 +926,9 @@ function registerIpc(eng: BrowserEngine): void {
     }
     if (vars['--fp-glass-darken'] !== undefined) {
       relayed['--fp-glass-darken'] = String(vars['--fp-glass-darken'])
+    }
+    if (vars['--glass-tint-source'] !== undefined) {
+      relayed['--glass-tint-source'] = String(vars['--glass-tint-source'])
     }
     eng.previewGlassVars(relayed)
   })

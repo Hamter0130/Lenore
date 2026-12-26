@@ -1,4 +1,5 @@
 import type { GlassStyle, HomeWallpaper, SpaceTheme, ThemeHarmony, WallpaperPalette } from './types'
+import { derivePickerTheme } from './coloredPicker'
 import {
   clampAccentForContrast,
   isLightUiTheme,
@@ -139,13 +140,18 @@ export function themeWithWallpaper(
     // The picked color drives the whole theme: its gradient stops are derived
     // from the color itself (shell backdrop, sidebar fill, tab strip, panels),
     // not from the wallpaper behind it, so the browser follows the picker.
-    const pickedColors = colorsFromPickedColor(tint, contrast)
+    // Multi-node picker profiles derive ordered gradient stops + accent from
+    // the nodes, polarity, opacity and grain instead of a single tint.
+    const derived = theme.colorPicker
+      ? derivePickerTheme(theme.colorPicker, { polarity: mode })
+      : null
+    const pickedColors = derived?.colors ?? colorsFromPickedColor(tint, contrast)
     return {
       ...theme,
       id: 'wallpaper-tint',
       name: 'Picked Color',
       colors: pickedColors ?? palette.colors,
-      accent: clampAccentForContrast(tint, contrast),
+      accent: derived?.accent ?? clampAccentForContrast(tint, contrast),
       contrast,
       toneMode: mode,
       grain: 0,

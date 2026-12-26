@@ -11,14 +11,14 @@ import {
   normalizeGlassTint
 } from '../../shared/themes'
 import { isPureBlackTheme, themeGradientStops } from '../../shared/themeTokens'
-import { normalizeLiquidGlassTuning } from '../../shared/sidebarStyle'
+import {
+  liquidGlassTintFill,
+  liquidGlassTintLayer,
+  normalizeLiquidGlassTuning
+} from '../../shared/sidebarStyle'
+import { resolveGlassTintPlan } from '../../shared/coloredPicker'
 
-/** Tint colours painted over the refracted Liquid Glass surface. */
-export const LIQUID_GLASS_TINTS: Record<'transparent' | 'white' | 'black', string> = {
-  transparent: '#09090b00',
-  white: '#fafafa60',
-  black: '#09090b80'
-}
+export { liquidGlassTintFill, liquidGlassTintLayer } from '../../shared/sidebarStyle'
 
 export interface RGB {
   r: number
@@ -254,6 +254,13 @@ export function getFloatingAccent(
 
 export interface GlassRecipe {
   style: GlassStyle
+  /**
+   * Chromatic tint colour resolved from the picker's colorTintSource for this
+   * mode (null when the mode's own tint control is off / Solid).
+   */
+  tintColor: string | null
+  /** Origin of tintColor: picker source, legacy accent fallback, or none. */
+  tintSource: 'picker' | 'accent' | 'none'
   /** Blur radius in px derived from the Glass slider (0..32). */
   blurPx: number
   /** Saturation applied by the sidebar backdrop-filter (`--glass-saturate`, percent). */
@@ -315,6 +322,9 @@ export function glassPreviewVars(recipe: GlassRecipe): GlassPreviewVars {
     '--glass-blur': recipe.cssVars['--glass-blur'],
     '--glass-alpha': recipe.cssVars['--glass-alpha'],
     '--glass-saturate': recipe.cssVars['--glass-saturate']
+  }
+  if (recipe.cssVars['--glass-tint-source'] !== undefined) {
+    vars['--glass-tint-source'] = recipe.cssVars['--glass-tint-source']
   }
   // Frostpane layered material tokens (Frosted only): the Blur slider drives the
   // `::before` backdrop blur and the Tint slider drives the strength of the
@@ -400,16 +410,6 @@ const PANE_LIGHT_AT = 0.24
 const PANE_DARK_AT = 0.18
 
 /**
- * Base tint colours of Liquid Glass as RGB + alpha, matching the hex values
- * in LIQUID_GLASS_TINTS (#09090b00 / #fafafa60 / #09090b80).
- */
-const LIQUID_GLASS_BASE: Record<'transparent' | 'white' | 'black', { rgb: RGB; alpha: number }> = {
-  transparent: { rgb: { r: 9, g: 9, b: 11 }, alpha: 0 },
-  white: { rgb: { r: 250, g: 250, b: 250 }, alpha: 0x60 / 255 },
-  black: { rgb: { r: 9, g: 9, b: 11 }, alpha: 0x80 / 255 }
-}
-
-/**
  * Effective ink appearance of the page-sampling floating glass panes (Frosted
  * and Liquid Glass) for the page colour sampled behind them (by main).
  *
@@ -417,9 +417,9 @@ const LIQUID_GLASS_BASE: Record<'transparent' | 'white' | 'black', { rgb: RGB; a
  * by brightness(1.15), mixed with the active theme colour at the Tint
  * percentage, then covered by the black Darken layer.
  *
- * Liquid Glass mirrors what is painted over the refracted backdrop: the
- * Transparent / White / Black base tint first, then the active theme colour at
- * the Tint slider percentage (0% leaves only the base tint over the page).
+ * Liquid Glass mirrors what is painted over the refracted backdrop: the single
+ * bipolar tint layer (white for negative values, black for positive values,
+ * nothing at 0).
  *
  * A bright resulting pane gets dark ink ('light'), a deep one light ink
  * ('dark'). `bg` null/undefined = no sample (home tab, capture failure): the
@@ -437,22 +437,39 @@ export function glassPaneAppearance(
 ): 'light' | 'dark' {
   if (!bg) return isLightBg ? 'light' : 'dark'
   const accentRgb = parseThemeColor(accent.usable) ?? getThemeAccentColor(theme)
+  const glassStyle = normalizeGlassStyle(theme?.glassStyle)
   let final: RGB
-  if (normalizeGlassStyle(theme?.glassStyle) === 'liquid-glass') {
+  if (glassStyle === 'liquid-glass') {
     const lg = normalizeLiquidGlassTuning(tuning)
-    const base = LIQUID_GLASS_BASE[lg.tint]
-    const tinted = base.alpha > 0 ? mix(bg, base.rgb, base.alpha) : bg
-    final = mix(tinted, accentRgb, clamp01(lg.tintOpacity / 100, 0, 1))
+    const plan = resolveGlassTintPlan({
+      style: 'liquid-glass',
+      colorTintSource: theme?.colorTintSource,
+      fallbackAccent: theme?.accent ?? theme?.colors?.[0],
+      glassOpacity: theme?.glassOpacity,
+      glassTint: theme?.glassTint,
+      liquidTint: lg.tint
+    })
+    const layer = liquidGlassTintLayer(lg.tint, plan.source === 'picker' ? plan.color : null)
+    final = layer.alpha > 0 ? mix(bg, layer.rgb, layer.alpha) : bg
   } else {
     const rawOpacity = clamp01(Number(theme?.glassOpacity ?? 0.25) || 0, 0, 1)
     const tintAmt = normalizeGlassTint(theme?.glassTint, rawOpacity)
     const darkenAmt = normalizeGlassDarken(theme?.glassDarken)
+    const plan = resolveGlassTintPlan({
+      style: glassStyle,
+      colorTintSource: theme?.colorTintSource,
+      fallbackAccent: theme?.accent ?? theme?.colors?.[0],
+      glassOpacity: rawOpacity,
+      glassTint: tintAmt
+    })
+    const tintRgb = (plan.color && parseThemeColor(plan.color)) || accentRgb
     const lifted: RGB = {
       r: Math.min(255, bg.r * 1.15),
       g: Math.min(255, bg.g * 1.15),
       b: Math.min(255, bg.b * 1.15)
     }
-    const tinted = mix(lifted, accentRgb, tintAmt)
+    // Tint is gated to zero when the Tint slider is off (plan.strength 0).
+    const tinted = mix(lifted, tintRgb, plan.strength > 0 ? tintAmt : 0)
     final = mix(tinted, BLACK, darkenAmt)
   }
   const lum = luminance(final)
@@ -469,9 +486,9 @@ export function glassPaneAppearance(
  *             sidebar surface in every glass mode).
  *  - acrylic: frosted blur whose radius follows the Blur & tint slider, over
  *             an accent-tinted gradient.
- *  - liquid-glass: refracted pane with a Transparent / White / Black base tint
- *             plus the accent Tint slider over the backdrop. Its ink
- *             appearance follows the page behind it automatically: pass the
+ *  - liquid-glass: refracted pane with a bipolar white/transparent/black tint
+ *             over the backdrop. Its ink appearance follows the page behind
+ *             it automatically: pass the
  *             effective appearance computed by `glassPaneAppearance()` as
  *             `paneAppearance`; without it the Space contrast decides.
  *  - frosted: the floating Frostpane card (CSS ::before blur + ::after tint /
@@ -489,6 +506,18 @@ export function getGlassRecipe(
 ): GlassRecipe {
   const style = normalizeGlassStyle(theme?.glassStyle)
   const rawOpacity = clamp01(Number(theme?.glassOpacity ?? 0.25) || 0, 0, 1)
+  // Explicit Color-Tint Source Rule: resolve the picker's tint source through
+  // the active mode's OWN slider/toggle. At 0 (or Solid) the plan is gated
+  // off so no multi-node chromatic tint leaks into the glass.
+  const tintPlan = resolveGlassTintPlan({
+    style: style === 'liquid-glass' && !tuning ? 'acrylic' : style,
+    colorTintSource: theme?.colorTintSource,
+    fallbackAccent: theme?.accent ?? theme?.colors?.[0],
+    glassOpacity: rawOpacity,
+    glassTint: normalizeGlassTint(theme?.glassTint, rawOpacity),
+    liquidTint: tuning?.tint
+  })
+  const tintSourceVar = tintPlan.color ?? 'transparent'
   // Readability floor for the acrylic tint; the blur itself honours 0% exactly.
   const glassOpacity = clamp01(rawOpacity, 0.1, 0.9)
   // Blur & tint slider 0-100%: Solid/Acrylic scale the blur radius up to 32px.
@@ -510,22 +539,18 @@ export function getGlassRecipe(
     // backdropFilter here is the clean blur fallback for engines that parse
     // url() in backdrop-filter but do not paint it.
     const lg = normalizeLiquidGlassTuning(tuning)
-    // Tint slider (0..100%): opacity of the ACTIVE THEME COLOR layered over the
-    // refracted glass, on top of the Transparent / White / Black base tint.
-    // 0% leaves the base tint alone (so existing Liquid Glass looks unchanged).
-    const lgBaseFill = LIQUID_GLASS_TINTS[lg.tint]
-    const lgTintAlpha = Math.round(Math.max(0, Math.min(100, lg.tintOpacity))) / 100
-    const lgAccentRgb = parseThemeColor(accent.usable) ?? getThemeAccentColor(theme)
-    const fill =
-      lgTintAlpha > 0
-        ? `linear-gradient(${rgba(lgAccentRgb, lgTintAlpha)}, ${rgba(
-            lgAccentRgb,
-            lgTintAlpha
-          )}), ${lgBaseFill}`
-        : lgBaseFill
+    // Single bipolar tint: negative lightens, 0 is transparent, positive
+    // darkens. New picker profiles tint with their colorTintSource; legacy
+    // profiles keep the original white/black mix (sourceHex omitted).
+    const fill = liquidGlassTintFill(
+      lg.tint,
+      tintPlan.source === 'picker' ? tintPlan.color : null
+    )
     const fallback = `blur(${Math.max(lg.blur, 10)}px) saturate(180%)`
     return {
       style,
+      tintColor: tintPlan.color,
+      tintSource: tintPlan.source,
       blurPx: Math.max(lg.blur, 10),
       saturate: 180,
       alpha: 0,
@@ -548,6 +573,7 @@ export function getGlassRecipe(
         '--glass-blur': `${Math.max(lg.blur, 10)}px`,
         '--glass-saturate': '180%',
         '--glass-alpha': '0',
+        '--glass-tint-source': tintSourceVar,
         '--accent': accent.usable
       }
     }
@@ -560,6 +586,8 @@ export function getGlassRecipe(
     )})`
     return {
       style,
+      tintColor: null,
+      tintSource: 'none',
       blurPx,
       saturate: 100,
       alpha: 1,
@@ -580,6 +608,7 @@ export function getGlassRecipe(
         '--glass-blur': `${blurPx}px`,
         '--glass-saturate': '100%',
         '--glass-alpha': '1',
+        '--glass-tint-source': 'transparent',
         '--accent': accent.usable
       }
     }
@@ -672,6 +701,8 @@ export function getGlassRecipe(
     const fpDarkenPct = Math.round(normalizeGlassDarken(theme?.glassDarken) * 100)
     return {
       style,
+      tintColor: tintPlan.color,
+      tintSource: tintPlan.source,
       blurPx,
       saturate,
       alpha,
@@ -698,6 +729,9 @@ export function getGlassRecipe(
         '--fp-glass-tint': `${fpTintPct}%`,
         '--fp-glass-blur': `${fpBlurPx}px`,
         '--fp-glass-darken': `${fpDarkenPct}%`,
+        // Color source for the Frostpane ::after tint mix. 'transparent' when
+        // the Tint slider is off, so no picker chroma can leak through.
+        '--glass-tint-source': tintSourceVar,
         '--accent': accent.usable
       }
     }
@@ -719,14 +753,28 @@ export function getGlassRecipe(
     : isLightBg
       ? Math.max(0.38, Math.min(0.52, 0.36 + glassOpacity * 0.16))
       : Math.min(0.46, 0.3 + glassOpacity * 0.18)
+  // Acrylic tint colour: the picker's colorTintSource when the Blur & tint
+  // slider is above 0. At 0 (gated) the fill falls back to neutral anchors so
+  // no picker chroma leaks; legacy profiles without a picker use their accent
+  // via the plan's accent fallback, keeping the old look.
+  const tintAccent = tintPlan.color
+    ? getFloatingAccent(
+        { ...((theme ?? {}) as SpaceTheme), accent: tintPlan.color },
+        isLightBg
+      )
+    : null
+  const neutralTop: RGB = isLightBg ? { r: 248, g: 249, b: 252 } : { r: 18, g: 19, b: 26 }
+  const neutralBottom: RGB = isLightBg ? { r: 244, g: 245, b: 250 } : { r: 12, g: 13, b: 18 }
   const acrylicFill = oled
     ? 'linear-gradient(180deg, #0A0A0E 0%, #050507 100%)'
     : `linear-gradient(180deg, ${themeColorRgba(
-        accent.baseTop,
+        tintAccent?.baseTop ?? neutralTop,
         tintTop
-      )}, ${themeColorRgba(accent.baseBottom, tintBottom)})`
+      )}, ${themeColorRgba(tintAccent?.baseBottom ?? neutralBottom, tintBottom)})`
   return {
     style,
+    tintColor: tintPlan.color,
+    tintSource: tintPlan.source,
     blurPx,
     saturate: 165,
     alpha: tintTop,
@@ -734,7 +782,11 @@ export function getGlassRecipe(
     tintBottom,
     backdropFilter: GLASS_BACKDROP,
     webkitBackdropFilter: GLASS_BACKDROP,
-    border: accent.border,
+    border: tintAccent
+      ? tintAccent.border
+      : isLightBg
+        ? 'rgba(15,18,28,0.12)'
+        : 'rgba(255,255,255,0.08)',
     highlight: isLightBg
       ? 'inset 0 1px 0 rgba(255,255,255,0.5)'
       : 'inset 0 1px 0 rgba(255,255,255,0.12)',
@@ -747,6 +799,7 @@ export function getGlassRecipe(
       '--glass-blur': `${blurPx}px`,
       '--glass-saturate': '165%',
       '--glass-alpha': tintTop.toFixed(2),
+      '--glass-tint-source': tintSourceVar,
       '--accent': accent.usable
     }
   }

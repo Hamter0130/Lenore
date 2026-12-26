@@ -104,6 +104,11 @@ export const FloatingSidebarView: React.FC = () => {
       if (vars['--glass-blur']) el.style.setProperty('--glass-blur', vars['--glass-blur'])
       if (vars['--glass-alpha']) el.style.setProperty('--glass-alpha', vars['--glass-alpha'])
       if (vars['--glass-saturate']) el.style.setProperty('--glass-saturate', vars['--glass-saturate'])
+      if (vars['--glass-tint-source'] !== undefined) {
+        el.style.setProperty('--glass-tint-source', vars['--glass-tint-source'])
+      } else {
+        el.style.removeProperty('--glass-tint-source')
+      }
       // Frostpane layered tokens (Frosted only): the Blur slider moves the
       // ::before blur radius and the Tint slider sets how strongly the active
       // theme color is mixed into the ::after overlay. Preview payloads for the
@@ -196,8 +201,18 @@ export const FloatingSidebarView: React.FC = () => {
   const sheen = isLightBg
     ? 'radial-gradient(130% 80% at 18% 0%, rgba(255,255,255,0.55) 0%, transparent 62%)'
     : 'radial-gradient(130% 80% at 18% 0%, rgba(255,255,255,0.14) 0%, transparent 62%)'
-  const accentTopGlow = `radial-gradient(120% 62% at 50% -8%, ${accent.glowTop} 0%, transparent 64%)`
-  const accentBottomGlow = `radial-gradient(110% 52% at 50% 108%, ${accent.glowBottom} 0%, transparent 66%)`
+  // Accent washes follow the resolved picker tint source; when the mode's
+  // tint control is off (tintColor null) they are omitted so no chromatic tint
+  // leaks through.
+  const tintAccent = glass.tintColor
+    ? getFloatingAccent({ ...displayTheme, accent: glass.tintColor }, isLightBg)
+    : null
+  const accentTopGlow = tintAccent
+    ? `radial-gradient(120% 62% at 50% -8%, ${tintAccent.glowTop} 0%, transparent 64%)`
+    : ''
+  const accentBottomGlow = tintAccent
+    ? `radial-gradient(110% 52% at 50% 108%, ${tintAccent.glowBottom} 0%, transparent 66%)`
+    : ''
   // Frosted: the pane is ONLY the white-fog gradient scrim (dense at the top,
   // fading to fully clear by ~56% height) over the live backdrop blur — no
   // sheen, no accent glow wash, no radial light, so the real blurred colours

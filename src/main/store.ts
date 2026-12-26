@@ -21,14 +21,16 @@ import { isHomeUrl } from '../shared/internalPages'
 import { normalizeFolders } from '../shared/tabGroups'
 import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../shared/dns'
 import { normalizeWallpaperPalette, paletteFromTheme, parseCssColor } from '../shared/themeTokens'
+import { normalizeThemePickerFields, setPickerTuning } from '../shared/coloredPicker'
 import { normalizeWebsiteTheme } from './websiteTheme'
 import { normalizeMemoryBadgeThreshold } from '../shared/memoryFormat'
 import {
   GRAIN_INTENSITY_DEFAULT,
   TRANSPARENCY_DEFAULT,
-  normalizeGrainIntensity,
-  normalizeTransparency
+  pickerAppearanceFromSettings,
+  resolveCanonicalAppearance
 } from '../shared/appearance'
+import type { PickerAppearanceMap } from '../shared/appearance'
 import {
   LEGACY_SURFACE_RADIUS,
   LIQUID_GLASS_DEFAULTS,
@@ -39,6 +41,13 @@ import {
 } from '../shared/sidebarStyle'
 import { createStarterCaseHub } from '../shared/caseFiles'
 import { normalizeEdgeToEdge } from '../shared/edgeToEdge'
+import {
+  DEFAULT_LINK_MODIFIERS,
+  normalizeLinkModifier,
+  normalizeShortcutOverrides,
+  normalizeShortcutPreset
+} from '../shared/shortcutRegistry'
+import { normalizeWindowBounds, type WindowBounds } from '../shared/windowState'
 import {
   legacyWorkspacePartitions,
   partitionDirName,
@@ -80,6 +89,10 @@ export interface PersistedStore {
   activeTabId: string | null
   /** Split view pair [left, right], or null when split view is off. */
   splitTabs: [string, string] | null
+  /** Last normal (non-maximized) main-window bounds, restored on next launch. */
+  windowBounds: WindowBounds | null
+  /** Whether the main window was maximized when it was last closed. */
+  windowMaximized: boolean
   folders: TabFolder[]
   archivedTabs: ArchivedTab[]
   history: HistoryEntry[]
@@ -131,6 +144,10 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   searchEngineUrl: 'https://duckduckgo.com/?q=%s',
   defaultLenoreMiniForExternal: true,
   linkPeekEnabled: true,
+  shortcutPreset: 'arc',
+  shortcutOverrides: {},
+  linkPeekModifier: DEFAULT_LINK_MODIFIERS.peek,
+  linkSplitModifier: DEFAULT_LINK_MODIFIERS.split,
   startupBehavior: 'continue',
   startupUrls: [],
   downloadDirectory: '',
@@ -236,7 +253,7 @@ function normalizeStoredWallpaper(
 const LEGACY_THEME_PREFIX = /^(?:arc|zen)-/i
 const LEGACY_THEME_NAME_PREFIX = /^(?:arc|zen)(?=\s)/i
 
-function normalizeStoredTheme(theme: SpaceTheme): SpaceTheme {
+function normalizeStoredTheme(theme: SpaceTheme, appearance?: PickerAppearanceMap): SpaceTheme {
   if (!theme || typeof theme !== 'object') return theme
   // Preset ids/names saved by older builds carried another browser's name as
   // a prefix; swap the prefix for Lenore's so presets still resolve.
@@ -279,6 +296,24 @@ function normalizeStoredTheme(theme: SpaceTheme): SpaceTheme {
   const toneMode: NonNullable<SpaceTheme['toneMode']> =
     theme.toneMode === 'light' ? 'light' : theme.toneMode === 'auto' ? 'auto' : 'dark'
   const contrast: SpaceTheme['contrast'] = toneMode === 'light' ? 'dark' : 'light'
+  // Multi-node Colored Picker state + its blended tint source. Legacy key
+  // aliases are normalized here; Glass slider numbers are never touched.
+  const pickerFields = normalizeThemePickerFields(theme)
+  // The shared Appearance settings are canonical: mirror them into the picker
+  // state's 0..1 tuning fields so stored profiles never carry conflicting
+  // Grain/Opacity values. (Migration seeds settings from legacy picker-only
+  // values before this runs.)
+  if (pickerFields.colorPicker && appearance) {
+    pickerFields.colorPicker = setPickerTuning(pickerFields.colorPicker, {
+      opacity: appearance.opacity,
+      grain: appearance.grain
+    })
+  }
+  const hasLegacyPickerKeys =
+    'coloredPicker' in theme || 'colorPickerNodes' in theme || 'colorNodes' in theme
+  const pickerSame =
+    JSON.stringify(theme.colorPicker ?? null) === JSON.stringify(pickerFields.colorPicker ?? null) &&
+    (pickerFields.colorTintSource ?? undefined) === theme.colorTintSource
   if (
     id === theme.id &&
     name === theme.name &&
@@ -290,6 +325,8 @@ function normalizeStoredTheme(theme: SpaceTheme): SpaceTheme {
     glassBlur === theme.glassBlur &&
     glassTint === theme.glassTint &&
     glassDarken === theme.glassDarken &&
+    pickerSame &&
+    !hasLegacyPickerKeys &&
     // Retired Frosted tone keys from older profiles are dropped as well.
     !('frostedTone' in theme) &&
     !('frostedAuto' in theme) &&
@@ -313,9 +350,22 @@ function normalizeStoredTheme(theme: SpaceTheme): SpaceTheme {
     glassDarken
   }
   // Retired Frosted tone keys from older profiles are dropped on the next save.
-  const legacyKeys = next as SpaceTheme & { frostedTone?: unknown; frostedAuto?: unknown }
+  const legacyKeys = next as SpaceTheme & {
+    frostedTone?: unknown
+    frostedAuto?: unknown
+    coloredPicker?: unknown
+    colorPickerNodes?: unknown
+    colorNodes?: unknown
+  }
   delete legacyKeys.frostedTone
   delete legacyKeys.frostedAuto
+  delete legacyKeys.coloredPicker
+  delete legacyKeys.colorPickerNodes
+  delete legacyKeys.colorNodes
+  if (pickerFields.colorPicker) next.colorPicker = pickerFields.colorPicker
+  else delete next.colorPicker
+  if (pickerFields.colorTintSource) next.colorTintSource = pickerFields.colorTintSource
+  else delete next.colorTintSource
   if (wallpaperPalette) next.wallpaperPalette = wallpaperPalette
   else delete next.wallpaperPalette
   if (wallpaperOverride) next.wallpaperOverride = true
@@ -573,6 +623,8 @@ function createInitialStore(): PersistedStore {
     tabs,
     activeTabId: 'pin-easel',
     splitTabs: null,
+    windowBounds: null,
+    windowMaximized: false,
     folders,
     archivedTabs: [],
     history: [],
@@ -666,7 +718,21 @@ class StoreManager {
         // names have their on-disk folder moved across once, and the shield
         // site rules keyed by the old partition names are re-keyed to match.
         const partitionRenames: LegacyPartitionRename[] = []
-        const loadedSpaces = (raw.spaces?.length ? raw.spaces : fallback.spaces).map((space) => {
+        const rawLoadedSpaces = raw.spaces?.length ? raw.spaces : fallback.spaces
+        const candidateActiveSpaceId = raw.activeSpaceId || fallback.activeSpaceId
+        // Canonical Grain / Transparency resolve before themes are mirrored:
+        // explicit settings win; missing keys migrate from a legacy picker-only
+        // opacity/grain on the active Space (then other Spaces).
+        const legacyOrderedSpaces = [
+          ...rawLoadedSpaces.filter((s) => s.id === candidateActiveSpaceId),
+          ...rawLoadedSpaces.filter((s) => s.id !== candidateActiveSpaceId)
+        ]
+        const canonicalAppearance = resolveCanonicalAppearance(raw.settings, legacyOrderedSpaces)
+        const pickerAppearance = pickerAppearanceFromSettings(
+          canonicalAppearance.grainIntensity,
+          canonicalAppearance.transparency
+        )
+        const loadedSpaces = rawLoadedSpaces.map((space) => {
           // Spaces saved before ephemeral mode existed stay persistent.
           const isolation =
             space.isolation === 'ephemeral' ? ('ephemeral' as const) : ('persistent' as const)
@@ -677,13 +743,16 @@ class StoreManager {
             ...space,
             partition: workspaceSessionPartition(space.id),
             isolation,
-            theme: withWallpaperPalette(normalizeStoredTheme(space.theme), wallpaperPalette),
+            theme: withWallpaperPalette(
+              normalizeStoredTheme(space.theme, pickerAppearance),
+              wallpaperPalette
+            ),
             pinnedExtensionIds: Array.isArray(space.pinnedExtensionIds)
               ? space.pinnedExtensionIds.filter((x): x is string => typeof x === 'string')
               : [...legacyPinned]
           }
         })
-        const loadedSpaceId = raw.activeSpaceId || fallback.activeSpaceId
+        const loadedSpaceId = candidateActiveSpaceId
         // Settings keys renamed in the Lenore naming pass. The old keys are
         // read once and then dropped.
         const rawSettings = { ...((raw.settings || {}) as Record<string, unknown>) }
@@ -776,6 +845,8 @@ class StoreManager {
           tabs: loadedTabs,
           activeTabId: loadedActiveId,
           splitTabs: validSplit,
+          windowBounds: normalizeWindowBounds(raw.windowBounds),
+          windowMaximized: raw.windowMaximized === true,
           folders: loadedFolders,
           archivedTabs: raw.archivedTabs || [],
           history: (raw.history || []).slice(0, MAX_HISTORY_ENTRIES),
@@ -828,6 +899,21 @@ class StoreManager {
             ),
             // Shift+Click Peek is on unless the user explicitly turned it off.
             linkPeekEnabled: rawSettings.linkPeekEnabled !== false,
+            // Keyboard shortcuts: preset + per-action overrides, with the
+            // link-click modifiers derived from the legacy Peek toggle when
+            // an older profile has no explicit modifier yet.
+            shortcutPreset: normalizeShortcutPreset(rawSettings.shortcutPreset),
+            shortcutOverrides: normalizeShortcutOverrides(rawSettings.shortcutOverrides),
+            linkPeekModifier: normalizeLinkModifier(
+              rawSettings.linkPeekModifier,
+              rawSettings.linkPeekEnabled === false
+                ? 'Disabled'
+                : DEFAULT_LINK_MODIFIERS.peek
+            ),
+            linkSplitModifier: normalizeLinkModifier(
+              rawSettings.linkSplitModifier,
+              DEFAULT_LINK_MODIFIERS.split
+            ),
             splitRatio:
               Number.isFinite(Number(raw.settings?.splitRatio)) &&
               Number(raw.settings?.splitRatio) >= 0.2 &&
@@ -848,10 +934,11 @@ class StoreManager {
             // Global corner radius: missing (older profiles) or bad values fall
             // back to the 17px default, everything else is clamped to 0-40px.
             cornerRadius: normalizeCornerRadius(rawSettings.cornerRadius),
-            // Grain / Transparency (Settings > Appearance): clamp to 0-100%,
-            // missing values adopt the tuned defaults.
-            grainIntensity: normalizeGrainIntensity(rawSettings.grainIntensity),
-            transparency: normalizeTransparency(rawSettings.transparency),
+            // Grain / Transparency (Settings > Appearance): explicit values
+            // are clamped to 0-100%; missing keys migrate from legacy
+            // picker-only tuning or adopt the tuned defaults.
+            grainIntensity: canonicalAppearance.grainIntensity,
+            transparency: canonicalAppearance.transparency,
             // Notebook / Field Journal UI (Settings > Appearance > Experimental):
             // a strict boolean, missing or malformed values fall back to off.
             experimentalJournalUi: rawSettings.experimentalJournalUi === true,

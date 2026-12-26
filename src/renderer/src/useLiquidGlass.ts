@@ -28,14 +28,14 @@ export function useLiquidGlass<T extends HTMLElement>(
 ): void {
   const manageRadius = options.radius !== false
   const cornerRadius = useSyncExternalStore(subscribeCornerRadius, getCornerRadius, getCornerRadius)
-  const { depth, strength, chromaticAberration, blur, tint, tintOpacity } = tuning
+  const { depth, strength, chromaticAberration, blur, tint } = tuning
   useEffect(() => {
     if (!enabled) return
     const el = ref.current
     if (!el) return
     return applyLiquidGlass(
       el,
-      { depth, strength, chromaticAberration, blur, tint, tintOpacity },
+      { depth, strength, chromaticAberration, blur, tint },
       { radius: manageRadius, cornerRadius }
     )
   }, [
@@ -46,7 +46,6 @@ export function useLiquidGlass<T extends HTMLElement>(
     chromaticAberration,
     blur,
     tint,
-    tintOpacity,
     manageRadius,
     cornerRadius
   ])

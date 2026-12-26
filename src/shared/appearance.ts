@@ -31,10 +31,14 @@ export const TRANSPARENCY_MAX = 100
  */
 export const TRANSPARENCY_OPAQUE_MULTIPLIER = 5
 
-function clampPercent(value: unknown, fallback: number): number {
+function clampPercentRaw(value: unknown, fallback: number): number {
   const n = typeof value === 'number' ? value : Number(value)
   if (!Number.isFinite(n)) return fallback
-  return Math.round(Math.max(0, Math.min(100, n)))
+  return Math.max(0, Math.min(100, n))
+}
+
+function clampPercent(value: unknown, fallback: number): number {
+  return Math.round(clampPercentRaw(value, fallback))
 }
 
 export function normalizeGrainIntensity(value: unknown): number {
@@ -43,6 +47,168 @@ export function normalizeGrainIntensity(value: unknown): number {
 
 export function normalizeTransparency(value: unknown): number {
   return clampPercent(value, TRANSPARENCY_DEFAULT)
+}
+
+/** Opacity slider default (%), the inverse of TRANSPARENCY_DEFAULT. */
+export const OPACITY_PERCENT_DEFAULT = 100 - TRANSPARENCY_DEFAULT
+
+/** Normalizes a picker Opacity % to an integer 0-100. */
+export function normalizeOpacityPercent(value: unknown): number {
+  return clampPercent(value, OPACITY_PERCENT_DEFAULT)
+}
+
+/**
+ * Inverse mapping between picker Opacity % and GLASS & GRAIN Transparency %.
+ * Both directions round to whole percentages and clamp to 0-100 so every step
+ * round-trips without drift.
+ */
+export function opacityToTransparency(opacity: unknown): number {
+  return Math.round(100 - clampPercentRaw(opacity, OPACITY_PERCENT_DEFAULT))
+}
+
+export function transparencyToOpacity(transparency: unknown): number {
+  return Math.round(100 - clampPercentRaw(transparency, TRANSPARENCY_DEFAULT))
+}
+
+/**
+ * Canonical shared Appearance values plus the unit (0..1) mirror stored on
+ * ColoredPickerState. Grain is 1:1; Opacity is the inverse of Transparency.
+ */
+export interface PickerAppearanceMap {
+  grainIntensity: number
+  transparency: number
+  grainPercent: number
+  opacityPercent: number
+  /** 0..1 mirror for theme.colorPicker.grain. */
+  grain: number
+  /** 0..1 mirror for theme.colorPicker.opacity. */
+  opacity: number
+}
+
+export function pickerAppearanceFromSettings(
+  grainIntensity: unknown,
+  transparency: unknown
+): PickerAppearanceMap {
+  const grain = normalizeGrainIntensity(grainIntensity)
+  const trans = normalizeTransparency(transparency)
+  const opacityPct = transparencyToOpacity(trans)
+  return {
+    grainIntensity: grain,
+    transparency: trans,
+    grainPercent: grain,
+    opacityPercent: opacityPct,
+    grain: grain / 100,
+    opacity: opacityPct / 100
+  }
+}
+
+/** Minimal canonical Appearance pair exchanged with the main process. */
+export interface AppearancePair {
+  grainIntensity: number
+  transparency: number
+}
+
+/**
+ * Builds the smallest settings patch that moves `sent` to `desired`.
+ * Empty when both values already match, which lets the Theme studio coalesce
+ * and flush local slider state without echoing unchanged values back to IPC.
+ */
+export function appearancePatch(
+  desired: AppearancePair,
+  sent: AppearancePair
+): { grainIntensity?: number; transparency?: number } {
+  const patch: { grainIntensity?: number; transparency?: number } = {}
+  if (desired.grainIntensity !== sent.grainIntensity) {
+    patch.grainIntensity = desired.grainIntensity
+  }
+  if (desired.transparency !== sent.transparency) {
+    patch.transparency = desired.transparency
+  }
+  return patch
+}
+
+export interface CanonicalAppearanceResolution {
+  grainIntensity: number
+  transparency: number
+  migratedGrain: boolean
+  migratedTransparency: boolean
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Returns a valid explicitly stored percentage, or null when absent/invalid. */
+function usableStoredPercent(value: unknown): number | null {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return null
+  }
+  const n = Number(value)
+  if (!Number.isFinite(n)) return null
+  return Math.round(Math.max(0, Math.min(100, n)))
+}
+
+/** Reads an explicitly stored legacy picker unit (0..1) as a whole percent. */
+function explicitLegacyUnitPercent(
+  payload: Record<string, unknown> | null,
+  key: 'opacity' | 'grain'
+): number | null {
+  if (!payload || !Object.prototype.hasOwnProperty.call(payload, key)) return null
+  const raw = payload[key]
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return null
+  return Math.round(Math.max(0, Math.min(1, n)) * 100)
+}
+
+/**
+ * Finds explicit legacy picker opacity/grain values in raw Space/theme data.
+ * Spaces are checked in the order given (the active Space first in store load).
+ */
+function legacyPickerTuningFromSpaces(
+  spaces: readonly unknown[] | undefined,
+  key: 'opacity' | 'grain'
+): number | null {
+  if (!Array.isArray(spaces)) return null
+  for (const entry of spaces) {
+    if (!isRecord(entry)) continue
+    const theme = isRecord(entry.theme) ? entry.theme : entry
+    const rawPicker =
+      theme.colorPicker ?? theme.coloredPicker ?? theme.colorPickerNodes ?? theme.colorNodes
+    const payload = isRecord(rawPicker) ? rawPicker : null
+    const pct = explicitLegacyUnitPercent(payload, key)
+    if (pct !== null) return pct
+  }
+  return null
+}
+
+/**
+ * Resolves the canonical shared Appearance settings from a raw store load.
+ * Explicit settings percentages always win. If a canonical key is absent
+ * (older profile), an explicit legacy picker-only opacity/grain value seeds it
+ * (Opacity is inverted to Transparency; Grain maps 1:1). Missing values fall
+ * back to the tuned defaults.
+ */
+export function resolveCanonicalAppearance(
+  rawSettings: unknown,
+  spaces?: readonly unknown[]
+): CanonicalAppearanceResolution {
+  const settings = isRecord(rawSettings) ? rawSettings : {}
+  const storedGrain = usableStoredPercent(settings.grainIntensity)
+  const storedTransparency = usableStoredPercent(settings.transparency)
+  const legacyGrain = legacyPickerTuningFromSpaces(spaces, 'grain')
+  const legacyOpacity = legacyPickerTuningFromSpaces(spaces, 'opacity')
+  const grainIntensity =
+    storedGrain ?? (legacyGrain !== null ? normalizeGrainIntensity(legacyGrain) : GRAIN_INTENSITY_DEFAULT)
+  const transparency =
+    storedTransparency ??
+    (legacyOpacity !== null ? opacityToTransparency(legacyOpacity) : TRANSPARENCY_DEFAULT)
+  return {
+    grainIntensity: normalizeGrainIntensity(grainIntensity),
+    transparency: normalizeTransparency(transparency),
+    migratedGrain: storedGrain === null && legacyGrain !== null,
+    migratedTransparency: storedTransparency === null && legacyOpacity !== null
+  }
 }
 
 /** Effective layer opacity (0..GRAIN_OPACITY_AT_MAX) for a Grain % value. */

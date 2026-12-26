@@ -13,6 +13,7 @@ import {
   Globe,
   History as HistoryIcon,
   Info,
+  Keyboard,
   Loader2,
   Maximize2,
   Minimize2,
@@ -36,6 +37,7 @@ import {
   Sparkles,
   Star,
   Trash2,
+  TriangleAlert,
   X
 } from 'lucide-react'
 import {
@@ -55,6 +57,7 @@ import {
 import {
   CORNER_RADIUS_MAX,
   CORNER_RADIUS_MIN,
+  formatLiquidGlassTint,
   normalizeCornerRadius,
   normalizeLiquidGlassTuning,
   normalizeSidebarStyle
@@ -74,7 +77,6 @@ import type {
   ExternalMediaTools,
   HistoryEntry,
   JournalStickers,
-  LiquidGlassTint,
   LiquidGlassTuning,
   MediaToolName,
   MediaToolsState,
@@ -83,6 +85,32 @@ import type {
   Space
 } from '../../../shared/types'
 import { normalizeEdgeToEdge } from '../../../shared/edgeToEdge'
+import {
+  DEFAULT_LINK_MODIFIERS,
+  DEFAULT_SHORTCUT_PRESET,
+  LINK_MODIFIER_ACTION_DEFS,
+  LINK_MODIFIER_OPTIONS,
+  SHORTCUT_ACTIONS,
+  SHORTCUT_CATEGORIES,
+  SHORTCUT_PRESETS,
+  comboFromInput,
+  effectiveLinkModifiers,
+  findAllConflicts,
+  findConflictForCombo,
+  getAltGrWarnings,
+  getEffectiveCombos,
+  hasOverride,
+  isAltGrSensitiveCombo,
+  isRecordableCombo,
+  linkModifierConflict,
+  normalizeShortcutOverrides,
+  normalizeShortcutPreset,
+  presetPatch,
+  type ConflictInfo,
+  type LinkClickModifier,
+  type ShortcutActionDef,
+  type ShortcutPresetId
+} from '../../../shared/shortcutRegistry'
 import { ExtensionsPanel } from './ExtensionsPanel'
 import watermarkUrl from '../assets/lenore-watermark.png'
 
@@ -123,6 +151,15 @@ interface NavItem {
 
 const INPUT_CLASS =
   'w-full bg-black/30 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-emerald-400/60 text-white placeholder:text-zinc-500'
+
+const SHORTCUT_LABELS = new Map(SHORTCUT_ACTIONS.map((action) => [action.id, action.label]))
+
+/** Transient recorder flag: honored by main, stripped before persistence. */
+function setShortcutRecordingFlag(armed: boolean): void {
+  window.lenore.updateSettings({
+    shortcutRecording: armed
+  } as unknown as Partial<BrowserSettings>)
+}
 
 function cleanError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err)
@@ -194,7 +231,9 @@ const Row: React.FC<{
     <div className="min-w-0">
       <div className="text-xs font-semibold text-zinc-100">{title}</div>
       {description && (
-        <div className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">{description}</div>
+        <div className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed break-words">
+          {description}
+        </div>
       )}
     </div>
     {children && <div className="shrink-0">{children}</div>}
@@ -323,30 +362,16 @@ const LiquidGlassTuningRows: React.FC<{ tuning: LiquidGlassTuning | undefined }>
           hint="Softens the refracted page behind the glass."
         />
       </div>
-      <Row
-        title="Glass tint"
-        description="Transparent lets the refracted page show through untouched. White or black lays a light or dark tint over the glass."
-      >
-        <Segmented<LiquidGlassTint>
-          value={lg.tint}
-          onChange={(next) => patch({ tint: next })}
-          options={[
-            { value: 'transparent', label: 'Transparent' },
-            { value: 'white', label: 'White' },
-            { value: 'black', label: 'Black' }
-          ]}
-        />
-      </Row>
-      <div data-liquid-row="tintOpacity">
+      <div data-liquid-row="tint">
         <RangeRow
-          title="Tint"
-          valueLabel={`${Math.round(lg.tintOpacity)}%`}
-          min={0}
+          title="Glass tint"
+          valueLabel={formatLiquidGlassTint(lg.tint)}
+          min={-100}
           max={100}
           step={1}
-          value={lg.tintOpacity}
-          onChange={(v) => patch({ tintOpacity: v })}
-          hint="Opacity of the active theme color layered over the refracted glass, on top of the Glass tint above."
+          value={lg.tint}
+          onChange={(v) => patch({ tint: v })}
+          hint="Slide left for lighter white glass, center for fully transparent, or right for darker black glass."
         />
       </div>
     </div>
@@ -577,7 +602,7 @@ const AppearanceSection: React.FC<{
           />
           <Row
             title="Peek link previews"
-            description="Shift+Click a link in a page to preview it in the Peek overlay without leaving the current tab. Turn off to have Shift+Click open the link in a background Today tab instead."
+            description="Hold the Peek click modifier (Shift+Click by default) on a link in a page to preview it in the Peek overlay without leaving the current tab. Turn this off to disable the Peek click action; assign click modifiers in Keyboard Shortcuts."
           >
             <Toggle
               label="Peek link previews"
@@ -940,7 +965,23 @@ const GeneralSection: React.FC<{ settings: BrowserSettings; activeTab: BrowserTa
         <Card>
           <Row
             title="Bring your Arc Spaces into Lenore"
-            description="Reads Arc's StorableSidebar.json (on Windows: %LOCALAPPDATA%\Packages\TheBrowserCompany.Arc*\LocalCache\Local\Arc\StorableSidebar.json). Each Arc Space becomes a new Lenore Space: nested pinned folders stay nested, Pinned tabs become Persistent tabs, unpinned Today tabs stay Temporary, and top apps become Favorites. Existing Spaces are not changed."
+            description={
+              <>
+                Reads Arc's StorableSidebar.json (on Windows:{' '}
+                {'%LOCALAPPDATA%\\Packages\\TheBrowserCompany.Arc*\\LocalCache\\Local\\Arc\\StorableSidebar.json'
+                  .split('\\')
+                  .map((part, i) => (
+                    <React.Fragment key={i}>
+                      {i > 0 && '\\'}
+                      {i > 0 && <wbr />}
+                      {part}
+                    </React.Fragment>
+                  ))}
+                ). Each Arc Space becomes a new Lenore Space: nested pinned folders stay nested,
+                Pinned tabs become Persistent tabs, unpinned Today tabs stay Temporary, and top apps
+                become Favorites. Existing Spaces are not changed.
+              </>
+            }
           >
             <button
               type="button"
@@ -2788,26 +2829,6 @@ const AboutSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) => 
       ]
     : []
 
-  const shortcuts: [string, string][] = [
-    ['Ctrl+T', 'Open the Command Bar'],
-    ['Ctrl+L', 'Focus the address bar'],
-    ['Ctrl+W', 'Close the active tab'],
-    ['Ctrl+D', 'Pin the active tab as Persistent, or move it back to Temporary'],
-    ['Ctrl+Shift+C', 'Copy the active tab link'],
-    ['Ctrl+Shift+D', 'Bookmark the active page'],
-    ['Ctrl+S', 'Collapse / expand the sidebar'],
-    ['Ctrl+Shift+\\', 'Split view with the last-used tab (or close it)'],
-    ['Ctrl+Shift+S', 'Cycle tab layout: Vertical Sidebar → Horizontal Classic → Horizontal Compact'],
-    ['Ctrl+Alt+N', 'Open a Lenore Mini window'],
-    [
-      snapshot.settings.linkPeekEnabled === false ? 'Shift+Click (Peek off)' : 'Shift+Click',
-      snapshot.settings.linkPeekEnabled === false
-        ? 'Open a link in a background Today tab'
-        : 'Peek preview a link'
-    ],
-    ['Esc', 'Close the current overlay or settings']
-  ]
-
   return (
     <div className="st-about" data-about-page>
       {/* Branded hero card: glowing gradient icon, title + copy, faint flame
@@ -2825,10 +2846,7 @@ const AboutSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) => 
         </span>
         <div className="st-hero-text">
           <div className="st-hero-title">Lenore Browser</div>
-          <p className="st-hero-desc">
-            Private, lean browsing with isolated Spaces, automatic tab hibernation and uBlock
-            Origin built in.
-          </p>
+          <p className="st-hero-desc">Browse In Style</p>
         </div>
       </section>
 
@@ -2851,18 +2869,507 @@ const AboutSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) => 
           )}
         </Card>
       </section>
+    </div>
+  )
+}
 
-      <section className="st-section" data-about-section="shortcuts">
-        <SectionHeading title="Keyboard shortcuts" />
-        <Card className="st-list">
-          {shortcuts.map(([keys, desc]) => (
-            <div key={keys} className="st-row st-row--shortcut">
-              <span className="st-row-label st-row-label--strong">{desc}</span>
-              <kbd className="st-kbd">{keys}</kbd>
-            </div>
+// ---------------------------------------------------------------------------
+// Keyboard Shortcuts (shared registry in shared/shortcutRegistry.ts)
+// ---------------------------------------------------------------------------
+
+const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ settings }) => {
+  const preset = normalizeShortcutPreset(settings.shortcutPreset)
+  const overrides = useMemo(
+    () => normalizeShortcutOverrides(settings.shortcutOverrides),
+    [settings.shortcutOverrides]
+  )
+  const linkModifiers = effectiveLinkModifiers(settings)
+  const sharedLinkModifier = linkModifierConflict(settings)
+  const [query, setQuery] = useState('')
+  const [recordingId, setRecordingId] = useState<string | null>(null)
+  const [recordingHint, setRecordingHint] = useState<string | null>(null)
+  const [pendingConflict, setPendingConflict] = useState<{
+    actionId: string
+    combo: string
+    conflict: ConflictInfo
+  } | null>(null)
+
+  const conflicts = useMemo(() => findAllConflicts(preset, overrides), [preset, overrides])
+  const altGrWarnings = useMemo(() => getAltGrWarnings(preset, overrides), [preset, overrides])
+  const activePreset = SHORTCUT_PRESETS.find((item) => item.id === preset) ?? SHORTCUT_PRESETS[0]
+
+  // Arm / disarm the shell shortcut pass-through while the recorder is open so
+  // the chord reaches this renderer instead of firing a browser action. The
+  // flag itself is transient in main and never persisted or broadcast.
+  useEffect(() => {
+    setShortcutRecordingFlag(recordingId !== null)
+  }, [recordingId])
+  useEffect(
+    () => () => {
+      setShortcutRecordingFlag(false)
+    },
+    []
+  )
+
+  useEffect(() => {
+    if (!recordingId) return
+    const activeRecorder = recordingId
+    const cancel = (): void => {
+      setRecordingId(null)
+      setRecordingHint(null)
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (event.repeat) return
+      const key = event.key || ''
+      const noModifiers = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+      if (key === 'Escape' && noModifiers) {
+        cancel()
+        return
+      }
+      if ((key === 'Backspace' || key === 'Delete') && noModifiers) {
+        setPendingConflict(null)
+        setRecordingHint(null)
+        setRecordingId(null)
+        window.lenore.updateSettings({
+          shortcutOverrides: { ...overrides, [activeRecorder]: [] }
+        })
+        return
+      }
+      const combo = comboFromInput({
+        key,
+        ctrl: event.ctrlKey,
+        meta: event.metaKey,
+        alt: event.altKey,
+        shift: event.shiftKey
+      })
+      // Modifier-only presses: keep listening without complaining.
+      if (!combo) return
+      if (!isRecordableCombo(combo)) {
+        setRecordingHint(
+          'Add Ctrl or Alt (or use a function key) so the shortcut does not steal normal typing.'
+        )
+        return
+      }
+      const conflict = findConflictForCombo(combo, activeRecorder, preset, overrides)
+      if (conflict) {
+        setPendingConflict({ actionId: activeRecorder, combo, conflict })
+        setRecordingId(null)
+        setRecordingHint(null)
+        return
+      }
+      setPendingConflict(null)
+      setRecordingHint(null)
+      setRecordingId(null)
+      window.lenore.updateSettings({
+        shortcutOverrides: { ...overrides, [activeRecorder]: [combo] }
+      })
+    }
+    // Clicking anywhere else (search box, preset, select, another row) stops
+    // recording first so typing or native controls work normally.
+    const onMouseDown = (event: MouseEvent): void => {
+      const target = event.target as Element | null
+      const recorder = target?.closest?.('[data-shortcut-recorder]')
+      if (recorder?.getAttribute('data-shortcut-recorder') === activeRecorder) return
+      cancel()
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('mousedown', onMouseDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('mousedown', onMouseDown, true)
+    }
+  }, [recordingId, preset, overrides])
+
+  const startRecording = (action: ShortcutActionDef): void => {
+    if (!action.supported) return
+    setPendingConflict(null)
+    setRecordingHint(null)
+    setRecordingId((prev) => (prev === action.id ? null : action.id))
+  }
+
+  const resetAction = (actionId: string): void => {
+    const next = { ...overrides }
+    delete next[actionId]
+    window.lenore.updateSettings({ shortcutOverrides: next })
+    if (recordingId === actionId) setRecordingId(null)
+    setRecordingHint(null)
+    setPendingConflict(null)
+  }
+
+  const swapConflict = (): void => {
+    if (!pendingConflict) return
+    const { actionId, combo, conflict } = pendingConflict
+    const previous = getEffectiveCombos(actionId, preset, overrides)
+    window.lenore.updateSettings({
+      shortcutOverrides: {
+        ...overrides,
+        [actionId]: [combo],
+        [conflict.actionId]: previous
+      }
+    })
+    setPendingConflict(null)
+    setRecordingHint(null)
+  }
+
+  const applyPreset = (next: ShortcutPresetId): void => {
+    setRecordingId(null)
+    setRecordingHint(null)
+    setPendingConflict(null)
+    window.lenore.updateSettings(presetPatch(next))
+  }
+
+  const resetAll = (): void => {
+    setRecordingId(null)
+    setRecordingHint(null)
+    setPendingConflict(null)
+    window.lenore.updateSettings({
+      ...presetPatch(DEFAULT_SHORTCUT_PRESET),
+      linkPeekModifier: DEFAULT_LINK_MODIFIERS.peek,
+      linkSplitModifier: DEFAULT_LINK_MODIFIERS.split,
+      linkPeekEnabled: true
+    })
+  }
+
+  const trimmedQuery = query.trim().toLowerCase()
+  const matchesQuery = (...parts: (string | undefined | null)[]): boolean =>
+    !trimmedQuery || parts.some((part) => (part || '').toLowerCase().includes(trimmedQuery))
+
+  const visibleCategories = SHORTCUT_CATEGORIES.filter((category) => category.id !== 'mouse')
+    .map((category) => ({
+      category,
+      actions: SHORTCUT_ACTIONS.filter((action) => {
+        if (action.category !== category.id) return false
+        const combos = getEffectiveCombos(action.id, preset, overrides)
+        return matchesQuery(
+          action.label,
+          action.description,
+          action.id,
+          category.label,
+          combos.join(' ')
+        )
+      })
+    }))
+    .filter((entry) => entry.actions.length > 0)
+
+  const showMouseCard = matchesQuery(
+    'Link Click Modifiers',
+    'mouse',
+    'link',
+    'click',
+    ...LINK_MODIFIER_ACTION_DEFS.flatMap((def) => [def.label, def.description, def.id]),
+    linkModifiers.peek,
+    linkModifiers.split
+  )
+
+  const conflictingIds = new Set<string>()
+  for (const conflict of conflicts) {
+    for (const actionId of conflict.actionIds) conflictingIds.add(actionId)
+  }
+
+  return (
+    <div className="st-shortcuts" data-shortcuts-page>
+      <div className="st-shortcut-toolbar">
+        <div className="st-shortcut-search">
+          <Search className="st-shortcut-search-icon" aria-hidden="true" />
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search shortcuts…"
+            aria-label="Search shortcuts"
+            className="st-shortcut-search-input"
+            data-shortcut-search
+          />
+          {query && (
+            <button
+              type="button"
+              className="st-shortcut-search-clear"
+              onClick={() => setQuery('')}
+              aria-label="Clear search"
+              title="Clear search"
+            >
+              <X aria-hidden="true" />
+            </button>
+          )}
+        </div>
+        <button
+          type="button"
+          className="st-shortcut-btn"
+          onClick={resetAll}
+          data-shortcut-reset-all
+        >
+          <RotateCcw aria-hidden="true" />
+          Reset All to Default
+        </button>
+      </div>
+
+      <section className="st-section st-shortcut-preset-section">
+        <SectionHeading title="Preset" subtitle={activePreset.description} />
+        <div className="st-shortcut-preset-row" role="group" aria-label="Shortcut preset">
+          {SHORTCUT_PRESETS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`st-shortcut-preset${
+                item.id === preset ? ' st-shortcut-preset--active' : ''
+              }`}
+              aria-pressed={item.id === preset}
+              onClick={() => applyPreset(item.id)}
+              data-shortcut-preset={item.id}
+            >
+              {item.label}
+            </button>
           ))}
-        </Card>
+        </div>
       </section>
+
+      <Card
+        className={`st-shortcut-note${
+          altGrWarnings.length > 0 ? ' st-shortcut-note--warn' : ''
+        }`}
+        data-shortcut-altgr-note
+      >
+        <TriangleAlert className="st-shortcut-note-icon" aria-hidden="true" />
+        <div className="st-shortcut-note-body">
+          <div className="st-shortcut-note-title">AltGr safety note</div>
+          <div className="st-shortcut-note-text">
+            On many keyboard layouts AltGr is reported as Ctrl+Alt, so{' '}
+            <code>Ctrl+Alt+&lt;letter&gt;</code> shortcuts can fire while you type special
+            characters.{' '}
+            {altGrWarnings.length > 0
+              ? `Active on ${altGrWarnings.length} shortcut${
+                  altGrWarnings.length === 1 ? '' : 's'
+                } (${altGrWarnings
+                  .slice(0, 3)
+                  .map((warning) => warning.combo)
+                  .join(', ')}${altGrWarnings.length > 3 ? ', …' : ''}). Remap or clear them below if that happens on your layout.`
+              : 'None of your active shortcuts currently use Ctrl+Alt+<letter>.'}
+          </div>
+        </div>
+      </Card>
+
+      {pendingConflict && (
+        <Card className="st-shortcut-alert" role="alert" data-shortcut-conflict-pending>
+          <div className="st-shortcut-alert-main">
+            <TriangleAlert className="st-shortcut-alert-icon" aria-hidden="true" />
+            <div>
+              <div className="st-shortcut-alert-title">
+                <kbd className="st-kbd">{pendingConflict.combo}</kbd> is already used by{' '}
+                {pendingConflict.conflict.label}
+              </div>
+              <div className="st-shortcut-alert-text">
+                Swap the two shortcuts, or cancel to keep the current binding.
+              </div>
+            </div>
+          </div>
+          <div className="st-shortcut-alert-actions">
+            <button
+              type="button"
+              className="st-shortcut-btn st-shortcut-btn--primary"
+              onClick={swapConflict}
+              data-shortcut-conflict-swap
+            >
+              Swap
+            </button>
+            <button
+              type="button"
+              className="st-shortcut-btn"
+              onClick={() => setPendingConflict(null)}
+              data-shortcut-conflict-cancel
+            >
+              Cancel
+            </button>
+          </div>
+        </Card>
+      )}
+
+      {conflicts.length > 0 && (
+        <Card className="st-shortcut-alert" role="alert" data-shortcut-conflicts>
+          <div className="st-shortcut-alert-main">
+            <TriangleAlert className="st-shortcut-alert-icon" aria-hidden="true" />
+            <div>
+              <div className="st-shortcut-alert-title">Conflicting shortcuts</div>
+              <div className="st-shortcut-alert-text">
+                {conflicts.map((conflict) => (
+                  <div key={conflict.combo}>
+                    <kbd className="st-kbd">{conflict.combo}</kbd>{' '}
+                    {conflict.actionIds.map((id) => SHORTCUT_LABELS.get(id) || id).join(' · ')}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {visibleCategories.map(({ category, actions }) => (
+        <section key={category.id} className="st-section" data-shortcut-category={category.id}>
+          <SectionHeading title={category.label} />
+          <Card className="st-list">
+            {actions.map((action) => {
+              const combos = getEffectiveCombos(action.id, preset, overrides)
+              const overridden = hasOverride(overrides, action.id)
+              const recording = recordingId === action.id
+              const altGr = combos.some((combo) => isAltGrSensitiveCombo(combo))
+              const conflicting = conflictingIds.has(action.id)
+              return (
+                <div
+                  key={action.id}
+                  className={`st-row st-shortcut-row${
+                    recording ? ' st-shortcut-row--recording' : ''
+                  }${action.supported ? '' : ' st-shortcut-row--unsupported'}`}
+                  data-shortcut-action={action.id}
+                >
+                  <div className="st-shortcut-info">
+                    <div className="st-shortcut-label-line">
+                      <span className="st-row-label st-row-label--strong">{action.label}</span>
+                      {!action.supported && (
+                        <span className="st-shortcut-tag">Not available</span>
+                      )}
+                      {action.supported && overridden && (
+                        <span className="st-shortcut-tag">Custom</span>
+                      )}
+                      {altGr && action.supported && (
+                        <span
+                          className="st-shortcut-tag st-shortcut-tag--warn"
+                          title="On many layouts AltGr sends Ctrl+Alt, so this shortcut can fire while typing symbols."
+                        >
+                          <TriangleAlert aria-hidden="true" />
+                          AltGr
+                        </span>
+                      )}
+                      {conflicting && action.supported && (
+                        <span className="st-shortcut-tag st-shortcut-tag--danger">Conflict</span>
+                      )}
+                    </div>
+                    {action.description && (
+                      <div className="st-shortcut-desc">{action.description}</div>
+                    )}
+                    {recording && (
+                      <div
+                        className={`st-shortcut-recording-hint${
+                          recordingHint ? ' st-shortcut-recording-hint--error' : ''
+                        }`}
+                        aria-live="polite"
+                      >
+                        {recordingHint ||
+                          'Press a shortcut. It saves automatically; Esc cancels, Backspace clears.'}
+                      </div>
+                    )}
+                  </div>
+                  <div className="st-shortcut-controls">
+                    <button
+                      type="button"
+                      className={`st-shortcut-recorder${
+                        recording ? ' st-shortcut-recorder--recording' : ''
+                      }`}
+                      onClick={() => startRecording(action)}
+                      disabled={!action.supported}
+                      aria-label={
+                        action.supported
+                          ? `Edit shortcut for ${action.label}`
+                          : `${action.label} is not available in this build`
+                      }
+                      data-shortcut-recorder={action.id}
+                    >
+                      {recording ? (
+                        <span className="st-shortcut-recorder-prompt">Press keys…</span>
+                      ) : combos.length > 0 ? (
+                        combos.map((combo) => (
+                          <kbd key={combo} className="st-kbd">
+                            {combo}
+                          </kbd>
+                        ))
+                      ) : (
+                        <span className="st-shortcut-unbound">
+                          {action.supported ? 'Not assigned' : 'Not available'}
+                        </span>
+                      )}
+                    </button>
+                    {action.supported && overridden && (
+                      <button
+                        type="button"
+                        className="st-shortcut-row-reset"
+                        onClick={() => resetAction(action.id)}
+                        title={`Reset ${action.label} to preset default`}
+                        aria-label={`Reset ${action.label} to default`}
+                        data-shortcut-reset={action.id}
+                      >
+                        <RotateCcw aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </Card>
+        </section>
+      ))}
+
+      {showMouseCard && (
+        <section className="st-section" data-shortcut-category="mouse">
+          <SectionHeading
+            title="Link Click Modifiers"
+            subtitle="Hold a modifier while clicking a link in a page."
+          />
+          <Card className="st-list">
+            {LINK_MODIFIER_ACTION_DEFS.map((def) => {
+              const current = linkModifiers[def.id]
+              return (
+                <div key={def.id} className="st-row st-shortcut-row" data-link-modifier={def.id}>
+                  <div className="st-shortcut-info">
+                    <div className="st-shortcut-label-line">
+                      <span className="st-row-label st-row-label--strong">{def.label}</span>
+                      {sharedLinkModifier && current === sharedLinkModifier && (
+                        <span className="st-shortcut-tag st-shortcut-tag--warn">
+                          <TriangleAlert aria-hidden="true" />
+                          Shared
+                        </span>
+                      )}
+                    </div>
+                    <div className="st-shortcut-desc">{def.description}</div>
+                  </div>
+                  <div className="st-shortcut-controls">
+                    <select
+                      aria-label={def.label}
+                      value={current}
+                      onChange={(event) =>
+                        window.lenore.updateSettings({
+                          [def.settingKey]: event.target.value as LinkClickModifier
+                        })
+                      }
+                      className="st-shortcut-select"
+                      data-link-modifier-select={def.id}
+                    >
+                      {LINK_MODIFIER_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )
+            })}
+            {sharedLinkModifier && (
+              <div className="st-shortcut-inline-warning" role="alert" data-link-modifier-conflict>
+                <TriangleAlert aria-hidden="true" />
+                <span>
+                  <strong>{sharedLinkModifier}</strong> is assigned to both{' '}
+                  {LINK_MODIFIER_ACTION_DEFS.map((def) => def.label).join(' and ')}. Peek takes
+                  priority until you pick a different modifier for one of them.
+                </span>
+              </div>
+            )}
+          </Card>
+        </section>
+      )}
+
+      {visibleCategories.length === 0 && !showMouseCard && (
+        <div className="st-shortcut-empty">No shortcuts match “{query.trim()}”.</div>
+      )}
     </div>
   )
 }
@@ -2922,6 +3429,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           id: 'general',
           label: 'Search & startup',
           icon: <Search className="w-4 h-4" />
+        },
+        {
+          id: 'shortcuts',
+          label: 'Keyboard Shortcuts',
+          icon: <Keyboard className="w-4 h-4" />
         },
         {
           id: 'privacy',
@@ -2984,6 +3496,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       title: 'Search & startup',
       subtitle: 'Search engine, what opens on launch, and external links'
     },
+    shortcuts: {
+      title: 'Keyboard Shortcuts',
+      subtitle: 'Presets, per-action remapping and link-click modifiers'
+    },
     privacy: {
       title: 'Privacy & security',
       subtitle: 'uBlock Origin, tracking protection and browsing data'
@@ -3014,7 +3530,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     },
     about: {
       title: 'About Lenore',
-      subtitle: 'Version, engine and keyboard shortcuts'
+      subtitle: 'Version, engine and build info'
     }
   }
 
@@ -3138,6 +3654,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             )}
             {tab === 'general' && <GeneralSection settings={settings} activeTab={activeTab} />}
+            {tab === 'shortcuts' && <KeyboardShortcutsSection settings={settings} />}
             {tab === 'privacy' && <PrivacySection snapshot={snapshot} onClose={onClose} />}
             {tab === 'processes' && <PerformanceSection snapshot={snapshot} />}
             {tab === 'downloads' && <DownloadsSection snapshot={snapshot} />}
