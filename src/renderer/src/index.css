@@ -2970,9 +2970,9 @@ select.lenore-field option {
    ========================================================================== */
 .lenore-sheet-scrim[data-variant='studio'] {
   padding: 14px;
-  background: radial-gradient(120% 90% at 50% 0%, rgba(22, 22, 30, 0.66), rgba(4, 4, 6, 0.86));
-  -webkit-backdrop-filter: blur(20px) saturate(1.15);
-  backdrop-filter: blur(20px) saturate(1.15);
+  background: #050507;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   animation: tsScrimIn 180ms ease-out both;
 }
 
@@ -3068,13 +3068,11 @@ select.lenore-field option {
   flex-direction: column;
   gap: 18px;
   padding: 20px 16px 16px;
-  /* Translucent glass, the same recipe as the Settings sidebar (.st-side), so
-     the shell backdrop's theme-hued glow bleeds through the rail there too. */
-  background: linear-gradient(180deg, rgba(22, 19, 26, 0.82) 0%, rgba(20, 18, 24, 0.72) 100%);
-  -webkit-backdrop-filter: blur(20px) saturate(1.15);
-  backdrop-filter: blur(20px) saturate(1.15);
+  /* Opaque rail fill: a translucent glass fill over the shell's live backdrop
+     forces the scrolling view to keep re-blending behind the rail, and the old
+     backdrop blur was invisible over the opaque shell anyway. */
+  background: #17151b;
   border-right: 1px solid rgba(255, 255, 255, 0.06);
-  box-shadow: 1px 0 0 rgba(0, 0, 0, 0.28);
   overflow: hidden;
 }
 
@@ -3585,9 +3583,7 @@ select.lenore-field option {
   margin-bottom: 20px;
   border-top: 1px solid var(--ts-line-soft);
   border-bottom: 1px solid var(--ts-line-soft);
-  background: rgba(10, 10, 12, 0.88);
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
+  background: rgba(10, 10, 12, 0.98);
 }
 
 .ts-search {
@@ -3726,9 +3722,8 @@ select.lenore-field option {
 
 .ts-card[aria-pressed='true'] {
   border-color: color-mix(in srgb, var(--ts-primary) 52%, rgba(255, 255, 255, 0.18));
-  box-shadow:
-    0 22px 48px -28px rgba(0, 0, 0, 0.9),
-    0 0 0 1px color-mix(in srgb, var(--ts-primary) 24%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--ts-primary) 24%, transparent);
+  outline-offset: 0;
 }
 
 /* Soft radial ambient glow in the top-right corner, in the palette's primary
@@ -3822,9 +3817,7 @@ select.lenore-field option {
   flex-shrink: 0;
   border-radius: 11px;
   color: #fff;
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.2),
-    0 8px 18px -8px rgba(0, 0, 0, 0.75);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
 }
 
 .ts-card-pill {
@@ -3900,9 +3893,7 @@ select.lenore-field option {
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.24),
-    0 2px 5px rgba(0, 0, 0, 0.45);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
 }
 
 .ts-card-connect {
@@ -3945,15 +3936,12 @@ select.lenore-field option {
   height: 18px;
   border-radius: 50%;
   background: #fafafa;
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
   transition: transform 220ms cubic-bezier(0.22, 1.32, 0.36, 1);
 }
 
 .ts-switch[data-on='true'] {
   background: var(--ts-primary);
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.22),
-    0 0 16px -3px var(--ts-primary);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
 }
 
 .ts-switch[data-on='true'] .ts-switch-knob {
@@ -9231,6 +9219,7 @@ select.lenore-field option {
 
 [data-ui-skin='journal'] .ts-card[aria-pressed='true'] {
   border-color: rgba(138, 90, 43, 0.85) !important;
+  outline: none;
 }
 
 [data-ui-skin='journal'] .ts-empty {
