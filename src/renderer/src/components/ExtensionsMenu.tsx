@@ -8,6 +8,7 @@ import type {
 } from '../../../shared/types'
 import { getThemeAccent } from '../themeAccent'
 import { themeWithWallpaper } from '../../../shared/themes'
+import { describeLimitedApis, limitedApisNote } from '../../../shared/extensionAction'
 import { useJournalSkin } from '../uiSkin'
 
 // ---------------------------------------------------------------------------
@@ -193,6 +194,12 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
         // click handler, so an options-only extension is not click-runnable.
         const hasTarget = hasPopup || runsAction
         const opensKind = hasPopup ? 'popup' : runsAction ? 'action' : 'none'
+        // Loaded or not, declared permissions Lenore only stubs/unwires stay
+        // visible on the pinned icon through its tooltip.
+        const limitedApis = ext.limitedApis || []
+        const limitedSuffix = limitedApis.length
+          ? ` — limited: ${describeLimitedApis(limitedApis)}`
+          : ''
         return (
           <button
             key={ext.id}
@@ -200,13 +207,14 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
             data-pinned-extension={ext.id}
             data-pinned-placement="topbar"
             data-extension-opens={opensKind}
+            data-extension-limited={limitedApis.length ? 'true' : undefined}
             onClick={(e) => openPinned(ext, e)}
             onContextMenu={(e) => {
               e.preventDefault()
               e.stopPropagation()
               void window.lenore.showExtensionContextMenu(ext.id).catch(() => undefined)
             }}
-            title={
+            title={`${
               hasPopup
                 ? `${ext.name}${ext.version ? ` ${ext.version}` : ''} — click to open, right-click to pin/unpin or see options`
                 : runsAction
@@ -214,7 +222,7 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
                   : hasOptions
                     ? `${ext.name}${ext.version ? ` ${ext.version}` : ''} — no toolbar action; open its options from the Extensions menu`
                     : `${ext.name}${ext.version ? ` ${ext.version}` : ''} — no popup, toolbar action, or options page`
-            }
+            }${limitedSuffix}`}
             className={`relative w-[26px] h-[26px] rounded-lg flex items-center justify-center shrink-0 transition-colors duration-150 motion-reduce:transition-none ${
               hasTarget ? 'lnr-chrome-btn' : 'lnr-chrome-btn opacity-60'
             }`}
@@ -310,6 +318,17 @@ function rowBadgeFor(
       text: 'no action',
       tone: 'border-amber-400/20 bg-amber-500/10 text-amber-200/90',
       title: info.issue || 'This extension declares no toolbar action, popup, or options page.'
+    }
+  }
+  const limitedApis = info.limitedApis || []
+  if (limitedApis.length) {
+    // Loaded and runnable, but some declared permissions map to chrome.*
+    // namespaces Lenore only stubs or does not wire. The amber "limited"
+    // badge replaces the version tag; the inline note lists the APIs.
+    return {
+      text: 'limited',
+      tone: 'border-amber-400/20 bg-amber-500/10 text-amber-200/90',
+      title: limitedApisNote(limitedApis) || 'Some declared extension APIs are limited in Lenore.'
     }
   }
   return null
@@ -660,7 +679,16 @@ export const ExtensionsMenu: React.FC = () => {
                   : runsAction
                     ? `Run ${name}’s toolbar action${info.optionsUrl ? ' (options page as fallback)' : ' (no popup declared)'}`
                     : 'This extension has no toolbar action'
+          // Declared APIs that are stubbed/unwired are listed under the row
+          // once the extension is loaded and has a runnable action; the badge
+          // alone carries "not loaded" / "no action" states.
+          const limitedApis = loaded ? info?.limitedApis || [] : []
+          const limitedNote = limitedApis.length ? limitedApisNote(limitedApis) : undefined
+          const showLimits = Boolean(limitedNote && !actionIssue)
           const rowTitle = info?.issue ? `${name} — ${info.issue}` : `${name} · ${clickHint}`
+          const rowTitleWithLimits = showLimits
+            ? `${rowTitle} — limited: ${describeLimitedApis(limitedApis)}`
+            : rowTitle
           return (
             <div
               key={ext.id}
@@ -668,6 +696,7 @@ export const ExtensionsMenu: React.FC = () => {
               data-extension-loaded={info ? (loaded ? 'true' : 'false') : 'unknown'}
               data-extension-pinned={pinned ? 'true' : 'false'}
               data-extension-issue={actionIssue ? 'true' : undefined}
+              data-extension-limited={limitedApis.length ? 'true' : undefined}
               onContextMenu={(e) => {
                 e.preventDefault()
                 e.stopPropagation()
@@ -679,7 +708,7 @@ export const ExtensionsMenu: React.FC = () => {
                 type="button"
                 data-extension-open={ext.id}
                 disabled={!info || busy || off}
-                title={rowTitle}
+                title={rowTitleWithLimits}
                 onClick={() => openExtension(ext)}
                 className="flex items-center gap-2.5 min-w-0 flex-1 text-left py-[2px] disabled:opacity-60"
               >
@@ -723,6 +752,15 @@ export const ExtensionsMenu: React.FC = () => {
                       className="block text-[9.5px] leading-[13px] text-amber-200/75 truncate"
                     >
                       {shortIssue(actionIssue)}
+                    </span>
+                  )}
+                  {showLimits && (
+                    <span
+                      data-extension-limits-text={ext.id}
+                      title={limitedNote}
+                      className="block text-[9.5px] leading-[13px] text-amber-200/75 truncate"
+                    >
+                      Limited in Lenore: {describeLimitedApis(limitedApis)}
                     </span>
                   )}
                 </span>

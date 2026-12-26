@@ -87,10 +87,12 @@ export function buildPrivacyServices(input: PrivacyServiceInputs): PrivacyServic
     {
       id: 'component-updater',
       name: 'Chromium component updater (Widevine CDM & security components)',
-      status: 'On-demand',
+      status: settings.drmPlayback === true ? 'On-demand' : 'Disabled',
       reason:
-        'The component updater is enabled so the Widevine CDM can be downloaded once on first run (and refreshed in the background) for DRM-protected playback such as Spotify. Chromium may refresh its other components (e.g. CRLSet) the same way. A cold start needs network access once; until the CDM is present, protected playback is unavailable.',
-      controlledBy: 'Launch switch (not configurable)'
+        settings.drmPlayback === true
+          ? 'DRM playback is enabled in the Privacy panel: the component updater is switched on only long enough to download or refresh the Widevine CDM for protected playback (e.g. Spotify), then switched back to offline mode for this session, so no persistent update connection stays open. Startup never waits for the CDM; the first protected play may need a moment while it installs.'
+          : 'DRM playback is off (default): the Chromium component updater is disabled, so no Widevine CDM download, component update, or background update connection to Google takes place. DRM-protected audio/video will not play until you enable DRM playback in the Privacy panel.',
+      controlledBy: 'Privacy panel - DRM playback (Widevine)'
     },
     {
       id: 'field-trials',

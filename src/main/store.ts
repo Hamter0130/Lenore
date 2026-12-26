@@ -99,6 +99,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   memoryBadgeThresholdMb: 300,
   enableUblockOrigin: true,
   enableNativeBlocker: true,
+  drmPlayback: false,
   lenorePrivacyHardening: true,
   dnsMode: 'system',
   dnsProvider: 'cloudflare',

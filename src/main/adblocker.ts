@@ -1,4 +1,4 @@
-import { app, webContents, type Session } from 'electron'
+import { app, webContents, type Session, type WebContents } from 'electron'
 import { existsSync, promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { ElectronBlocker } from '@ghostery/adblocker-electron'
@@ -6,6 +6,7 @@ import { fetch } from 'undici'
 import { getDataDir, storeManager } from './store'
 import { permissionManager } from './permissions'
 import { applyPrivacyHardeningHeaders } from './headerHygiene'
+import { UblockReadinessGate } from '../shared/ublockGate'
 
 export interface UblockInfo {
   loaded: boolean
@@ -21,6 +22,8 @@ class AdblockManager {
   private permissionHandlers = new Set<string>()
   private ublockByPartition = new Map<string, UblockInfo>()
   private ublockLoading = new Map<string, Promise<void>>()
+  /** Per-partition fail-closed readiness gate for external http(s) navigations. */
+  private ublockGate = new UblockReadinessGate()
   private blockedRequests = 0
   private onBlockedChange: ((count: number) => void) | null = null
   private onNativeBlocked: ((webContentsId: number, hostname?: string) => void) | null = null
@@ -40,6 +43,20 @@ class AdblockManager {
 
   getUblockInfo(partition: string): UblockInfo {
     return this.ublockByPartition.get(partition) ?? { loaded: false }
+  }
+
+  /**
+   * Fast path for navigation guards: true when an external http(s) page may
+   * load right now. A pending or failed uBlock Origin load is closed; a
+   * partition where uBlock Origin was never armed (disabled) is open.
+   */
+  isUblockReadyForNavigation(partition: string): boolean {
+    return this.ublockGate.isOpen(partition)
+  }
+
+  /** Shared readiness wait for an external http(s) navigation (never rejects). */
+  whenUblockReady(partition: string): Promise<boolean> {
+    return this.ublockGate.wait(partition)
   }
 
   private resolveUblockPath(): string | null {
@@ -93,16 +110,20 @@ class AdblockManager {
   /**
    * Resolves true once uBlock Origin's background page reports
    * `readyToFilter`: its network listeners are attached and its filter lists
-   * are in memory. Polls because the background page is created
-   * asynchronously after `loadExtension`, and on a never-used profile uBO
-   * reloads its own background once before it settles. Bounded so a broken
-   * uBO can never hold startup forever.
+   * are in memory. The background page is created asynchronously after
+   * `loadExtension` and on a never-used profile uBO reloads its own background
+   * once before it settles, so the check waits inside the background page with
+   * a single executeJavaScript call (a tiny timer that resolves as soon as
+   * `readyToFilter` flips true) instead of hammering a busy page with repeated
+   * script evaluations. If that background is destroyed/reloaded, a fresh call
+   * is armed on the new one. Bounded so a broken uBO can never hold startup
+   * forever.
    */
   private async waitForUblockReady(extensionId: string, timeoutMs = 15000): Promise<boolean> {
     const prefix = `chrome-extension://${extensionId}/`
     const deadline = Date.now() + timeoutMs
-    while (Date.now() < deadline) {
-      const bg = webContents
+    const findBackground = (): WebContents | undefined =>
+      webContents
         .getAllWebContents()
         .find(
           (w) =>
@@ -110,18 +131,44 @@ class AdblockManager {
             w.getType() === 'backgroundPage' &&
             w.getURL().startsWith(prefix)
         )
-      if (bg) {
-        try {
-          const ready = await bg.executeJavaScript(
-            'Boolean(self["\u00b5Block"] && self["\u00b5Block"].readyToFilter === true)',
-            true
-          )
-          if (ready === true) return true
-        } catch {
-          // The background may be reloading; try again on the next pass.
-        }
+    while (Date.now() < deadline) {
+      const bg = findBackground()
+      if (!bg) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        continue
       }
-      await new Promise((resolve) => setTimeout(resolve, 50))
+      const remaining = Math.max(1, deadline - Date.now())
+      let destroyed = false
+      try {
+        const result = await Promise.race([
+          bg.executeJavaScript(
+            'new Promise((resolve) => { const check = () => { try { if (self["\u00b5Block"] && self["\u00b5Block"].readyToFilter === true) { resolve(true); return } } catch {} setTimeout(check, 25) }; check() })',
+            true
+          ) as Promise<boolean>,
+          new Promise<null>((resolve) => {
+            const onGone = (): void => {
+              destroyed = true
+              resolve(null)
+            }
+            if (bg.isDestroyed()) onGone()
+            else bg.once('destroyed', onGone)
+            setTimeout(() => {
+              try {
+                bg.removeListener('destroyed', onGone)
+              } catch {
+                // webContents already gone
+              }
+              resolve(null)
+            }, remaining)
+          })
+        ])
+        if (result === true) return true
+        if (destroyed) continue
+        if (Date.now() >= deadline) break
+      } catch {
+        // The background may be reloading; try again on the new instance.
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
     }
     console.warn(`[uBlock Origin] background not ready after ${timeoutMs} ms; continuing`)
     return false
@@ -132,11 +179,20 @@ class AdblockManager {
     const inFlight = this.ublockLoading.get(partition)
     if (inFlight) return inFlight
 
+    // Arm the per-partition gate before the background load starts so every
+    // external http(s) navigation sees a closed gate until readyToFilter.
+    let settleGate!: (ready: boolean) => void
+    const readiness = new Promise<boolean>((resolve) => {
+      settleGate = resolve
+    })
+    this.ublockGate.arm(partition, readiness)
+
     const task = (async () => {
       const ublockPath = this.resolveUblockPath()
       if (!ublockPath) {
         console.warn('[uBlock Origin] Extension files not found (extensions/ublock-origin)')
         this.ublockByPartition.set(partition, { loaded: false })
+        settleGate(false)
         return
       }
       try {
@@ -155,19 +211,31 @@ class AdblockManager {
         // once), and a tab loaded in the meantime would run its scripts with
         // "Block scripts" ON. Report uBO as loaded only when it can filter, so
         // the Space's first document is never loaded ahead of the policy.
-        await this.waitForUblockReady(ext.id)
+        const ready = await this.waitForUblockReady(ext.id)
+        if (!ready) {
+          // Timeout is fail-closed: external pages stay blocked rather than
+          // loading ahead of the filter policy.
+          this.ublockByPartition.set(partition, { loaded: false })
+          settleGate(false)
+          return
+        }
         this.ublockByPartition.set(partition, {
           loaded: true,
           id: ext.id,
           popupUrl: `chrome-extension://${ext.id}/popup-fenix.html`,
           dashboardUrl: `chrome-extension://${ext.id}/dashboard.html`
         })
+        settleGate(true)
       } catch (err) {
         console.warn(`[uBlock Origin] Could not load in ${partition}:`, err)
         this.ublockByPartition.set(partition, { loaded: false })
+        settleGate(false)
       }
     })().finally(() => {
       this.ublockLoading.delete(partition)
+      // First settlement wins; this only closes the gate if the task threw
+      // before reaching the explicit success/failure settle above.
+      settleGate(false)
     })
 
     this.ublockLoading.set(partition, task)
@@ -270,13 +338,17 @@ class AdblockManager {
     if (opts.enableUblockOrigin) {
       this.applyPrivacyHeaders(ses, false)
       this.detachNativeBlocker(ses, partition)
-      await this.loadUblock(ses, partition)
+      // Start uBlock Origin without blocking session setup (and shell
+      // startup): the gate is armed synchronously inside loadUblock and
+      // external http(s) navigations wait on it before their first document.
+      void this.loadUblock(ses, partition).catch(() => undefined)
       return this.getUblockInfo(partition)
     }
 
     // 2. uBlock Origin disabled: remove it, then layer the native blocker and
     //    the live-read privacy header hook.
     await this.unloadUblock(ses, partition)
+    this.ublockGate.clear(partition)
     this.applyPrivacyHeaders(ses, true)
     if (opts.enableNativeBlocker) {
       await this.attachNativeBlocker(ses, partition)
@@ -316,6 +388,7 @@ class AdblockManager {
     this.permissionHandlers.delete(partition)
     this.ublockByPartition.delete(partition)
     this.ublockLoading.delete(partition)
+    this.ublockGate.clear(partition)
     permissionManager.forgetPartition(partition)
     try {
       ses.setPermissionRequestHandler(null)

@@ -1,0 +1,952 @@
+diff --git a/package.json b/package.json
+index 7c64058..a86ed8d 100644
+--- a/package.json
++++ b/package.json
+@@ -33,5 +33,8 @@
+     "react-dom": "^19.0.0",
+     "tailwindcss": "^4.3.5",
+     "typescript": "^5.7.3"
++  },
++  "overrides": {
++    "adm-zip": "^0.6.1"
+   }
+ }
+diff --git a/src/main/adblocker.ts b/src/main/adblocker.ts
+index b690ad3..e27fbba 100644
+--- a/src/main/adblocker.ts
++++ b/src/main/adblocker.ts
+@@ -1,4 +1,4 @@
+-import { app, webContents, type Session } from 'electron'
++import { app, webContents, type Session, type WebContents } from 'electron'
+ import { existsSync, promises as fs } from 'node:fs'
+ import { join } from 'node:path'
+ import { ElectronBlocker } from '@ghostery/adblocker-electron'
+@@ -93,16 +93,20 @@ class AdblockManager {
+   /**
+    * Resolves true once uBlock Origin's background page reports
+    * `readyToFilter`: its network listeners are attached and its filter lists
+-   * are in memory. Polls because the background page is created
+-   * asynchronously after `loadExtension`, and on a never-used profile uBO
+-   * reloads its own background once before it settles. Bounded so a broken
+-   * uBO can never hold startup forever.
++   * are in memory. The background page is created asynchronously after
++   * `loadExtension` and on a never-used profile uBO reloads its own background
++   * once before it settles, so the check waits inside the background page with
++   * a single executeJavaScript call (a tiny timer that resolves as soon as
++   * `readyToFilter` flips true) instead of hammering a busy page with repeated
++   * script evaluations. If that background is destroyed/reloaded, a fresh call
++   * is armed on the new one. Bounded so a broken uBO can never hold startup
++   * forever.
+    */
+   private async waitForUblockReady(extensionId: string, timeoutMs = 15000): Promise<boolean> {
+     const prefix = `chrome-extension://${extensionId}/`
+     const deadline = Date.now() + timeoutMs
+-    while (Date.now() < deadline) {
+-      const bg = webContents
++    const findBackground = (): WebContents | undefined =>
++      webContents
+         .getAllWebContents()
+         .find(
+           (w) =>
+@@ -110,18 +114,44 @@ class AdblockManager {
+             w.getType() === 'backgroundPage' &&
+             w.getURL().startsWith(prefix)
+         )
+-      if (bg) {
+-        try {
+-          const ready = await bg.executeJavaScript(
+-            'Boolean(self["\u00b5Block"] && self["\u00b5Block"].readyToFilter === true)',
++    while (Date.now() < deadline) {
++      const bg = findBackground()
++      if (!bg) {
++        await new Promise((resolve) => setTimeout(resolve, 50))
++        continue
++      }
++      const remaining = Math.max(1, deadline - Date.now())
++      let destroyed = false
++      try {
++        const result = await Promise.race([
++          bg.executeJavaScript(
++            'new Promise((resolve) => { const check = () => { try { if (self["\u00b5Block"] && self["\u00b5Block"].readyToFilter === true) { resolve(true); return } } catch {} setTimeout(check, 25) }; check() })',
+             true
+-          )
+-          if (ready === true) return true
+-        } catch {
+-          // The background may be reloading; try again on the next pass.
+-        }
++          ) as Promise<boolean>,
++          new Promise<null>((resolve) => {
++            const onGone = (): void => {
++              destroyed = true
++              resolve(null)
++            }
++            if (bg.isDestroyed()) onGone()
++            else bg.once('destroyed', onGone)
++            setTimeout(() => {
++              try {
++                bg.removeListener('destroyed', onGone)
++              } catch {
++                // webContents already gone
++              }
++              resolve(null)
++            }, remaining)
++          })
++        ])
++        if (result === true) return true
++        if (destroyed) continue
++        if (Date.now() >= deadline) break
++      } catch {
++        // The background may be reloading; try again on the new instance.
++        await new Promise((resolve) => setTimeout(resolve, 50))
+       }
+-      await new Promise((resolve) => setTimeout(resolve, 50))
+     }
+     console.warn(`[uBlock Origin] background not ready after ${timeoutMs} ms; continuing`)
+     return false
+diff --git a/src/main/browserEngine.ts b/src/main/browserEngine.ts
+index 9ea8e89..d326390 100644
+--- a/src/main/browserEngine.ts
++++ b/src/main/browserEngine.ts
+@@ -120,6 +120,7 @@ import {
+ } from '../shared/caseFiles'
+ import { buildAssetUrl, unwrapAssetUrl } from './assets'
+ import { buildPrivacyServices } from './privacy'
++import { configureDrm, getDrmStatus } from './drm'
+ import { permissionManager, type SitePermissionAction, type SitePermissionId } from './permissions'
+ import { attachPageContextMenu } from './contextMenu'
+ import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
+@@ -10437,6 +10438,7 @@ export class BrowserEngine {
+     const info = adblockManager.getUblockInfo(partition)
+     const uboStats = this.ublockStatsCache.get(partition)
+     const webrtcOn = settings.webrtcLeakProtection !== false
++    const drm = getDrmStatus()
+     const appliedDns = getAppliedDns()
+     const requestedDnsMode = normalizeDnsMode(settings.dnsMode)
+     const dnsState: PrivacyPanelState['dns'] = appliedDns
+@@ -10476,6 +10478,10 @@ export class BrowserEngine {
+       fingerprintDefault: shieldManager.isFingerprintDefaultOn(),
+       webrtcLeakProtection: webrtcOn,
+       webrtcPolicy: webrtcOn ? 'default_public_interface_only' : 'default',
++      drmPlayback: settings.drmPlayback === true,
++      drmReady: drm.ready,
++      drmInstalling: drm.installing,
++      drmRestartRequired: drm.restartRequired,
+       stripTrackingParams:
+         settings.shieldsEnabled !== false && settings.shieldsStripTrackingParams !== false,
+       strippedParams: { total: summary.strippedTotal, names: summary.strippedNames },
+@@ -12238,6 +12244,14 @@ export class BrowserEngine {
+     if (patch.websiteTheme !== undefined) {
+       this.setWebsiteTheme(patch.websiteTheme)
+     }
++    if (patch.drmPlayback !== undefined) {
++      // Widevine / component updater gate: turning it off stops the component
++      // updater immediately; turning it on either works now (registered at
++      // launch with CDM installed) or persists the choice and asks for a
++      // restart, because Electron 45 only starts the updater at launch.
++      configureDrm(patch.drmPlayback === true)
++      this.broadcastSnapshot()
++    }
+     const adblockChanged =
+       patch.enableNativeBlocker !== undefined || patch.enableUblockOrigin !== undefined
+     if (adblockChanged) {
+diff --git a/src/main/extensions.ts b/src/main/extensions.ts
+index b74bd51..8078251 100644
+--- a/src/main/extensions.ts
++++ b/src/main/extensions.ts
+@@ -8,7 +8,7 @@ import {
+   uninstallExtension
+ } from 'electron-chrome-web-store'
+ import { getDataDir, storeManager } from './store'
+-import { actionKindOf } from '../shared/extensionAction'
++import { actionKindOf, limitedApisProp } from '../shared/extensionAction'
+ import type {
+   ExtensionActionInfo,
+   InstalledExtension,
+@@ -278,7 +278,8 @@ class ExtensionManager {
+         enabled: !disabled.has(idEntry.name),
+         unpacked: false,
+         iconUrl: this.readIconDataUrl(extPath, this.resolveIconPath(manifest)),
+-        actionKind: actionKindOf(manifest)
++        actionKind: actionKindOf(manifest),
++        limitedApis: limitedApisProp(manifest)
+       })
+     }
+ 
+@@ -291,6 +292,7 @@ class ExtensionManager {
+       let popupPath = rec.popupPath
+       let optionsPath = rec.optionsPath
+       let unpackedActionKind: InstalledExtension['actionKind']
++      let unpackedLimitedApis: InstalledExtension['limitedApis']
+       try {
+         const diskManifest = asRecord(
+           JSON.parse(readFileSync(join(rec.path, 'manifest.json'), 'utf-8'))
+@@ -300,6 +302,7 @@ class ExtensionManager {
+         popupPath = this.resolveManifestPath(diskAction.default_popup)
+         optionsPath = this.resolveManifestPath(diskOptionsUi.page || diskManifest.options_page)
+         unpackedActionKind = actionKindOf(diskManifest)
++        unpackedLimitedApis = limitedApisProp(diskManifest)
+       } catch {
+         // Folder missing or manifest unreadable: keep the stored paths.
+       }
+@@ -314,7 +317,8 @@ class ExtensionManager {
+         enabled: !disabled.has(rec.id),
+         unpacked: true,
+         iconUrl: this.readIconFromFolder(rec.path),
+-        actionKind: unpackedActionKind
++        actionKind: unpackedActionKind,
++        limitedApis: unpackedLimitedApis
+       })
+     }
+ 
+@@ -429,6 +433,7 @@ class ExtensionManager {
+       optionsUrl,
+       actionKind,
+       actionTitle,
++      limitedApis: limitedApisProp(manifestSource),
+       issue,
+       ephemeral: ephemeral || undefined
+     }
+@@ -751,7 +756,8 @@ class ExtensionManager {
+         : undefined,
+       enabled: true,
+       unpacked: true,
+-      actionKind: actionKindOf(loadedManifest)
++      actionKind: actionKindOf(loadedManifest),
++      limitedApis: limitedApisProp(loadedManifest)
+     }
+   }
+ 
+diff --git a/src/main/index.ts b/src/main/index.ts
+index 713177d..17d65d8 100644
+--- a/src/main/index.ts
++++ b/src/main/index.ts
+@@ -1,4 +1,4 @@
+-import { app, BrowserWindow, clipboard, components, ipcMain, nativeTheme, net, protocol } from 'electron'
++import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, net, protocol } from 'electron'
+ import { release } from 'node:os'
+ import { join } from 'node:path'
+ import { pathToFileURL } from 'node:url'
+@@ -8,6 +8,7 @@ import { applyShieldLaunchSwitches } from './shields'
+ import { ASSET_SCHEME, registerAssetProtocol } from './assets'
+ import { applyDnsSettings } from './dns'
+ import { storeManager } from './store'
++import { configureDrm } from './drm'
+ import { IPC_ROLE_POLICIES } from './ipcPolicies'
+ import { assertSenderRole, requireSenderRole, resolveSenderRole } from './senderGuard'
+ import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigationGuard'
+@@ -74,9 +75,11 @@ app.commandLine.appendSwitch(
+   ].join(',')
+ )
+ app.commandLine.appendSwitch('disable-background-networking')
+-// The Chromium component updater stays ON: castlabs ECS uses it to install and
+-// keep the Widevine CDM current (DRM playback). --disable-component-update
+-// would prevent the CDM from ever being installed.
++// The Chromium component updater is gated at runtime by src/main/drm.ts
++// (Privacy panel -> DRM playback, OFF by default): when disabled,
++// components.updatesEnabled = false stops the updater from fetching anything,
++// including the Widevine CDM. When enabled, castlabs ECS downloads/refreshes
++// the CDM on demand and the updater is switched back off once it settles.
+ app.commandLine.appendSwitch('disable-domain-reliability')
+ app.commandLine.appendSwitch('disable-sync')
+ app.commandLine.appendSwitch('disable-breakpad')
+@@ -129,22 +132,12 @@ function bootstrapApp(): void {
+   let quitting = false
+ 
+   app.whenReady().then(async () => {
+-    // Widevine (castlabs ECS): wait a bounded time for the CDM so DRM sites
+-    // (e.g. Spotify) can play, but never hold the browser hostage on it - if
+-    // the download fails or times out the browser still opens.
+-    try {
+-      await Promise.race([
+-        components.whenReady(),
+-        new Promise((_, rej) => setTimeout(() => rej(new Error('CDM timeout')), 20000))
+-      ])
+-    } catch (e) {
+-      console.warn('[widevine]', e)
+-    }
+-    try {
+-      console.log('[widevine] components:', JSON.stringify(components.status()))
+-    } catch (e) {
+-      console.warn('[widevine] status', e)
+-    }
++    // Widevine / component updater gate (Privacy panel -> DRM playback).
++    // Off by default: no component-updater connection or CDM download runs.
++    // Applied before any window exists (Electron 45 starts the component
++    // updater at launch). Never awaited here - enabling DRM must not hold up
++    // the window, and the CDM install continues in the background.
++    configureDrm(storeManager.get().settings.drmPlayback === true, true)
+     const bootStore = storeManager.load()
+     // Restore the forced website appearance before any window or page view
+     // exists, so the first Chromium loads already see the saved preference.
+diff --git a/src/main/privacy.ts b/src/main/privacy.ts
+index 5130ef1..cfb33ee 100644
+--- a/src/main/privacy.ts
++++ b/src/main/privacy.ts
+@@ -87,10 +87,12 @@ export function buildPrivacyServices(input: PrivacyServiceInputs): PrivacyServic
+     {
+       id: 'component-updater',
+       name: 'Chromium component updater (Widevine CDM & security components)',
+-      status: 'On-demand',
++      status: settings.drmPlayback === true ? 'On-demand' : 'Disabled',
+       reason:
+-        'The component updater is enabled so the Widevine CDM can be downloaded once on first run (and refreshed in the background) for DRM-protected playback such as Spotify. Chromium may refresh its other components (e.g. CRLSet) the same way. A cold start needs network access once; until the CDM is present, protected playback is unavailable.',
+-      controlledBy: 'Launch switch (not configurable)'
++        settings.drmPlayback === true
++          ? 'DRM playback is enabled in the Privacy panel: the component updater is switched on only long enough to download or refresh the Widevine CDM for protected playback (e.g. Spotify), then switched back to offline mode for this session, so no persistent update connection stays open. Startup never waits for the CDM; the first protected play may need a moment while it installs.'
++          : 'DRM playback is off (default): the Chromium component updater is disabled, so no Widevine CDM download, component update, or background update connection to Google takes place. DRM-protected audio/video will not play until you enable DRM playback in the Privacy panel.',
++      controlledBy: 'Privacy panel - DRM playback (Widevine)'
+     },
+     {
+       id: 'field-trials',
+diff --git a/src/main/store.ts b/src/main/store.ts
+index 967e941..76e7a9f 100644
+--- a/src/main/store.ts
++++ b/src/main/store.ts
+@@ -99,6 +99,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
+   memoryBadgeThresholdMb: 300,
+   enableUblockOrigin: true,
+   enableNativeBlocker: true,
++  drmPlayback: false,
+   lenorePrivacyHardening: true,
+   dnsMode: 'system',
+   dnsProvider: 'cloudflare',
+diff --git a/src/renderer/src/components/ExtensionsMenu.tsx b/src/renderer/src/components/ExtensionsMenu.tsx
+index d35e687..ea92df3 100644
+--- a/src/renderer/src/components/ExtensionsMenu.tsx
++++ b/src/renderer/src/components/ExtensionsMenu.tsx
+@@ -8,6 +8,7 @@ import type {
+ } from '../../../shared/types'
+ import { getThemeAccent } from '../themeAccent'
+ import { themeWithWallpaper } from '../../../shared/themes'
++import { describeLimitedApis, limitedApisNote } from '../../../shared/extensionAction'
+ import { useJournalSkin } from '../uiSkin'
+ 
+ // ---------------------------------------------------------------------------
+@@ -193,6 +194,12 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
+         // click handler, so an options-only extension is not click-runnable.
+         const hasTarget = hasPopup || runsAction
+         const opensKind = hasPopup ? 'popup' : runsAction ? 'action' : 'none'
++        // Loaded or not, declared permissions Lenore only stubs/unwires stay
++        // visible on the pinned icon through its tooltip.
++        const limitedApis = ext.limitedApis || []
++        const limitedSuffix = limitedApis.length
++          ? ` — limited: ${describeLimitedApis(limitedApis)}`
++          : ''
+         return (
+           <button
+             key={ext.id}
+@@ -200,13 +207,14 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
+             data-pinned-extension={ext.id}
+             data-pinned-placement="topbar"
+             data-extension-opens={opensKind}
++            data-extension-limited={limitedApis.length ? 'true' : undefined}
+             onClick={(e) => openPinned(ext, e)}
+             onContextMenu={(e) => {
+               e.preventDefault()
+               e.stopPropagation()
+               void window.lenore.showExtensionContextMenu(ext.id).catch(() => undefined)
+             }}
+-            title={
++            title={`${
+               hasPopup
+                 ? `${ext.name}${ext.version ? ` ${ext.version}` : ''} — click to open, right-click to pin/unpin or see options`
+                 : runsAction
+@@ -214,7 +222,7 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
+                   : hasOptions
+                     ? `${ext.name}${ext.version ? ` ${ext.version}` : ''} — no toolbar action; open its options from the Extensions menu`
+                     : `${ext.name}${ext.version ? ` ${ext.version}` : ''} — no popup, toolbar action, or options page`
+-            }
++            }${limitedSuffix}`}
+             className={`relative w-[26px] h-[26px] rounded-lg flex items-center justify-center shrink-0 transition-colors duration-150 motion-reduce:transition-none ${
+               hasTarget ? 'lnr-chrome-btn' : 'lnr-chrome-btn opacity-60'
+             }`}
+@@ -312,6 +320,17 @@ function rowBadgeFor(
+       title: info.issue || 'This extension declares no toolbar action, popup, or options page.'
+     }
+   }
++  const limitedApis = info.limitedApis || []
++  if (limitedApis.length) {
++    // Loaded and runnable, but some declared permissions map to chrome.*
++    // namespaces Lenore only stubs or does not wire. The amber "limited"
++    // badge replaces the version tag; the inline note lists the APIs.
++    return {
++      text: 'limited',
++      tone: 'border-amber-400/20 bg-amber-500/10 text-amber-200/90',
++      title: limitedApisNote(limitedApis) || 'Some declared extension APIs are limited in Lenore.'
++    }
++  }
+   return null
+ }
+ 
+@@ -660,7 +679,16 @@ export const ExtensionsMenu: React.FC = () => {
+                   : runsAction
+                     ? `Run ${name}’s toolbar action${info.optionsUrl ? ' (options page as fallback)' : ' (no popup declared)'}`
+                     : 'This extension has no toolbar action'
++          // Declared APIs that are stubbed/unwired are listed under the row
++          // once the extension is loaded and has a runnable action; the badge
++          // alone carries "not loaded" / "no action" states.
++          const limitedApis = loaded ? info?.limitedApis || [] : []
++          const limitedNote = limitedApis.length ? limitedApisNote(limitedApis) : undefined
++          const showLimits = Boolean(limitedNote && !actionIssue)
+           const rowTitle = info?.issue ? `${name} — ${info.issue}` : `${name} · ${clickHint}`
++          const rowTitleWithLimits = showLimits
++            ? `${rowTitle} — limited: ${describeLimitedApis(limitedApis)}`
++            : rowTitle
+           return (
+             <div
+               key={ext.id}
+@@ -668,6 +696,7 @@ export const ExtensionsMenu: React.FC = () => {
+               data-extension-loaded={info ? (loaded ? 'true' : 'false') : 'unknown'}
+               data-extension-pinned={pinned ? 'true' : 'false'}
+               data-extension-issue={actionIssue ? 'true' : undefined}
++              data-extension-limited={limitedApis.length ? 'true' : undefined}
+               onContextMenu={(e) => {
+                 e.preventDefault()
+                 e.stopPropagation()
+@@ -679,7 +708,7 @@ export const ExtensionsMenu: React.FC = () => {
+                 type="button"
+                 data-extension-open={ext.id}
+                 disabled={!info || busy || off}
+-                title={rowTitle}
++                title={rowTitleWithLimits}
+                 onClick={() => openExtension(ext)}
+                 className="flex items-center gap-2.5 min-w-0 flex-1 text-left py-[2px] disabled:opacity-60"
+               >
+@@ -725,6 +754,15 @@ export const ExtensionsMenu: React.FC = () => {
+                       {shortIssue(actionIssue)}
+                     </span>
+                   )}
++                  {showLimits && (
++                    <span
++                      data-extension-limits-text={ext.id}
++                      title={limitedNote}
++                      className="block text-[9.5px] leading-[13px] text-amber-200/75 truncate"
++                    >
++                      Limited in Lenore: {describeLimitedApis(limitedApis)}
++                    </span>
++                  )}
+                 </span>
+               </button>
+               <button
+diff --git a/src/renderer/src/components/PrivacyPanel.tsx b/src/renderer/src/components/PrivacyPanel.tsx
+index 0cf2eb4..241bc06 100644
+--- a/src/renderer/src/components/PrivacyPanel.tsx
++++ b/src/renderer/src/components/PrivacyPanel.tsx
+@@ -142,6 +142,12 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
+     void refresh()
+   }, [refresh])
+ 
++  useEffect(() => {
++    if (!privacy?.drmInstalling) return
++    const id = window.setInterval(() => void refresh(), 1500)
++    return () => window.clearInterval(id)
++  }, [privacy?.drmInstalling, refresh])
++
+   useEffect(() => {
+     const next = shields?.privacy
+     if (!next) return
+@@ -189,6 +195,11 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
+     window.lenore.updateSettings({ shieldsStripTrackingParams: enabled })
+   }
+ 
++  const setDrm = (enabled: boolean): void => {
++    window.lenore.updateSettings({ drmPlayback: enabled })
++    window.setTimeout(() => void refresh(), 250)
++  }
++
+   const applyIsolation = (isolation: 'persistent' | 'ephemeral'): void => {
+     if (!privacy) return
+     void run('isolation', async () => {
+@@ -434,6 +445,59 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
+                 </div>
+               </Section>
+ 
++              {/* DRM playback */}
++              <Section
++                icon={<Lock className="w-3.5 h-3.5" />}
++                title="DRM playback (Widevine CDM)"
++                hint="Off by default. Protected audio/video such as Spotify needs Google's Widevine CDM, which Chromium fetches through its component updater."
++              >
++                <div className="flex items-start justify-between gap-3">
++                  <div className="min-w-0 flex-1 space-y-1.5">
++                    <p className="text-[10.5px] text-zinc-400 leading-snug" data-privacy-drm-note>
++                      {!privacy.drmPlayback ? (
++                        <>
++                          While off, the component updater is disabled: no CDM download and no
++                          background update connection.
++                        </>
++                      ) : privacy.drmRestartRequired ? (
++                        <>
++                          DRM playback is on. Electron only starts the component updater at launch,
++                          so restart Lenore once to download or register Widevine. After that the
++                          updater returns to offline mode for the session.{' '}
++                          <button
++                            type="button"
++                            data-privacy-drm-relaunch
++                            onClick={() => void window.lenore.relaunchApp()}
++                            className="text-emerald-300 hover:text-emerald-200 underline underline-offset-2"
++                          >
++                            Restart Lenore now
++                          </button>
++                        </>
++                      ) : privacy.drmInstalling && !privacy.drmReady ? (
++                        <>
++                          DRM playback is on. Widevine CDM is downloading or being verified in the
++                          background; the component updater returns to offline mode once it
++                          finishes.
++                        </>
++                      ) : privacy.drmReady ? (
++                        <>
++                          DRM playback is on. Widevine CDM is ready; the component updater stays
++                          offline for the rest of this session.
++                        </>
++                      ) : (
++                        <>DRM playback is on. Restart Lenore to download Widevine CDM.</>
++                      )}
++                    </p>
++                  </div>
++                  <Switch
++                    checked={privacy.drmPlayback}
++                    onChange={() => setDrm(!privacy.drmPlayback)}
++                    label="DRM playback (Widevine)"
++                    testId="drm"
++                  />
++                </div>
++              </Section>
++
+               {/* DNS */}
+               <Section
+                 icon={<Network className="w-3.5 h-3.5" />}
+diff --git a/src/shared/extensionAction.ts b/src/shared/extensionAction.ts
+index 2794423..a3d2f1d 100644
+--- a/src/shared/extensionAction.ts
++++ b/src/shared/extensionAction.ts
+@@ -13,3 +13,83 @@ export function actionKindOf(manifest: unknown): ExtensionActionKind {
+   if (m.browser_action && typeof m.browser_action === 'object') return 'browser_action'
+   return 'none'
+ }
++
++/**
++ * Declared permissions / manifest features whose chrome.* API Lenore does not
++ * provide to extension workers:
++ * - namespaces the MV3 service-worker shim replaces with inert stubs (cookies,
++ *   contextMenus, alarms, notifications, webNavigation, declarativeNetRequest,
++ *   identity, idle, power, session, topSites);
++ * - namespaces Electron does not expose in extension workers at all
++ *   (sidePanel, offscreen) and the manifest "commands" shortcuts, which
++ *   Lenore does not wire.
++ * chrome.webRequest is deliberately NOT listed: Electron exposes it natively
++ * and a live probe confirmed its listeners fire for the active Space's
++ * session, so flagging it would be inaccurate.
++ */
++export const LIMITED_EXTENSION_APIS = [
++  'cookies',
++  'contextMenus',
++  'alarms',
++  'notifications',
++  'webNavigation',
++  'declarativeNetRequest',
++  'identity',
++  'idle',
++  'power',
++  'session',
++  'topSites',
++  'sidePanel',
++  'offscreen',
++  'commands'
++] as const
++
++export type LimitedExtensionApi = (typeof LIMITED_EXTENSION_APIS)[number]
++
++/**
++ * Which declared permissions / manifest features fall in LIMITED_EXTENSION_APIS,
++ * in the canonical order above (stable regardless of manifest key order).
++ */
++export function limitedApisOf(manifest: unknown): LimitedExtensionApi[] {
++  const m = manifest && typeof manifest === 'object' ? (manifest as Record<string, unknown>) : {}
++  const permissions = new Set(
++    Array.isArray(m.permissions)
++      ? m.permissions.filter((p): p is string => typeof p === 'string')
++      : []
++  )
++  const hasCommands = Boolean(
++    m.commands && typeof m.commands === 'object' && Object.keys(m.commands as object).length
++  )
++  const out: LimitedExtensionApi[] = []
++  for (const api of LIMITED_EXTENSION_APIS) {
++    if (api === 'commands' ? hasCommands : permissions.has(api)) out.push(api)
++  }
++  return out
++}
++
++/**
++ * Optional-field form of limitedApisOf: undefined when the extension declares
++ * none of the limited APIs, so callers can omit the field entirely.
++ */
++export function limitedApisProp(manifest: unknown): LimitedExtensionApi[] | undefined {
++  const list = limitedApisOf(manifest)
++  return list.length ? list : undefined
++}
++
++/** Concise list for chips/notes, e.g. "cookies, contextMenus". */
++export function describeLimitedApis(list: readonly string[]): string {
++  return list.join(', ')
++}
++
++/**
++ * Tooltip sentence for a row/icon. Explains that only the listed APIs are
++ * affected instead of implying the whole extension is broken.
++ */
++export function limitedApisNote(list: readonly string[]): string | undefined {
++  if (!list.length) return undefined
++  return `Limited in Lenore: ${list.join(', ')} ${
++    list.length === 1 ? 'is' : 'are'
++  } stubbed or not wired, so extension features that rely on ${
++    list.length === 1 ? 'it' : 'them'
++  } will not work. Everything else runs normally.`
++}
+diff --git a/src/shared/types.ts b/src/shared/types.ts
+index 547835c..b9da481 100644
+--- a/src/shared/types.ts
++++ b/src/shared/types.ts
+@@ -783,6 +783,12 @@ export interface BrowserSettings {
+   enableUblockOrigin: boolean
+   /** Enable native network/telemetry/tracker blocker */
+   enableNativeBlocker: boolean
++  /**
++   * Play DRM-protected content (Widevine CDM). Off by default: when off, the
++   * Chromium component updater is disabled (no CDM download, no background
++   * update connection). Turning it on fetches/refreshes the CDM on demand.
++   */
++  drmPlayback?: boolean
+   /** Block WebRTC IP leaks & telemetry pings */
+   lenorePrivacyHardening: boolean
+   /** DNS mode: 'system' (OS resolver, default) or 'secure' (DNS-over-HTTPS only) */
+@@ -1084,6 +1090,11 @@ export interface InstalledExtension {
+   iconUrl?: string
+   /** Which manifest action key exists ('none' = no toolbar action at all) */
+   actionKind?: 'action' | 'browser_action' | 'none'
++  /**
++   * Declared permissions whose chrome.* API Lenore only stubs or does not
++   * wire (see LIMITED_EXTENSION_APIS). Omitted when there are none.
++   */
++  limitedApis?: LimitedExtensionApi[]
+ }
+ 
+ /** Result of activating an extension's toolbar action in the active Space. */
+@@ -1125,6 +1136,11 @@ export interface ExtensionActionInfo {
+   actionKind: 'action' | 'browser_action' | 'none'
+   /** Localized action.default_title, if any */
+   actionTitle?: string
++  /**
++   * Declared permissions whose chrome.* API Lenore only stubs or does not
++   * wire, e.g. ['cookies', 'contextMenus']. Omitted when there are none.
++   */
++  limitedApis?: LimitedExtensionApi[]
+   /**
+    * Plain-language explanation when the action cannot run in this Space
+    * (turned off, not loaded, or declares no action at all). Undefined for an
+@@ -1148,7 +1164,9 @@ export interface AppInfo {
+ 
+ /** Status vocabulary used by the Privacy panel's Background Services list. */
+ import type { DnsMode, DnsProviderId } from './dns'
++import type { LimitedExtensionApi } from './extensionAction'
+ export type { DnsMode, DnsProviderId } from './dns'
++export type { LimitedExtensionApi } from './extensionAction'
+ 
+ export type PrivacyServiceStatusLabel = 'Disabled' | 'Local-Only' | 'On-demand' | 'Active'
+ 
+@@ -1216,6 +1234,14 @@ export interface PrivacyPanelState {
+   /** App-wide WebRTC IP handling policy */
+   webrtcLeakProtection: boolean
+   webrtcPolicy: 'default_public_interface_only' | 'default'
++  /** DRM playback (Widevine CDM via component updater); off by default */
++  drmPlayback: boolean
++  /** Widevine CDM is installed and usable */
++  drmReady: boolean
++  /** CDM download/verification is running in the background this session */
++  drmInstalling: boolean
++  /** Enabling DRM needs a restart before the component updater can run */
++  drmRestartRequired: boolean
+   /** Whether tracking-parameter stripping is enabled by default */
+   stripTrackingParams: boolean
+   /** Tracking parameters stripped this session (names only, never full URLs) */
+diff --git a/tests/extension-action-ui.test.mjs b/tests/extension-action-ui.test.mjs
+index 903da12..061e456 100644
+--- a/tests/extension-action-ui.test.mjs
++++ b/tests/extension-action-ui.test.mjs
+@@ -6,7 +6,14 @@
+ import test from 'node:test'
+ import assert from 'node:assert/strict'
+ import { readFileSync } from 'node:fs'
+-import { actionKindOf } from '../src/shared/extensionAction.ts'
++import {
++  actionKindOf,
++  describeLimitedApis,
++  LIMITED_EXTENSION_APIS,
++  limitedApisNote,
++  limitedApisOf,
++  limitedApisProp
++} from '../src/shared/extensionAction.ts'
+ 
+ const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
+ const extMain = read('../src/main/extensions.ts')
+@@ -122,3 +129,104 @@ test('host click routing backs the UI promise: no popup => dispatch onClicked',
+   assert.match(openFn, /if \(action\.actionKind !== 'none'\) \{\n\s+const dispatched = await this\.dispatchExtensionActionClicked\(ses, extensionId, space\.id\)/)
+   assert.match(openFn, /if \(dispatched\) return \{ outcome: 'action' \}/)
+ })
++// ---------------------------------------------------------------------------
++// Phase 2: "limited" status for extensions whose declared chrome.* APIs Lenore
++// only stubs or does not wire.
++// ---------------------------------------------------------------------------
++
++test('limitedApisOf lists only declared stubbed/unwired APIs, in canonical order', () => {
++  // Permissions order in the manifest does not matter.
++  assert.deepEqual(
++    limitedApisOf({ permissions: ['tabs', 'cookies', 'storage', 'contextMenus'] }),
++    ['cookies', 'contextMenus']
++  )
++  assert.deepEqual(
++    limitedApisOf({ permissions: ['contextMenus', 'cookies', 'notifications'] }),
++    ['cookies', 'contextMenus', 'notifications']
++  )
++  // webRequest is native in Electron and its listeners fire (verified live),
++  // so it must NOT be flagged as limited.
++  assert.ok(!LIMITED_EXTENSION_APIS.includes('webRequest'))
++  assert.deepEqual(
++    limitedApisOf({ permissions: ['webRequest', 'webRequestBlocking', 'declarativeNetRequest'] }),
++    ['declarativeNetRequest']
++  )
++  // Full list, with manifest "commands" counted once at the end.
++  assert.deepEqual(
++    limitedApisOf({
++      permissions: ['topSites', 'sidePanel', 'offscreen', 'identity', 'idle', 'power', 'session', 'alarms', 'webNavigation'],
++      commands: { _execute_action: { suggested_key: { default: 'Alt+Shift+N' } } }
++    }),
++    ['alarms', 'webNavigation', 'identity', 'idle', 'power', 'session', 'topSites', 'sidePanel', 'offscreen', 'commands']
++  )
++  assert.deepEqual(limitedApisOf({ permissions: ['storage', 'tabs', 'scripting'] }), [])
++  assert.deepEqual(limitedApisOf({ permissions: ['cookies'] }), ['cookies'])
++  assert.deepEqual(limitedApisOf({}), [])
++  assert.deepEqual(limitedApisOf({ permissions: 'cookies' }), [])
++  assert.deepEqual(limitedApisOf({ commands: {} }), [])
++  assert.deepEqual(limitedApisOf(null), [])
++  assert.deepEqual(limitedApisOf(undefined), [])
++})
++
++test('describeLimitedApis / limitedApisNote / limitedApisProp produce concise honest text', () => {
++  assert.equal(describeLimitedApis(['cookies', 'contextMenus']), 'cookies, contextMenus')
++  assert.equal(describeLimitedApis([]), '')
++  assert.equal(
++    limitedApisNote(['cookies']),
++    'Limited in Lenore: cookies is stubbed or not wired, so extension features that rely on it will not work. Everything else runs normally.'
++  )
++  assert.equal(
++    limitedApisNote(['cookies', 'contextMenus']),
++    'Limited in Lenore: cookies, contextMenus are stubbed or not wired, so extension features that rely on them will not work. Everything else runs normally.'
++  )
++  assert.equal(limitedApisNote([]), undefined)
++  // Optional-field form omits the field when nothing is limited.
++  assert.equal(limitedApisProp({ permissions: ['storage'] }), undefined)
++  assert.deepEqual(limitedApisProp({ permissions: ['cookies'] }), ['cookies'])
++})
++
++test('InstalledExtension and ExtensionActionInfo carry limitedApis; host fills all paths', () => {
++  const installed = sliceBetween(types, 'export interface InstalledExtension {', '}')
++  assert.match(installed, /limitedApis\?: LimitedExtensionApi\[\]/)
++  const actionInfo = sliceBetween(types, 'export interface ExtensionActionInfo {', '}')
++  assert.match(actionInfo, /limitedApis\?: LimitedExtensionApi\[\]/)
++  assert.match(types, /import type \{ LimitedExtensionApi \} from '\.\/extensionAction'/)
++  // list() store loop, resolveAction(), loadUnpacked() fallback; the unpacked
++  // list loop passes its disk-manifest value through unpackedLimitedApis.
++  assert.equal((extMain.match(/limitedApis: limitedApisProp\(/g) || []).length, 3)
++  assert.match(extMain, /unpackedLimitedApis = limitedApisProp\(diskManifest\)/)
++  assert.match(extMain, /actionKind: unpackedActionKind,\n\s+limitedApis: unpackedLimitedApis/)
++  const ret = resolveActionBlock.slice(resolveActionBlock.lastIndexOf('    return {'))
++  assert.match(ret, /limitedApis: limitedApisProp\(manifestSource\)/)
++  // Limited APIs never set the run-blocking issue: a limited extension whose
++  // toolbar action can run stays runnable, it only carries an extra note.
++  const issueChain = sliceBetween(resolveActionBlock, 'let issue: string | undefined', 'return {')
++  assert.doesNotMatch(issueChain, /limitedApis/i)
++})
++
++test('menu shows an amber limited badge and inline note instead of hiding the extension', () => {
++  const badgeFn = sliceBetween(menu, 'function rowBadgeFor(', 'const MAX_LIST_HEIGHT')
++  assert.match(badgeFn, /const limitedApis = info\.limitedApis \|\| \[\]/)
++  assert.match(badgeFn, /text: 'limited'/)
++  assert.match(badgeFn, /title: limitedApisNote\(limitedApis\)/)
++  const iOff = badgeFn.indexOf("text: 'off'")
++  const iNotLoaded = badgeFn.indexOf("text: 'not loaded'")
++  const iNoAction = badgeFn.indexOf("text: 'no action'")
++  const iLimited = badgeFn.indexOf("text: 'limited'")
++  // Precedence: off -> not loaded -> no action -> limited.
++  assert.ok(iOff >= 0 && iNotLoaded > iOff && iNoAction > iNotLoaded && iLimited > iNoAction)
++  // Row: flag, gated inline amber note after the icon, list text + full tooltip.
++  assert.match(menu, /data-extension-limited=\{limitedApis\.length \? 'true' : undefined\}/)
++  assert.match(menu, /data-extension-limits-text=\{ext\.id\}/)
++  assert.match(menu, /title=\{limitedNote\}/)
++  assert.match(menu, /Limited in Lenore: \{describeLimitedApis\(limitedApis\)\}/)
++  assert.match(menu, /const showLimits = Boolean\(limitedNote && !actionIssue\)/)
++  assert.match(menu, /\{showLimits && \(/)
++  // Pinned icon: flag + title suffix, so the limited state is visible without
++  // opening the popover. It does not dim the icon (hasTarget is untouched).
++  assert.match(menu, /const limitedSuffix = limitedApis\.length/)
++  assert.match(menu, /limited: \$\{describeLimitedApis\(limitedApis\)\}/)
++  assert.match(menu, /\$\{limitedSuffix\}`\}/)
++  // Limited extensions are not "unavailable": no such word returns.
++  assert.doesNotMatch(menu, /unavailable/i)
++})
+\ No newline at end of file
+diff --git a/src/main/drm.ts b/src/main/drm.ts
+new file mode 100644
+index 0000000..63f2c39
+--- /dev/null
++++ b/src/main/drm.ts
+@@ -0,0 +1,146 @@
++import { components } from 'electron'
++
++/**
++ * Widevine / Chromium component-updater gate.
++ *
++ * Lenore ships DRM playback OFF by default: the Chromium component updater is
++ * a background network service (it fetches the ~23 MB Widevine CDM and can
++ * keep a connection open to Google's update servers), so it only runs when the
++ * user explicitly turns on "DRM playback (Widevine)" in the Privacy panel.
++ *
++ * Electron 45 (castlabs wvcus) starts the component updater when the app
++ * launches; it cannot start an install for the first time later in the same
++ * run. So the setting is applied at startup: when DRM is on Lenore enables the
++ * updater just long enough to download/refresh the CDM, then returns it to
++ * offline mode for the rest of the session. Enabling DRM mid-session persists
++ * the choice and asks for a restart (see getDrmStatus().restartRequired).
++ */
++
++const INSTALL_TIMEOUT_MS = 60000
++
++let desired = false
++let launchEnabled = false
++let restartNeeded = false
++let installStarted = false
++let installing = false
++let ready = false
++let lastError: string | null = null
++
++function setUpdatesEnabled(enabled: boolean): void {
++  try {
++    components.updatesEnabled = enabled
++  } catch (err) {
++    console.warn('[widevine] could not set component updates:', err)
++  }
++}
++
++function cdmVersion(): string | null {
++  try {
++    const status = components.status() as Record<string, { version?: string | null }>
++    const info = status?.[components.WIDEVINE_CDM_ID]
++    return info && typeof info.version === 'string' && info.version ? info.version : null
++  } catch {
++    return null
++  }
++}
++
++function cdmInstalled(): boolean {
++  return ready || cdmVersion() !== null
++}
++
++function startWidevineInstall(): void {
++  if (installStarted || installing) return
++  installStarted = true
++  installing = true
++  try {
++    const wid = components.WIDEVINE_CDM_ID
++    void Promise.race([
++      components.whenReady([wid]),
++      new Promise((_, reject) =>
++        setTimeout(
++          () => reject(new Error(`Widevine CDM install timed out after ${INSTALL_TIMEOUT_MS / 1000}s`)),
++          INSTALL_TIMEOUT_MS
++        )
++      )
++    ])
++      .then(() => {
++        if (!cdmInstalled()) throw new Error('Widevine CDM was not installed')
++        ready = true
++        lastError = null
++        console.log('[widevine] CDM ready')
++      })
++      .catch((err) => {
++        lastError = err instanceof Error ? err.message : String(err)
++        console.warn('[widevine] CDM not installed:', lastError)
++      })
++      .finally(() => {
++        installing = false
++        // Return to offline mode once the CDM is present (or the attempt
++        // settled): nothing polls in the background while the browser sits idle.
++        setUpdatesEnabled(false)
++      })
++  } catch (err) {
++    installing = false
++    installStarted = false
++    lastError = err instanceof Error ? err.message : String(err)
++    console.warn('[widevine] CDM install failed to start:', lastError)
++  }
++}
++
++/**
++ * Apply the DRM playback setting. Called once at app ready (atStartup = true)
++ * and on every setting change from the Privacy panel.
++ */
++export function configureDrm(enabled: boolean, atStartup = false): void {
++  desired = enabled === true
++  if (atStartup) {
++    launchEnabled = desired
++    restartNeeded = false
++    if (!desired) {
++      setUpdatesEnabled(false)
++      return
++    }
++    setUpdatesEnabled(true)
++    // Allow a retry if the previous launch's attempt failed.
++    if (lastError) installStarted = false
++    startWidevineInstall()
++    return
++  }
++  if (!desired) {
++    restartNeeded = false
++    setUpdatesEnabled(false)
++    return
++  }
++  // Toggled on mid-session. If DRM was already registered at launch and the
++  // CDM is installed, playback works now; otherwise the component updater
++  // cannot be started until the next launch. Keep this run offline.
++  if (launchEnabled && cdmInstalled()) {
++    restartNeeded = false
++    setUpdatesEnabled(false)
++    return
++  }
++  restartNeeded = true
++  setUpdatesEnabled(false)
++}
++
++export interface DrmStatus {
++  enabled: boolean
++  installing: boolean
++  ready: boolean
++  restartRequired: boolean
++  version: string | null
++  lastError: string | null
++}
++
++export function getDrmStatus(): DrmStatus {
++  const version = cdmVersion()
++  const isReady = ready || version !== null
++  return {
++    enabled: desired,
++    installing,
++    ready: isReady,
++    restartRequired: desired && (restartNeeded || (!installing && !isReady)),
++    version,
++    lastError
++  }
++}
+

@@ -6,7 +6,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { actionKindOf } from '../src/shared/extensionAction.ts'
+import {
+  actionKindOf,
+  describeLimitedApis,
+  LIMITED_EXTENSION_APIS,
+  limitedApisNote,
+  limitedApisOf,
+  limitedApisProp
+} from '../src/shared/extensionAction.ts'
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
 const extMain = read('../src/main/extensions.ts')
@@ -121,4 +128,105 @@ test('host click routing backs the UI promise: no popup => dispatch onClicked', 
   )
   assert.match(openFn, /if \(action\.actionKind !== 'none'\) \{\n\s+const dispatched = await this\.dispatchExtensionActionClicked\(ses, extensionId, space\.id\)/)
   assert.match(openFn, /if \(dispatched\) return \{ outcome: 'action' \}/)
+})
+// ---------------------------------------------------------------------------
+// Phase 2: "limited" status for extensions whose declared chrome.* APIs Lenore
+// only stubs or does not wire.
+// ---------------------------------------------------------------------------
+
+test('limitedApisOf lists only declared stubbed/unwired APIs, in canonical order', () => {
+  // Permissions order in the manifest does not matter.
+  assert.deepEqual(
+    limitedApisOf({ permissions: ['tabs', 'cookies', 'storage', 'contextMenus'] }),
+    ['cookies', 'contextMenus']
+  )
+  assert.deepEqual(
+    limitedApisOf({ permissions: ['contextMenus', 'cookies', 'notifications'] }),
+    ['cookies', 'contextMenus', 'notifications']
+  )
+  // webRequest is native in Electron and its listeners fire (verified live),
+  // so it must NOT be flagged as limited.
+  assert.ok(!LIMITED_EXTENSION_APIS.includes('webRequest'))
+  assert.deepEqual(
+    limitedApisOf({ permissions: ['webRequest', 'webRequestBlocking', 'declarativeNetRequest'] }),
+    ['declarativeNetRequest']
+  )
+  // Full list, with manifest "commands" counted once at the end.
+  assert.deepEqual(
+    limitedApisOf({
+      permissions: ['topSites', 'sidePanel', 'offscreen', 'identity', 'idle', 'power', 'session', 'alarms', 'webNavigation'],
+      commands: { _execute_action: { suggested_key: { default: 'Alt+Shift+N' } } }
+    }),
+    ['alarms', 'webNavigation', 'identity', 'idle', 'power', 'session', 'topSites', 'sidePanel', 'offscreen', 'commands']
+  )
+  assert.deepEqual(limitedApisOf({ permissions: ['storage', 'tabs', 'scripting'] }), [])
+  assert.deepEqual(limitedApisOf({ permissions: ['cookies'] }), ['cookies'])
+  assert.deepEqual(limitedApisOf({}), [])
+  assert.deepEqual(limitedApisOf({ permissions: 'cookies' }), [])
+  assert.deepEqual(limitedApisOf({ commands: {} }), [])
+  assert.deepEqual(limitedApisOf(null), [])
+  assert.deepEqual(limitedApisOf(undefined), [])
+})
+
+test('describeLimitedApis / limitedApisNote / limitedApisProp produce concise honest text', () => {
+  assert.equal(describeLimitedApis(['cookies', 'contextMenus']), 'cookies, contextMenus')
+  assert.equal(describeLimitedApis([]), '')
+  assert.equal(
+    limitedApisNote(['cookies']),
+    'Limited in Lenore: cookies is stubbed or not wired, so extension features that rely on it will not work. Everything else runs normally.'
+  )
+  assert.equal(
+    limitedApisNote(['cookies', 'contextMenus']),
+    'Limited in Lenore: cookies, contextMenus are stubbed or not wired, so extension features that rely on them will not work. Everything else runs normally.'
+  )
+  assert.equal(limitedApisNote([]), undefined)
+  // Optional-field form omits the field when nothing is limited.
+  assert.equal(limitedApisProp({ permissions: ['storage'] }), undefined)
+  assert.deepEqual(limitedApisProp({ permissions: ['cookies'] }), ['cookies'])
+})
+
+test('InstalledExtension and ExtensionActionInfo carry limitedApis; host fills all paths', () => {
+  const installed = sliceBetween(types, 'export interface InstalledExtension {', '}')
+  assert.match(installed, /limitedApis\?: LimitedExtensionApi\[\]/)
+  const actionInfo = sliceBetween(types, 'export interface ExtensionActionInfo {', '}')
+  assert.match(actionInfo, /limitedApis\?: LimitedExtensionApi\[\]/)
+  assert.match(types, /import type \{ LimitedExtensionApi \} from '\.\/extensionAction'/)
+  // list() store loop, resolveAction(), loadUnpacked() fallback; the unpacked
+  // list loop passes its disk-manifest value through unpackedLimitedApis.
+  assert.equal((extMain.match(/limitedApis: limitedApisProp\(/g) || []).length, 3)
+  assert.match(extMain, /unpackedLimitedApis = limitedApisProp\(diskManifest\)/)
+  assert.match(extMain, /actionKind: unpackedActionKind,\n\s+limitedApis: unpackedLimitedApis/)
+  const ret = resolveActionBlock.slice(resolveActionBlock.lastIndexOf('    return {'))
+  assert.match(ret, /limitedApis: limitedApisProp\(manifestSource\)/)
+  // Limited APIs never set the run-blocking issue: a limited extension whose
+  // toolbar action can run stays runnable, it only carries an extra note.
+  const issueChain = sliceBetween(resolveActionBlock, 'let issue: string | undefined', 'return {')
+  assert.doesNotMatch(issueChain, /limitedApis/i)
+})
+
+test('menu shows an amber limited badge and inline note instead of hiding the extension', () => {
+  const badgeFn = sliceBetween(menu, 'function rowBadgeFor(', 'const MAX_LIST_HEIGHT')
+  assert.match(badgeFn, /const limitedApis = info\.limitedApis \|\| \[\]/)
+  assert.match(badgeFn, /text: 'limited'/)
+  assert.match(badgeFn, /title: limitedApisNote\(limitedApis\)/)
+  const iOff = badgeFn.indexOf("text: 'off'")
+  const iNotLoaded = badgeFn.indexOf("text: 'not loaded'")
+  const iNoAction = badgeFn.indexOf("text: 'no action'")
+  const iLimited = badgeFn.indexOf("text: 'limited'")
+  // Precedence: off -> not loaded -> no action -> limited.
+  assert.ok(iOff >= 0 && iNotLoaded > iOff && iNoAction > iNotLoaded && iLimited > iNoAction)
+  // Row: flag, gated inline amber note after the icon, list text + full tooltip.
+  assert.match(menu, /data-extension-limited=\{limitedApis\.length \? 'true' : undefined\}/)
+  assert.match(menu, /data-extension-limits-text=\{ext\.id\}/)
+  assert.match(menu, /title=\{limitedNote\}/)
+  assert.match(menu, /Limited in Lenore: \{describeLimitedApis\(limitedApis\)\}/)
+  assert.match(menu, /const showLimits = Boolean\(limitedNote && !actionIssue\)/)
+  assert.match(menu, /\{showLimits && \(/)
+  // Pinned icon: flag + title suffix, so the limited state is visible without
+  // opening the popover. It does not dim the icon (hasTarget is untouched).
+  assert.match(menu, /const limitedSuffix = limitedApis\.length/)
+  assert.match(menu, /limited: \$\{describeLimitedApis\(limitedApis\)\}/)
+  assert.match(menu, /\$\{limitedSuffix\}`\}/)
+  // Limited extensions are not "unavailable": no such word returns.
+  assert.doesNotMatch(menu, /unavailable/i)
 })

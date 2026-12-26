@@ -13,3 +13,83 @@ export function actionKindOf(manifest: unknown): ExtensionActionKind {
   if (m.browser_action && typeof m.browser_action === 'object') return 'browser_action'
   return 'none'
 }
+
+/**
+ * Declared permissions / manifest features whose chrome.* API Lenore does not
+ * provide to extension workers:
+ * - namespaces the MV3 service-worker shim replaces with inert stubs (cookies,
+ *   contextMenus, alarms, notifications, webNavigation, declarativeNetRequest,
+ *   identity, idle, power, session, topSites);
+ * - namespaces Electron does not expose in extension workers at all
+ *   (sidePanel, offscreen) and the manifest "commands" shortcuts, which
+ *   Lenore does not wire.
+ * chrome.webRequest is deliberately NOT listed: Electron exposes it natively
+ * and a live probe confirmed its listeners fire for the active Space's
+ * session, so flagging it would be inaccurate.
+ */
+export const LIMITED_EXTENSION_APIS = [
+  'cookies',
+  'contextMenus',
+  'alarms',
+  'notifications',
+  'webNavigation',
+  'declarativeNetRequest',
+  'identity',
+  'idle',
+  'power',
+  'session',
+  'topSites',
+  'sidePanel',
+  'offscreen',
+  'commands'
+] as const
+
+export type LimitedExtensionApi = (typeof LIMITED_EXTENSION_APIS)[number]
+
+/**
+ * Which declared permissions / manifest features fall in LIMITED_EXTENSION_APIS,
+ * in the canonical order above (stable regardless of manifest key order).
+ */
+export function limitedApisOf(manifest: unknown): LimitedExtensionApi[] {
+  const m = manifest && typeof manifest === 'object' ? (manifest as Record<string, unknown>) : {}
+  const permissions = new Set(
+    Array.isArray(m.permissions)
+      ? m.permissions.filter((p): p is string => typeof p === 'string')
+      : []
+  )
+  const hasCommands = Boolean(
+    m.commands && typeof m.commands === 'object' && Object.keys(m.commands as object).length
+  )
+  const out: LimitedExtensionApi[] = []
+  for (const api of LIMITED_EXTENSION_APIS) {
+    if (api === 'commands' ? hasCommands : permissions.has(api)) out.push(api)
+  }
+  return out
+}
+
+/**
+ * Optional-field form of limitedApisOf: undefined when the extension declares
+ * none of the limited APIs, so callers can omit the field entirely.
+ */
+export function limitedApisProp(manifest: unknown): LimitedExtensionApi[] | undefined {
+  const list = limitedApisOf(manifest)
+  return list.length ? list : undefined
+}
+
+/** Concise list for chips/notes, e.g. "cookies, contextMenus". */
+export function describeLimitedApis(list: readonly string[]): string {
+  return list.join(', ')
+}
+
+/**
+ * Tooltip sentence for a row/icon. Explains that only the listed APIs are
+ * affected instead of implying the whole extension is broken.
+ */
+export function limitedApisNote(list: readonly string[]): string | undefined {
+  if (!list.length) return undefined
+  return `Limited in Lenore: ${list.join(', ')} ${
+    list.length === 1 ? 'is' : 'are'
+  } stubbed or not wired, so extension features that rely on ${
+    list.length === 1 ? 'it' : 'them'
+  } will not work. Everything else runs normally.`
+}

@@ -8,7 +8,7 @@ import {
   uninstallExtension
 } from 'electron-chrome-web-store'
 import { getDataDir, storeManager } from './store'
-import { actionKindOf } from '../shared/extensionAction'
+import { actionKindOf, limitedApisProp } from '../shared/extensionAction'
 import type {
   ExtensionActionInfo,
   InstalledExtension,
@@ -278,7 +278,8 @@ class ExtensionManager {
         enabled: !disabled.has(idEntry.name),
         unpacked: false,
         iconUrl: this.readIconDataUrl(extPath, this.resolveIconPath(manifest)),
-        actionKind: actionKindOf(manifest)
+        actionKind: actionKindOf(manifest),
+        limitedApis: limitedApisProp(manifest)
       })
     }
 
@@ -291,6 +292,7 @@ class ExtensionManager {
       let popupPath = rec.popupPath
       let optionsPath = rec.optionsPath
       let unpackedActionKind: InstalledExtension['actionKind']
+      let unpackedLimitedApis: InstalledExtension['limitedApis']
       try {
         const diskManifest = asRecord(
           JSON.parse(readFileSync(join(rec.path, 'manifest.json'), 'utf-8'))
@@ -300,6 +302,7 @@ class ExtensionManager {
         popupPath = this.resolveManifestPath(diskAction.default_popup)
         optionsPath = this.resolveManifestPath(diskOptionsUi.page || diskManifest.options_page)
         unpackedActionKind = actionKindOf(diskManifest)
+        unpackedLimitedApis = limitedApisProp(diskManifest)
       } catch {
         // Folder missing or manifest unreadable: keep the stored paths.
       }
@@ -314,7 +317,8 @@ class ExtensionManager {
         enabled: !disabled.has(rec.id),
         unpacked: true,
         iconUrl: this.readIconFromFolder(rec.path),
-        actionKind: unpackedActionKind
+        actionKind: unpackedActionKind,
+        limitedApis: unpackedLimitedApis
       })
     }
 
@@ -429,6 +433,7 @@ class ExtensionManager {
       optionsUrl,
       actionKind,
       actionTitle,
+      limitedApis: limitedApisProp(manifestSource),
       issue,
       ephemeral: ephemeral || undefined
     }
@@ -751,7 +756,8 @@ class ExtensionManager {
         : undefined,
       enabled: true,
       unpacked: true,
-      actionKind: actionKindOf(loadedManifest)
+      actionKind: actionKindOf(loadedManifest),
+      limitedApis: limitedApisProp(loadedManifest)
     }
   }
 

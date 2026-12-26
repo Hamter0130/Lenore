@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, components, ipcMain, nativeTheme, net, protocol } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, nativeTheme, net, protocol } from 'electron'
 import { release } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -8,6 +8,7 @@ import { applyShieldLaunchSwitches } from './shields'
 import { ASSET_SCHEME, registerAssetProtocol } from './assets'
 import { applyDnsSettings } from './dns'
 import { storeManager } from './store'
+import { configureDrm } from './drm'
 import { IPC_ROLE_POLICIES } from './ipcPolicies'
 import { assertSenderRole, requireSenderRole, resolveSenderRole } from './senderGuard'
 import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigationGuard'
@@ -74,9 +75,11 @@ app.commandLine.appendSwitch(
   ].join(',')
 )
 app.commandLine.appendSwitch('disable-background-networking')
-// The Chromium component updater stays ON: castlabs ECS uses it to install and
-// keep the Widevine CDM current (DRM playback). --disable-component-update
-// would prevent the CDM from ever being installed.
+// The Chromium component updater is gated at runtime by src/main/drm.ts
+// (Privacy panel -> DRM playback, OFF by default): when disabled,
+// components.updatesEnabled = false stops the updater from fetching anything,
+// including the Widevine CDM. When enabled, castlabs ECS downloads/refreshes
+// the CDM on demand and the updater is switched back off once it settles.
 app.commandLine.appendSwitch('disable-domain-reliability')
 app.commandLine.appendSwitch('disable-sync')
 app.commandLine.appendSwitch('disable-breakpad')
@@ -129,22 +132,12 @@ function bootstrapApp(): void {
   let quitting = false
 
   app.whenReady().then(async () => {
-    // Widevine (castlabs ECS): wait a bounded time for the CDM so DRM sites
-    // (e.g. Spotify) can play, but never hold the browser hostage on it - if
-    // the download fails or times out the browser still opens.
-    try {
-      await Promise.race([
-        components.whenReady(),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('CDM timeout')), 20000))
-      ])
-    } catch (e) {
-      console.warn('[widevine]', e)
-    }
-    try {
-      console.log('[widevine] components:', JSON.stringify(components.status()))
-    } catch (e) {
-      console.warn('[widevine] status', e)
-    }
+    // Widevine / component updater gate (Privacy panel -> DRM playback).
+    // Off by default: no component-updater connection or CDM download runs.
+    // Applied before any window exists (Electron 45 starts the component
+    // updater at launch). Never awaited here - enabling DRM must not hold up
+    // the window, and the CDM install continues in the background.
+    configureDrm(storeManager.get().settings.drmPlayback === true, true)
     const bootStore = storeManager.load()
     // Restore the forced website appearance before any window or page view
     // exists, so the first Chromium loads already see the saved preference.

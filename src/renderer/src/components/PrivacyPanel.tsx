@@ -143,6 +143,12 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
   }, [refresh])
 
   useEffect(() => {
+    if (!privacy?.drmInstalling) return
+    const id = window.setInterval(() => void refresh(), 1500)
+    return () => window.clearInterval(id)
+  }, [privacy?.drmInstalling, refresh])
+
+  useEffect(() => {
     const next = shields?.privacy
     if (!next) return
     // Only accept pushed copies that are at least as new as what we hold, so a
@@ -187,6 +193,11 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
 
   const setStripParams = (enabled: boolean): void => {
     window.lenore.updateSettings({ shieldsStripTrackingParams: enabled })
+  }
+
+  const setDrm = (enabled: boolean): void => {
+    window.lenore.updateSettings({ drmPlayback: enabled })
+    window.setTimeout(() => void refresh(), 250)
   }
 
   const applyIsolation = (isolation: 'persistent' | 'ephemeral'): void => {
@@ -430,6 +441,59 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
                     onChange={() => setWebRtc(!privacy.webrtcLeakProtection)}
                     label="WebRTC IP leak protection"
                     testId="webrtc"
+                  />
+                </div>
+              </Section>
+
+              {/* DRM playback */}
+              <Section
+                icon={<Lock className="w-3.5 h-3.5" />}
+                title="DRM playback (Widevine CDM)"
+                hint="Off by default. Protected audio/video such as Spotify needs Google's Widevine CDM, which Chromium fetches through its component updater."
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <p className="text-[10.5px] text-zinc-400 leading-snug" data-privacy-drm-note>
+                      {!privacy.drmPlayback ? (
+                        <>
+                          While off, the component updater is disabled: no CDM download and no
+                          background update connection.
+                        </>
+                      ) : privacy.drmRestartRequired ? (
+                        <>
+                          DRM playback is on. Electron only starts the component updater at launch,
+                          so restart Lenore once to download or register Widevine. After that the
+                          updater returns to offline mode for the session.{' '}
+                          <button
+                            type="button"
+                            data-privacy-drm-relaunch
+                            onClick={() => void window.lenore.relaunchApp()}
+                            className="text-emerald-300 hover:text-emerald-200 underline underline-offset-2"
+                          >
+                            Restart Lenore now
+                          </button>
+                        </>
+                      ) : privacy.drmInstalling && !privacy.drmReady ? (
+                        <>
+                          DRM playback is on. Widevine CDM is downloading or being verified in the
+                          background; the component updater returns to offline mode once it
+                          finishes.
+                        </>
+                      ) : privacy.drmReady ? (
+                        <>
+                          DRM playback is on. Widevine CDM is ready; the component updater stays
+                          offline for the rest of this session.
+                        </>
+                      ) : (
+                        <>DRM playback is on. Restart Lenore to download Widevine CDM.</>
+                      )}
+                    </p>
+                  </div>
+                  <Switch
+                    checked={privacy.drmPlayback}
+                    onChange={() => setDrm(!privacy.drmPlayback)}
+                    label="DRM playback (Widevine)"
+                    testId="drm"
                   />
                 </div>
               </Section>

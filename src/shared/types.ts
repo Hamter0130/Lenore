@@ -783,6 +783,12 @@ export interface BrowserSettings {
   enableUblockOrigin: boolean
   /** Enable native network/telemetry/tracker blocker */
   enableNativeBlocker: boolean
+  /**
+   * Play DRM-protected content (Widevine CDM). Off by default: when off, the
+   * Chromium component updater is disabled (no CDM download, no background
+   * update connection). Turning it on fetches/refreshes the CDM on demand.
+   */
+  drmPlayback?: boolean
   /** Block WebRTC IP leaks & telemetry pings */
   lenorePrivacyHardening: boolean
   /** DNS mode: 'system' (OS resolver, default) or 'secure' (DNS-over-HTTPS only) */
@@ -1084,6 +1090,11 @@ export interface InstalledExtension {
   iconUrl?: string
   /** Which manifest action key exists ('none' = no toolbar action at all) */
   actionKind?: 'action' | 'browser_action' | 'none'
+  /**
+   * Declared permissions whose chrome.* API Lenore only stubs or does not
+   * wire (see LIMITED_EXTENSION_APIS). Omitted when there are none.
+   */
+  limitedApis?: LimitedExtensionApi[]
 }
 
 /** Result of activating an extension's toolbar action in the active Space. */
@@ -1126,6 +1137,11 @@ export interface ExtensionActionInfo {
   /** Localized action.default_title, if any */
   actionTitle?: string
   /**
+   * Declared permissions whose chrome.* API Lenore only stubs or does not
+   * wire, e.g. ['cookies', 'contextMenus']. Omitted when there are none.
+   */
+  limitedApis?: LimitedExtensionApi[]
+  /**
    * Plain-language explanation when the action cannot run in this Space
    * (turned off, not loaded, or declares no action at all). Undefined for an
    * ordinary loaded action, including a no-popup action whose toolbar click
@@ -1148,7 +1164,9 @@ export interface AppInfo {
 
 /** Status vocabulary used by the Privacy panel's Background Services list. */
 import type { DnsMode, DnsProviderId } from './dns'
+import type { LimitedExtensionApi } from './extensionAction'
 export type { DnsMode, DnsProviderId } from './dns'
+export type { LimitedExtensionApi } from './extensionAction'
 
 export type PrivacyServiceStatusLabel = 'Disabled' | 'Local-Only' | 'On-demand' | 'Active'
 
@@ -1216,6 +1234,14 @@ export interface PrivacyPanelState {
   /** App-wide WebRTC IP handling policy */
   webrtcLeakProtection: boolean
   webrtcPolicy: 'default_public_interface_only' | 'default'
+  /** DRM playback (Widevine CDM via component updater); off by default */
+  drmPlayback: boolean
+  /** Widevine CDM is installed and usable */
+  drmReady: boolean
+  /** CDM download/verification is running in the background this session */
+  drmInstalling: boolean
+  /** Enabling DRM needs a restart before the component updater can run */
+  drmRestartRequired: boolean
   /** Whether tracking-parameter stripping is enabled by default */
   stripTrackingParams: boolean
   /** Tracking parameters stripped this session (names only, never full URLs) */

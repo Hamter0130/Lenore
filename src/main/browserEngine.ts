@@ -120,6 +120,7 @@ import {
 } from '../shared/caseFiles'
 import { buildAssetUrl, unwrapAssetUrl } from './assets'
 import { buildPrivacyServices } from './privacy'
+import { configureDrm, getDrmStatus } from './drm'
 import { permissionManager, type SitePermissionAction, type SitePermissionId } from './permissions'
 import { attachPageContextMenu } from './contextMenu'
 import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
@@ -140,6 +141,7 @@ import {
 } from '../shared/fullscreenExitOverlay'
 import { buildCertInterstitialDataUrl } from './certInterstitial'
 import { buildLoadErrorDataUrl } from './loadErrorPage'
+import { isExternalHttpUrl } from '../shared/ublockGate'
 import { normalizeUrlInput } from '../shared/urlInput'
 import { normalizeMemoryBadgeThreshold } from '../shared/memoryFormat'
 import { normalizeGrainIntensity, normalizeTransparency } from '../shared/appearance'
@@ -746,6 +748,8 @@ export class BrowserEngine {
     { listCount: number; lastUpdatedAt: number | null }
   >()
   private ublockUpdating = new Set<string>()
+  /** Per-partition uBlock readiness continuations (avoid duplicate hook work). */
+  private ublockReadyHooks = new Map<string, { ses: Session; cancelled: boolean }>()
   // SEC-01 Phase 2: role-scoped preload entry points. Overlay and popup views
   // never load the full shell bridge (index.js); the main window is the only
   // consumer of that entry point (see src/main/index.ts).
@@ -937,6 +941,7 @@ export class BrowserEngine {
         mini.win.close()
       }
     }
+    this.cancelUblockReadyHook(partition)
     shieldManager.forgetPartition(partition)
     extensionManager.forgetPartition(partition)
     permissionManager.forgetPartition(partition)
@@ -1224,6 +1229,47 @@ export class BrowserEngine {
     }
   }
 
+  /** Runs uBO-dependent hooks once in background; no duplicate work per partition. */
+  private scheduleUblockReadyHook(ses: Session, partition: string): void {
+    if (this.ublockReadyHooks.has(partition)) return
+    const token = { ses, cancelled: false }
+    this.ublockReadyHooks.set(partition, token)
+    void adblockManager
+      .whenUblockReady(partition)
+      .then(async (ready) => {
+        if (token.cancelled) return
+        try {
+          if (session.fromPartition(partition) !== ses) return
+        } catch {
+          return
+        }
+        if (!storeManager.get().settings.enableUblockOrigin) return
+        if (ready && adblockManager.getUblockInfo(partition).loaded) {
+          this.unhookMediaDetection(ses)
+          // Filter-list updates are Local-Only: turn off uBO's automatic updater.
+          await this.enableLocalOnlyUblock(partition)
+        } else {
+          // Fail-closed for external pages; internal pages still work with the
+          // native fallback and the live privacy-header hook.
+          this.ublockStatsCache.delete(partition)
+          this.hookMediaDetection(ses)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.ublockReadyHooks.get(partition) === token) {
+          this.ublockReadyHooks.delete(partition)
+        }
+      })
+  }
+
+  private cancelUblockReadyHook(partition: string): void {
+    const token = this.ublockReadyHooks.get(partition)
+    if (!token) return
+    token.cancelled = true
+    this.ublockReadyHooks.delete(partition)
+  }
+
   private async ensureSpaceSession(space: Space): Promise<Session> {
     const partition = this.ensureEphemeralPartition(space)
     const ses = session.fromPartition(partition)
@@ -1236,6 +1282,7 @@ export class BrowserEngine {
       applySessionUserAgent(ses, this.spaceUserAgents.get(partition) || buildChromeUserAgent())
     )
     const settings = storeManager.get().settings
+    const ublockEnabled = settings.enableUblockOrigin === true
     // No dictionary downloads or spellcheck network traffic on any Space session.
     try {
       ses.setSpellCheckerEnabled(false)
@@ -1246,18 +1293,21 @@ export class BrowserEngine {
     // only proxies requests through an extension's webRequestBlocking hooks
     // while the embedder holds no listener at all (even a passive
     // `onResponseStarted` sniffer). Step the media sniffer aside beforehand.
-    if (settings.enableUblockOrigin) this.unhookMediaDetection(ses)
+    if (ublockEnabled) this.unhookMediaDetection(ses)
     // MV3 shim + worker-bridge subscription must precede configureSession /
     // loadForSession, which load extensions into this session.
     this.registerExtensionServiceWorkerPreload(ses)
     this.extSubscribeWorkerSession?.(ses)
-    const info = await adblockManager.configureSession(ses, partition, {
-      enableUblockOrigin: settings.enableUblockOrigin,
+    // configureSession arms the readiness gate and starts uBlock Origin in the
+    // background; it no longer awaits readyToFilter, so shell startup and
+    // internal pages never wait on the extension. External http(s) loads wait
+    // on the gate before their first document.
+    await adblockManager.configureSession(ses, partition, {
+      enableUblockOrigin: ublockEnabled,
       enableNativeBlocker: settings.enableNativeBlocker
     })
-    if (info.loaded) {
-      // Filter-list updates are Local-Only: turn off uBO's automatic updater.
-      void this.enableLocalOnlyUblock(partition).catch(() => undefined)
+    if (ublockEnabled) {
+      this.scheduleUblockReadyHook(ses, partition)
     } else {
       this.ublockStatsCache.delete(partition)
     }
@@ -1267,8 +1317,9 @@ export class BrowserEngine {
     // unopened (or an interrupted setEnabled) would otherwise never land here.
     await extensionManager.reconcileDisabled(ses)
     this.hookDownloads(ses, partition)
-    if (info.loaded) {
-      // The extension may have finished loading after the pre-emptive step.
+    if (ublockEnabled) {
+      // Keep session.webRequest free while uBlock Origin loads or runs; the
+      // ready continuation re-hooks the sniffer only if the gate failed.
       this.unhookMediaDetection(ses)
     } else {
       this.hookMediaDetection(ses)
@@ -4668,11 +4719,13 @@ export class BrowserEngine {
     })
 
     // Lenore Shields: HTTPS-first navigation upgrade + one-shot http fallback.
+    // External http(s) navigations also wait on the shared uBlock readiness
+    // gate (fail-closed); internal/local URLs bypass it.
     wc.on('will-navigate', (event, navUrl) => {
-      this.maybeUpgradeNavigation(wc, navUrl, event, 'navigate')
+      this.guardExternalNavigation(wc, navUrl, event, 'navigate')
     })
     wc.on('will-redirect', (event, navUrl, _isInPlace, isMainFrame) => {
-      if (isMainFrame) this.maybeUpgradeNavigation(wc, navUrl, event, 'redirect')
+      if (isMainFrame) this.guardExternalNavigation(wc, navUrl, event, 'redirect')
     })
     wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (!isMainFrame) return
@@ -4920,6 +4973,97 @@ export class BrowserEngine {
   }
 
   /**
+   * Fail-closed readiness check for external http(s) page loads. Internal /
+   * local URLs bypass it completely; once uBlock Origin is ready the gate is
+   * a single synchronous Map lookup.
+   */
+  private async waitForExternalUblock(partition: string, url: string): Promise<boolean> {
+    if (!isExternalHttpUrl(url)) return true
+    if (!partition) return false
+    if (adblockManager.isUblockReadyForNavigation(partition)) return true
+    return adblockManager.whenUblockReady(partition)
+  }
+
+  /** Small local blocked page for overlay surfaces (peek / mini / popups). */
+  private showBlockedLocalPage(wc: WebContents, url: string): void {
+    if (wc.isDestroyed()) return
+    const host =
+      this.hostOfUrl(url) || url.replace(/^https?:\/\//i, '').split('/')[0] || url
+    const dataUrl = buildLoadErrorDataUrl({
+      host,
+      url,
+      errorCode: 'ERR_BLOCKED_BY_CLIENT',
+      blocked: true
+    })
+    void wc.loadURL(dataUrl).catch(() => {
+      // view closed or navigated meanwhile
+    })
+  }
+
+  /** Loads a non-tab page (peek / mini / popup) through the same gate. */
+  private loadPageWhenReady(
+    wc: WebContents,
+    partition: string,
+    url: string,
+    onBlocked?: () => void
+  ): void {
+    void this.waitForExternalUblock(partition, url).then((ready) => {
+      if (wc.isDestroyed()) return
+      if (!ready) {
+        onBlocked?.()
+        this.showBlockedLocalPage(wc, url)
+        return
+      }
+      return wc.loadURL(url).catch(() => {
+        // aborted navigation / view closed
+      })
+    })
+  }
+
+  /**
+   * Gate for user/link navigations and redirects: internal/local URLs proceed
+   * straight to the HTTPS upgrade path, while external http(s) URLs falling
+   * before uBlock readiness are deferred and then reloaded through loadTabUrl
+   * (which re-runs the pre-load script-policy sync) or fail closed.
+   */
+  private guardExternalNavigation(
+    wc: Electron.WebContents,
+    navUrl: string,
+    event: { preventDefault: () => void },
+    source: 'navigate' | 'redirect'
+  ): void {
+    if (!isExternalHttpUrl(navUrl)) {
+      this.maybeUpgradeNavigation(wc, navUrl, event, source)
+      return
+    }
+    const meta = shieldManager.getMeta(wc.id)
+    if (!meta) {
+      event.preventDefault()
+      this.showBlockedLocalPage(wc, navUrl)
+      return
+    }
+    if (adblockManager.isUblockReadyForNavigation(meta.partition)) {
+      this.maybeUpgradeNavigation(wc, navUrl, event, source)
+      return
+    }
+    event.preventDefault()
+    void adblockManager.whenUblockReady(meta.partition).then((ready) => {
+      if (wc.isDestroyed()) return
+      if (!ready) {
+        this.showLoadErrorInterstitial(
+          meta.tabId,
+          wc,
+          navUrl,
+          -20,
+          'ERR_BLOCKED_BY_CLIENT'
+        )
+        return
+      }
+      void this.loadTabUrl(wc, navUrl).catch(() => undefined)
+    })
+  }
+
+  /**
    * Loads a URL into a tab: strips known tracking parameters, then upgrades
    * the initial http:// navigation when Shields allow it.
    */
@@ -4939,6 +5083,23 @@ export class BrowserEngine {
       this.httpsFallback.set(wc.id, { httpUrl: prepared.httpUrl, httpsUrl: prepared.url })
     }
     if (prepared.url !== rawUrl) shieldManager.setTopUrl(wc.id, prepared.url)
+    // Fail closed before the first external document if uBlock Origin is not
+    // ready (pending, timed out, failed or rejected). Internal/local pages
+    // skip this check and render immediately.
+    if (!(await this.waitForExternalUblock(meta.partition, prepared.url))) {
+      if (!wc.isDestroyed()) {
+        this.httpsFallback.delete(wc.id)
+        this.showLoadErrorInterstitial(
+          meta.tabId,
+          wc,
+          prepared.url,
+          -20,
+          'ERR_BLOCKED_BY_CLIENT'
+        )
+      }
+      return
+    }
+    if (wc.isDestroyed()) return
     // Programmatic loads (new tab, address bar, restore, interstitial retry)
     // push trust + the no-scripting switch for the destination BEFORE the
     // first byte is requested. Without this the site's first document runs
@@ -7667,6 +7828,7 @@ export class BrowserEngine {
     // uBlock Origin from it, and remove its on-disk folder (persisted part).
     for (const partition of partitions) {
       const ses = session.fromPartition(partition)
+      this.cancelUblockReadyHook(partition)
       shieldManager.forgetPartition(partition)
       extensionManager.forgetPartition(partition)
       permissionManager.forgetPartition(partition)
@@ -7713,6 +7875,7 @@ export class BrowserEngine {
         if (entry.partition === partition) this.hibernateTab(entry.tabId)
       }
       const ses = session.fromPartition(partition)
+      this.cancelUblockReadyHook(partition)
       shieldManager.forgetPartition(partition)
       extensionManager.forgetPartition(partition)
       permissionManager.forgetPartition(partition)
@@ -8233,7 +8396,7 @@ export class BrowserEngine {
       }
       const next = this.prepareMainFrameUrl(nextUrl, partition)
       if (next.strippedParams.length > 0) shieldManager.noteStrippedParams(wc.id, next.strippedParams)
-      void wc.loadURL(next.url)
+      this.loadPageWhenReady(wc, partition, next.url)
       return { action: 'deny' }
     })
     wc.on('did-create-window', (child, details) => {
@@ -8250,7 +8413,11 @@ export class BrowserEngine {
 
     this.syncVisibleViews()
     this.broadcastSnapshot()
-    void wc.loadURL(prepared.url).catch(() => {})
+    this.loadPageWhenReady(wc, partition, prepared.url, () => {
+      if (this.peekView !== peek) return
+      this.peekState.isLoading = false
+      this.broadcastSnapshot()
+    })
   }
 
   closePeek(broadcast = true): void {
@@ -8457,7 +8624,10 @@ export class BrowserEngine {
 
     win.contentView.addChildView(view)
     layoutView()
-    void wc.loadURL(prepared.url).catch(() => {})
+    this.loadPageWhenReady(wc, entry.partition, prepared.url, () => {
+      state.isLoading = false
+      emitLenoreMiniState()
+    })
     emitLenoreMiniState()
     return id
   }
@@ -8500,7 +8670,7 @@ export class BrowserEngine {
       if (next.strippedParams.length > 0 && !wc.isDestroyed()) {
         shieldManager.noteStrippedParams(wc.id, next.strippedParams)
       }
-      void wc.loadURL(next.url)
+      this.loadPageWhenReady(wc, entry.partition, next.url)
     }
   }
 
@@ -8841,11 +9011,13 @@ export class BrowserEngine {
       registerSenderRole(capWin.webContents, 'page')
       shieldManager.registerWebContents(capWin.webContents.id, `easel:${easelId}`, partition, normalized)
       try {
-        await capWin.loadURL(normalized)
-        await new Promise((r) => setTimeout(r, 900))
-        capturedTitle = capWin.webContents.getTitle() || normalized
-        const img = await capWin.webContents.capturePage()
-        dataUrl = `data:image/jpeg;base64,${img.toJPEG(82).toString('base64')}`
+        if (await this.waitForExternalUblock(partition, normalized)) {
+          await capWin.loadURL(normalized)
+          await new Promise((r) => setTimeout(r, 900))
+          capturedTitle = capWin.webContents.getTitle() || normalized
+          const img = await capWin.webContents.capturePage()
+          dataUrl = `data:image/jpeg;base64,${img.toJPEG(82).toString('base64')}`
+        }
       } catch (err) {
         console.warn('[Easel Capture] Failed:', err)
       } finally {
@@ -10437,6 +10609,7 @@ export class BrowserEngine {
     const info = adblockManager.getUblockInfo(partition)
     const uboStats = this.ublockStatsCache.get(partition)
     const webrtcOn = settings.webrtcLeakProtection !== false
+    const drm = getDrmStatus()
     const appliedDns = getAppliedDns()
     const requestedDnsMode = normalizeDnsMode(settings.dnsMode)
     const dnsState: PrivacyPanelState['dns'] = appliedDns
@@ -10476,6 +10649,10 @@ export class BrowserEngine {
       fingerprintDefault: shieldManager.isFingerprintDefaultOn(),
       webrtcLeakProtection: webrtcOn,
       webrtcPolicy: webrtcOn ? 'default_public_interface_only' : 'default',
+      drmPlayback: settings.drmPlayback === true,
+      drmReady: drm.ready,
+      drmInstalling: drm.installing,
+      drmRestartRequired: drm.restartRequired,
       stripTrackingParams:
         settings.shieldsEnabled !== false && settings.shieldsStripTrackingParams !== false,
       strippedParams: { total: summary.strippedTotal, names: summary.strippedNames },
@@ -12238,6 +12415,14 @@ export class BrowserEngine {
     if (patch.websiteTheme !== undefined) {
       this.setWebsiteTheme(patch.websiteTheme)
     }
+    if (patch.drmPlayback !== undefined) {
+      // Widevine / component updater gate: turning it off stops the component
+      // updater immediately; turning it on either works now (registered at
+      // launch with CDM installed) or persists the choice and asks for a
+      // restart, because Electron 45 only starts the updater at launch.
+      configureDrm(patch.drmPlayback === true)
+      this.broadcastSnapshot()
+    }
     const adblockChanged =
       patch.enableNativeBlocker !== undefined || patch.enableUblockOrigin !== undefined
     if (adblockChanged) {
@@ -12250,6 +12435,7 @@ export class BrowserEngine {
         }
         const partition = this.partitionForSpace(space)
         const ses = session.fromPartition(partition)
+        this.cancelUblockReadyHook(partition)
         // Let go of session.webRequest before (re)loading uBlock Origin.
         if (settings.enableUblockOrigin) this.unhookMediaDetection(ses)
         return adblockManager
@@ -12261,7 +12447,12 @@ export class BrowserEngine {
             // uBlock was reloaded/unloaded: drop the stale bridge page, then
             // re-sync every awake tab once all sessions finished reconfiguring.
             shieldManager.dropUblockBridge(partition)
-            if (adblockManager.getUblockInfo(partition).loaded) {
+            // Reconfiguration starts uBO without awaiting it; wait on the shared
+            // gate before deciding whether uBO can own the network hooks.
+            const ready = settings.enableUblockOrigin
+              ? await adblockManager.whenUblockReady(partition)
+              : false
+            if (ready && adblockManager.getUblockInfo(partition).loaded) {
               // uBO needs session.webRequest to itself: the passive media
               // sniffer must stay detached while the extension is active.
               this.unhookMediaDetection(ses)
