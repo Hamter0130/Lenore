@@ -1,12 +1,106 @@
+/* Bundled Cozy Notebook faces for the opt-in journal skin (SIL OFL, same
+   local woff2 files the shell uses; allowed by font-src 'self'). */
+@font-face {
+  font-family: 'Caveat';
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('./assets/fonts/caveat-latin-var.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Nunito';
+  font-style: normal;
+  font-weight: 200 1000;
+  font-display: swap;
+  src: url('./assets/fonts/nunito-latin-var.woff2') format('woff2');
+}
+
 :root {
   color-scheme: dark;
-  --auth-bg: #14141c;
-  --auth-surface: #1c1c27;
-  --auth-border: rgba(255, 255, 255, 0.12);
-  --auth-text: #f2f2f7;
-  --auth-muted: #a9a9b8;
-  --auth-accent: #8b7cf6;
-  --auth-danger: #ff8a8a;
+  /* Default Lenore chrome: dark accent-tinted panel, compact rounded controls
+     and a quiet monochrome primary action (mirrors the shell's sheets). */
+  --auth-bg: #15161f;
+  --auth-bg-1: #1e202a;
+  --auth-bg-2: #14161e;
+  --auth-surface: rgba(0, 0, 0, 0.22);
+  --auth-surface-focus: rgba(0, 0, 0, 0.3);
+  --auth-border: rgba(255, 255, 255, 0.1);
+  --auth-border-strong: rgba(255, 255, 255, 0.16);
+  --auth-text: #f4f4f5;
+  --auth-muted: rgba(244, 244, 245, 0.52);
+  --auth-text-soft: rgba(244, 244, 245, 0.76);
+  --auth-accent: rgba(255, 255, 255, 0.34);
+  --auth-ring: rgba(255, 255, 255, 0.12);
+  --auth-danger: #ff9a9a;
+  --auth-danger-border: rgba(255, 138, 138, 0.45);
+  --auth-danger-bg: rgba(255, 138, 138, 0.08);
+  --auth-danger-text: #ffd2d2;
+  --auth-note-bg: rgba(255, 255, 255, 0.05);
+  --auth-note-border: rgba(255, 255, 255, 0.08);
+  --auth-note-text: rgba(244, 244, 245, 0.74);
+  --auth-hover: rgba(255, 255, 255, 0.08);
+  --auth-btn-bg: rgba(255, 255, 255, 0.055);
+  --auth-btn-bg-hover: rgba(255, 255, 255, 0.11);
+  --auth-primary-bg: rgba(255, 255, 255, 0.16);
+  --auth-primary-bg-hover: rgba(255, 255, 255, 0.24);
+  --auth-primary-border: rgba(255, 255, 255, 0.2);
+  --auth-primary-text: #ffffff;
+  --auth-scroll-thumb: rgba(255, 255, 255, 0.16);
+  --auth-font: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --auth-title-font: var(--auth-font);
+  --auth-title-size: 20px;
+  --auth-title-weight: 650;
+  --auth-title-spacing: -0.01em;
+  --auth-titlebar-font: var(--auth-font);
+  --auth-titlebar-size: 12px;
+  --auth-titlebar-weight: 600;
+  --auth-titlebar-spacing: 0.04em;
+  --auth-titlebar-transform: uppercase;
+  --auth-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+:root[data-ui-skin='journal'] {
+  color-scheme: light;
+  /* Cozy Notebook paper + espresso ink (journal sheet tokens). */
+  --auth-bg: #f6e6c4;
+  --auth-bg-1: #fbf0d6;
+  --auth-bg-2: #f6e6c4;
+  --auth-surface: rgba(255, 255, 255, 0.55);
+  --auth-surface-focus: rgba(255, 255, 255, 0.78);
+  --auth-border: rgba(42, 24, 13, 0.4);
+  --auth-border-strong: rgba(42, 24, 13, 0.55);
+  --auth-text: #2a180d;
+  --auth-muted: #64452e;
+  --auth-text-soft: #452b1a;
+  --auth-accent: #a1661a;
+  --auth-ring: rgba(161, 102, 26, 0.22);
+  --auth-danger: #a23d4b;
+  --auth-danger-border: rgba(160, 60, 40, 0.45);
+  --auth-danger-bg: rgba(180, 70, 45, 0.1);
+  --auth-danger-text: #6b2416;
+  --auth-note-bg: rgba(161, 102, 26, 0.1);
+  --auth-note-border: rgba(42, 24, 13, 0.16);
+  --auth-note-text: #452b1a;
+  --auth-hover: rgba(138, 90, 43, 0.14);
+  --auth-btn-bg: rgba(255, 255, 255, 0.55);
+  --auth-btn-bg-hover: #f5d68a;
+  --auth-primary-bg: #a1661a;
+  --auth-primary-bg-hover: #7a4f24;
+  --auth-primary-border: rgba(122, 79, 36, 0.8);
+  --auth-primary-text: #fdf6e6;
+  --auth-scroll-thumb: rgba(42, 24, 13, 0.26);
+  --auth-font: 'Nunito', 'Segoe UI', system-ui, sans-serif;
+  --auth-title-font: 'Caveat', 'Segoe Print', 'Bradley Hand', cursive;
+  --auth-title-size: 27px;
+  --auth-title-weight: 600;
+  --auth-title-spacing: 0;
+  --auth-titlebar-font: 'Caveat', 'Segoe Print', 'Bradley Hand', cursive;
+  --auth-titlebar-size: 21px;
+  --auth-titlebar-weight: 600;
+  --auth-titlebar-spacing: 0;
+  --auth-titlebar-transform: none;
+  --auth-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
 }
 
 * {
@@ -19,8 +113,8 @@ body {
   height: 100%;
   background: var(--auth-bg);
   color: var(--auth-text);
-  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
-  font-size: 14px;
+  font-family: var(--auth-font);
+  font-size: 13px;
   overflow: hidden;
   user-select: none;
 }
@@ -35,7 +129,8 @@ body {
   height: 100%;
   border: 1px solid var(--auth-border);
   border-radius: 12px;
-  background: var(--auth-bg);
+  background: linear-gradient(180deg, var(--auth-bg-1), var(--auth-bg-2));
+  box-shadow: var(--auth-shadow);
   overflow: hidden;
 }
 
@@ -50,66 +145,121 @@ body {
 }
 
 .titlebar-title {
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  font-family: var(--auth-titlebar-font);
+  font-size: var(--auth-titlebar-size);
+  font-weight: var(--auth-titlebar-weight);
+  letter-spacing: var(--auth-titlebar-spacing);
+  text-transform: var(--auth-titlebar-transform);
   color: var(--auth-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:root[data-ui-skin='journal'] .titlebar-title {
+  color: var(--auth-text-soft);
+  line-height: 1;
 }
 
 .titlebar-close {
   -webkit-app-region: no-drag;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
   width: 28px;
   height: 28px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--auth-muted);
-  font-size: 18px;
+  font-family: var(--auth-font);
+  font-size: 17px;
   line-height: 1;
   cursor: pointer;
 }
 
 .titlebar-close:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--auth-hover);
   color: var(--auth-text);
+}
+
+.titlebar-close:focus-visible {
+  outline: 2px solid var(--auth-accent);
+  outline-offset: 1px;
 }
 
 .auth-body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 8px 22px 22px;
-  overflow-y: auto;
   flex: 1 1 auto;
+  min-height: 0;
+  /* 18px sides keep subtitles/notes on the same line count at every display
+     scale so the per-mode window heights in vaultAuthWindow.ts always fit. */
+  padding: 4px 18px 18px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--auth-scroll-thumb) transparent;
+}
+
+.auth-body::-webkit-scrollbar {
+  width: 8px;
+  background: transparent;
+}
+
+.auth-body::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background: var(--auth-scroll-thumb);
+  background-clip: padding-box;
+}
+
+/* Main sizes the window per mode so this column fills it from the top; the
+   only spare height is the reserved second error line. */
+.auth-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .auth-title {
   margin: 0;
-  font-size: 20px;
-  font-weight: 650;
+  font-family: var(--auth-title-font);
+  font-size: var(--auth-title-size);
+  font-weight: var(--auth-title-weight);
+  line-height: 1.25;
+  letter-spacing: var(--auth-title-spacing);
+  color: var(--auth-text);
+}
+
+:root[data-ui-skin='journal'] .auth-title {
+  line-height: 1.1;
 }
 
 .auth-subtitle {
-  margin: 0 0 6px;
+  margin: 0 0 4px;
+  font-size: 12.5px;
+  line-height: 1.5;
   color: var(--auth-muted);
-  line-height: 1.45;
   user-select: text;
 }
 
 .auth-note {
   margin: 0;
   padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(139, 124, 246, 0.12);
-  color: #cfc8ff;
-  font-size: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--auth-note-border);
+  background: var(--auth-note-bg);
+  color: var(--auth-note-text);
+  font-size: 11.5px;
+  line-height: 1.5;
+  user-select: text;
 }
 
 .auth-form {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 11px;
 }
 
 .field-wrap {
@@ -119,7 +269,8 @@ body {
 }
 
 .field-label {
-  font-size: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--auth-muted);
 }
 
@@ -128,21 +279,35 @@ body {
   height: 36px;
   padding: 0 10px;
   border: 1px solid var(--auth-border);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--auth-surface);
   color: var(--auth-text);
   font: inherit;
+  font-size: 13.5px;
   outline: none;
   user-select: text;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.field::placeholder {
+  color: var(--auth-muted);
+  opacity: 0.72;
+}
+
+.field:hover:not(:disabled) {
+  border-color: var(--auth-border-strong);
 }
 
 .field:focus {
   border-color: var(--auth-accent);
-  box-shadow: 0 0 0 3px rgba(139, 124, 246, 0.22);
+  background: var(--auth-surface-focus);
+  box-shadow: 0 0 0 3px var(--auth-ring);
 }
 
 .field:disabled {
-  opacity: 0.6;
+  opacity: 0.55;
 }
 
 .pick-row {
@@ -153,55 +318,82 @@ body {
 }
 
 .pick-name {
+  min-width: 0;
   color: var(--auth-muted);
-  font-size: 12px;
+  font-size: 11.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.pick-row .btn-secondary {
+  flex: 0 0 auto;
+}
+
 .auth-actions {
   display: flex;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 4px;
 }
 
 .btn-primary,
 .btn-secondary {
-  height: 36px;
+  height: 34px;
   padding: 0 14px;
-  border-radius: 8px;
+  border-radius: 9px;
   font: inherit;
+  font-size: 12.5px;
   font-weight: 600;
+  line-height: 1;
   cursor: pointer;
   -webkit-app-region: no-drag;
+  white-space: nowrap;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
 }
 
 .btn-primary {
   flex: 1 1 auto;
-  border: 0;
-  background: var(--auth-accent);
-  color: #ffffff;
+  border: 1px solid var(--auth-primary-border);
+  background: var(--auth-primary-bg);
+  color: var(--auth-primary-text);
 }
 
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(1.08);
+  background: var(--auth-primary-bg-hover);
 }
 
 .btn-secondary {
+  flex: 0 0 auto;
   border: 1px solid var(--auth-border);
-  background: transparent;
+  background: var(--auth-btn-bg);
   color: var(--auth-text);
 }
 
 .btn-secondary:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--auth-btn-bg-hover);
+}
+
+:root[data-ui-skin='journal'] .btn-secondary:hover:not(:disabled) {
+  border-color: rgba(138, 90, 43, 0.5);
+}
+
+.btn-primary:focus-visible,
+.btn-secondary:focus-visible {
+  outline: 2px solid var(--auth-accent);
+  outline-offset: 2px;
 }
 
 .btn-primary:disabled,
 .btn-secondary:disabled {
   opacity: 0.55;
   cursor: default;
+}
+
+:root[data-ui-skin='journal'] .btn-primary {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26);
 }
 
 .is-busy .auth-form {
@@ -213,9 +405,9 @@ body {
   flex-direction: column;
   gap: 6px;
   padding: 10px;
-  border: 1px solid rgba(255, 138, 138, 0.45);
-  border-radius: 8px;
-  background: rgba(255, 138, 138, 0.08);
+  border: 1px solid var(--auth-danger-border);
+  border-radius: 9px;
+  background: var(--auth-danger-bg);
 }
 
 .auth-confirm[hidden] {
@@ -224,21 +416,22 @@ body {
 
 .auth-confirm-text {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
-  color: #ffd2d2;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--auth-danger-text);
   user-select: text;
 }
 
 .auth-confirm .auth-actions {
   margin-top: 2px;
+  flex-wrap: wrap;
 }
 
 .auth-message {
-  margin: 2px 0 0;
-  min-height: 18px;
-  font-size: 12px;
-  line-height: 1.4;
+  margin: 0;
+  min-height: 17px;
+  font-size: 11.5px;
+  line-height: 1.45;
   color: var(--auth-muted);
   user-select: text;
 }

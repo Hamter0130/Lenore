@@ -332,7 +332,10 @@ export function overlaySizeForState(
     case 'locked':
       return { width: 320, height: 132 }
     case 'prompt':
-      return { width: 348, height: 190 }
+      // 2px border + 10px top/bottom padding + tallest skin content (journal
+      // 59px meta + 5px gap + 30px actions = 94px); shorter default content
+      // is vertically centred so top and bottom padding stay balanced.
+      return { width: 348, height: 116 }
     case 'notice':
       return { width: 320, height: 68 }
     case 'hidden':

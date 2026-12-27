@@ -20,6 +20,11 @@ import {
  * swallowed by the overlay and never produce an intent. Main enforces the
  * same guard with its own clock, so the page cannot shorten it.
  */
+// Presentational skin passed by main (?skin=journal); default chrome otherwise.
+if (new URLSearchParams(window.location.search).get('skin') === 'journal') {
+  document.documentElement.dataset.uiSkin = 'journal'
+}
+
 const root = document.getElementById('vault-overlay-root')
 if (!root) throw new Error('overlay root missing')
 
@@ -73,10 +78,16 @@ function makeCard(className = 'card'): HTMLDivElement {
   return el('div', className)
 }
 
+function makeCardHead(host: string): HTMLDivElement {
+  const head = el('div', 'card-head')
+  head.appendChild(el('div', 'heading', 'Lenore Passwords'))
+  head.appendChild(el('div', 'host', host))
+  return head
+}
+
 function renderSuggestions(state: Extract<VaultOverlayState, { mode: 'suggestions' }>): void {
   const card = makeCard()
-  card.appendChild(el('div', 'heading', 'Lenore Passwords'))
-  card.appendChild(el('div', 'host', state.host))
+  card.appendChild(makeCardHead(state.host))
   const list = el('div', 'list')
   for (const item of state.items) {
     const row = el('button', 'row')
@@ -95,8 +106,7 @@ function renderSuggestions(state: Extract<VaultOverlayState, { mode: 'suggestion
 
 function renderLocked(state: Extract<VaultOverlayState, { mode: 'locked' }>): void {
   const card = makeCard()
-  card.appendChild(el('div', 'heading', 'Lenore Passwords'))
-  card.appendChild(el('div', 'host', state.host))
+  card.appendChild(makeCardHead(state.host))
   card.appendChild(el('div', 'body-text', 'Unlock Lenore Passwords to fill saved logins.'))
   const actions = el('div', 'actions')
   const unlock = el('button', 'btn primary', 'Unlock')
@@ -127,6 +137,7 @@ function renderPrompt(state: Extract<VaultOverlayState, { mode: 'prompt' }>): vo
   const actions = el('div', 'actions')
   const addButton = (label: string, choice: string, primary = false): void => {
     const btn = el('button', primary ? 'btn primary' : 'btn', label)
+    if (choice === 'never') btn.classList.add('subtle')
     btn.type = 'button'
     btn.addEventListener('click', () => {
       sendIntent({ type: 'prompt-response', promptId: state.promptId, choice })

@@ -7,6 +7,34 @@ import {
   type VaultAuthMode,
   type VaultAuthStatus
 } from '../shared/vaultAuth'
+import type { UiSkin } from '../shared/uiSkin'
+
+/**
+ * Fixed per-mode window heights (DIP), measured from the rendered content in
+ * both skins. Each value fits one line of every mode plus the space for a
+ * two-line error message in `.auth-message`, so short modes no longer sit in
+ * a tall empty dialog and long errors never scroll or clip.
+ */
+const AUTH_WINDOW_HEIGHTS: Record<UiSkin, Record<VaultAuthMode, number>> = {
+  default: {
+    create: 352,
+    unlock: 284,
+    change: 482,
+    restore: 346,
+    import: 410
+  },
+  journal: {
+    create: 356,
+    unlock: 288,
+    change: 486,
+    restore: 350,
+    import: 432
+  }
+}
+
+export function authWindowHeight(mode: VaultAuthMode, skin: UiSkin): number {
+  return AUTH_WINDOW_HEIGHTS[skin][mode]
+}
 
 export interface VaultOpenResult {
   ok: boolean
@@ -44,6 +72,8 @@ export function createVaultAuthController(deps: {
   devRendererUrl?: string
   /** Non-secret vault presence for `vault-auth:status`. */
   getVaultPresence?: () => Promise<{ hasPrimary: boolean; hasBackup: boolean }>
+  /** Current presentational UI skin, so the auth window matches the shell. */
+  getSkin?: () => UiSkin
   /** Called when the auth window is closed (cancel, Escape, X or programmatic). */
   onClosed?: () => void
 }): VaultAuthController {
@@ -76,18 +106,19 @@ export function createVaultAuthController(deps: {
     if (!parent || parent.isDestroyed()) return { ok: false, error: 'unavailable' }
 
     const requestedMode = modeInput
+    const skin: UiSkin = deps.getSkin ? deps.getSkin() : 'default'
     const created = new BrowserWindow({
       parent,
       modal: true,
       width: 420,
-      height: 540,
+      height: authWindowHeight(requestedMode, skin),
       resizable: false,
       minimizable: false,
       maximizable: false,
       fullscreenable: false,
       frame: false,
       show: false,
-      backgroundColor: '#14141c',
+      backgroundColor: skin === 'journal' ? '#f6e6c4' : '#15161f',
       title: 'Lenore Passwords',
       icon: getAppIcon(),
       webPreferences: {
@@ -128,11 +159,15 @@ export function createVaultAuthController(deps: {
     if (deps.devRendererUrl) {
       const base = deps.devRendererUrl.replace(/\/+$/, '')
       void created
-        .loadURL(`${base}/vault-auth.html?mode=${encodeURIComponent(requestedMode)}`)
+        .loadURL(
+          `${base}/vault-auth.html?mode=${encodeURIComponent(requestedMode)}&skin=${skin}`
+        )
         .catch(() => {})
     } else {
       void created
-        .loadFile(deps.authHtmlPath, { query: { mode: requestedMode } })
+        .loadFile(deps.authHtmlPath, {
+          query: { mode: requestedMode, skin: skin === 'journal' ? 'journal' : 'default' }
+        })
         .catch(() => {})
     }
 

@@ -17,6 +17,11 @@ import { messageForVaultAuthError } from './vaultErrors'
  *  - nothing is persisted in web storage or indexed database APIs.
  */
 
+// Presentational skin passed by main (?skin=journal); default chrome otherwise.
+if (new URLSearchParams(window.location.search).get('skin') === 'journal') {
+  document.documentElement.dataset.uiSkin = 'journal'
+}
+
 const MODES: readonly VaultAuthMode[] = ['create', 'unlock', 'change', 'restore', 'import']
 
 const MODE_COPY: Record<VaultAuthMode, { title: string; subtitle: string; submit: string }> = {
@@ -236,6 +241,11 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
   body.appendChild(form)
   body.appendChild(confirmBox)
   body.appendChild(message)
+  // Inner column lets short modes sit vertically centred in the fixed-size
+  // dialog while tall modes (change password) still scroll from the top.
+  const inner = el('div', 'auth-inner')
+  inner.append(...Array.from(body.childNodes))
+  body.appendChild(inner)
   shell.appendChild(body)
   root.appendChild(shell)
 

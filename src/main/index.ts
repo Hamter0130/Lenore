@@ -41,6 +41,7 @@ import { WALLPAPER_SCHEME, resolveWallpaperPath } from './wallpaper'
 import { normalizeWebsiteTheme, websiteThemeToSource } from './websiteTheme'
 import type { BrowserSettings, GlassPreviewVars, MediaToolName, ShieldSiteRule } from '../shared/types'
 import { scopeSettingsPatch } from '../shared/settingsScope'
+import { resolveUiSkin } from '../shared/uiSkin'
 import {
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
@@ -289,12 +290,14 @@ function bootstrapApp(): void {
         return result.filePath
       }
     })
+    const currentUiSkin = () => resolveUiSkin(storeManager.get().settings)
     // Dedicated password-manager auth window controller.
     vaultAuth = createVaultAuthController({
       getParentWindow: () => mainWindow,
       preloadPath: join(__dirname, '../preload/vaultAuthPreload.js'),
       authHtmlPath: join(__dirname, '../renderer/vault-auth.html'),
       devRendererUrl: process.env['ELECTRON_RENDERER_URL'],
+      getSkin: currentUiSkin,
       getVaultPresence: () =>
         vaultManager
           ? vaultManager.getPresence()
@@ -312,7 +315,8 @@ function bootstrapApp(): void {
       getParentWindow: () => mainWindow,
       preloadPath: join(__dirname, '../preload/vaultOverlayPreload.js'),
       overlayHtmlPath: join(__dirname, '../renderer/vault-overlay.html'),
-      devRendererUrl: process.env['ELECTRON_RENDERER_URL']
+      devRendererUrl: process.env['ELECTRON_RENDERER_URL'],
+      getSkin: currentUiSkin
     })
     autofillController = createAutofillController({
       engine: {
@@ -1124,6 +1128,9 @@ function registerIpc(eng: BrowserEngine): void {
       warnSettingsScope(role, ['vaultNeverSaveOrigins'])
     }
     if (Object.keys(scoped).length > 0) eng.updateSettings(scoped)
+    // Purely presentational: the autofill overlay window mirrors the shell's
+    // UI skin (default / journal) and reloads its document when it changes.
+    if ('experimentalJournalUi' in scoped) vaultOverlay?.refreshSkin()
   })
 
   // Theme Engine → forced Light / Dark for websites.

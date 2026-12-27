@@ -12064,6 +12064,7 @@ select.lenore-field option {
 
 .pw-field > .lenore-field {
   width: 100%;
+  text-overflow: ellipsis;
 }
 
 .pw-grid-2 {
@@ -12172,6 +12173,29 @@ select.lenore-field option {
 
 [data-ui-skin='journal'] .pw-row:hover {
   background: var(--jn-ochre-soft);
+}
+
+[data-ui-skin='journal'] .pw-never {
+  border-color: var(--jn-outline-soft);
+  background: rgba(255, 253, 246, 0.5);
+}
+
+[data-ui-skin='journal'] .pw-never .lenore-label {
+  color: var(--jn-ink-faint);
+}
+
+[data-ui-skin='journal'] .pw-never-origin {
+  color: var(--jn-ink-soft);
+  font-family: var(--jn-serif);
+}
+
+[data-ui-skin='journal'] .pw-never-row .lenore-icon-btn {
+  color: var(--jn-ink-soft);
+}
+
+[data-ui-skin='journal'] .pw-never-row .lenore-icon-btn:hover:not(:disabled) {
+  background: rgba(180, 70, 45, 0.16);
+  color: #7a2416;
 }
 
 [data-ui-skin='journal'] .pw-empty {

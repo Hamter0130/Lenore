@@ -5,6 +5,7 @@ import {
   VAULT_OVERLAY_STATE_CHANNEL,
   type VaultOverlayState
 } from '../shared/vaultAutofill'
+import type { UiSkin } from '../shared/uiSkin'
 
 export interface VaultOverlayWindow {
   /** Show (non-activating) at screen bounds with the given state. */
@@ -13,6 +14,8 @@ export interface VaultOverlayWindow {
   update(bounds: Rectangle, state: VaultOverlayState): void
   /** Hide and deliver a final state (typically {mode:'hidden'}). */
   hide(state?: VaultOverlayState): void
+  /** Reload the (lazy) overlay document when the presentational skin changed. */
+  refreshSkin(): void
   isVisible(): boolean
   getWebContents(): WebContents | null
   isOverlayWebContents(webContents: WebContents | null | undefined): boolean
@@ -38,17 +41,23 @@ export function createVaultOverlayWindow(deps: {
   preloadPath: string
   overlayHtmlPath: string
   devRendererUrl?: string
+  /** Current presentational UI skin; the overlay document mirrors it. */
+  getSkin?: () => UiSkin
 }): VaultOverlayWindow {
+  const readSkin = (): UiSkin => (deps.getSkin ? deps.getSkin() : 'default')
   let win: BrowserWindow | null = null
   let loaded = false
+  let loadedSkin: UiSkin = readSkin()
   let pendingBounds: Rectangle | null = null
   let pendingState: VaultOverlayState | null = null
+  let lastState: VaultOverlayState | null = null
   let wantVisible = false
 
   const sendState = (state: VaultOverlayState): void => {
     const current = win
     if (!current || current.isDestroyed()) return
     if (current.webContents.isDestroyed()) return
+    lastState = state
     if (!loaded) {
       pendingState = state
       return
@@ -58,6 +67,20 @@ export function createVaultOverlayWindow(deps: {
       current.webContents.send(VAULT_OVERLAY_STATE_CHANNEL, state)
     } catch {
       // The renderer may be tearing down; main still clears its own state.
+    }
+  }
+
+  const loadDocument = (current: BrowserWindow): void => {
+    const skin = loadedSkin
+    if (deps.devRendererUrl) {
+      const base = deps.devRendererUrl.replace(/\/+$/, '')
+      void current
+        .loadURL(`${base}/vault-overlay.html?skin=${encodeURIComponent(skin)}`)
+        .catch(() => {})
+    } else {
+      void current
+        .loadFile(deps.overlayHtmlPath, { query: { skin } })
+        .catch(() => {})
     }
   }
 
@@ -145,12 +168,8 @@ export function createVaultOverlayWindow(deps: {
       }
     })
 
-    if (deps.devRendererUrl) {
-      const base = deps.devRendererUrl.replace(/\/+$/, '')
-      void created.loadURL(`${base}/vault-overlay.html`).catch(() => {})
-    } else {
-      void created.loadFile(deps.overlayHtmlPath).catch(() => {})
-    }
+    loadedSkin = readSkin()
+    loadDocument(created)
     return created
   }
 
@@ -194,6 +213,22 @@ export function createVaultOverlayWindow(deps: {
         // Not loaded yet: never let a stale visible state apply on first load.
         pendingState = state ?? null
       }
+    },
+    refreshSkin() {
+      const skin = readSkin()
+      if (skin === loadedSkin) return
+      loadedSkin = skin
+      const current = win
+      if (!current || current.isDestroyed()) return
+      // Reload the hidden overlay document so the new skin applies; the
+      // pending bounds/state are re-applied once the document finishes loading.
+      loaded = false
+      if (wantVisible) {
+        pendingBounds = current.getBounds()
+        pendingState = lastState
+        if (current.isVisible()) current.hide()
+      }
+      loadDocument(current)
     },
     isVisible() {
       return Boolean(win && !win.isDestroyed() && win.isVisible())
