@@ -8968,10 +8968,17 @@ select.lenore-field option {
    and rail become paper, and the controls use moss/ochre states. Palette
    preview cards keep their dark preview surface (warmed to sepia-black) so
    every swatch still shows the palette it advertises. */
+/* Static warm tint + soft radial vignette instead of a live backdrop blur:
+   the blur forced a full-window re-blur on every Palettes scroll frame, while
+   a fixed gradient keeps the same papered-over depth at zero compositing cost.
+   Darker toward the edges, warmest at the centre behind the sheet. */
 [data-ui-skin='journal'] .lenore-sheet-scrim[data-variant='studio'] {
-  background: rgba(46, 36, 24, 0.24) !important;
-  -webkit-backdrop-filter: blur(8px);
-  backdrop-filter: blur(8px);
+  background:
+    radial-gradient(120% 90% at 50% 38%, rgba(84, 64, 40, 0.34) 0%, rgba(46, 36, 24, 0.42) 52%, rgba(30, 22, 13, 0.58) 100%)
+      center / cover no-repeat,
+    rgba(46, 36, 24, 0.24) !important;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 [data-ui-skin='journal'] .lenore-sheet-scrim[data-variant='studio'][data-reduced-glass='true'] {
