@@ -4775,6 +4775,14 @@ select.lenore-field option {
 }
 
 /* Top bar: Light/Dark polarity + Undo / Save / Reset. */
+.ts-picker-pol-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--pk-muted);
+  white-space: nowrap;
+}
 .ts-picker-top {
   display: flex;
   align-items: center;

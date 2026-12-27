@@ -2504,11 +2504,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   <div className="ts-panel-head">
                     <div className="ts-panel-heading">
                       <span className="lenore-label">Color</span>
-                      <p className="ts-panel-sub">
-                        Choose the base mode Lenore uses for chrome and surfaces.
-                      </p>
                     </div>
-                    <Segmented options={TONE_OPTIONS} value={toneValue} onChange={setTone} />
                   </div>
                   <div className="ts-panel-divider" />
                   <div className="ts-field-label">Accent swatches</div>
@@ -2792,10 +2788,11 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   <div className="ts-panel-head">
                     <div className="ts-panel-heading">
                       <span className="lenore-label" title="How websites look in this Space">
-                        Websites
+                        Websites (web pages only)
                       </span>
                       <p className="ts-panel-sub">
-                        Preferred appearance for pages opened in this Space.
+                        Preferred appearance for web pages opened in this Space. This affects web
+                        pages only — it does not change Lenore's own Light/Dark/Auto tone.
                       </p>
                     </div>
                     <Segmented
@@ -2846,13 +2843,14 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                   >
                     {/* Zen-style top bar: polarity + restrained actions. */}
                     <div className="ts-picker-top">
-                      <div className="ts-picker-pol" role="group" aria-label="Picker polarity">
+                      <span className="ts-picker-pol-label">Field &amp; Lenore tone</span>
+                      <div className="ts-picker-pol" role="group" aria-label="Picker polarity and Lenore tone">
                         <button
                           type="button"
                           className="ts-picker-pol-btn"
                           data-picker-polarity="light"
                           aria-pressed={pickerPolarity === 'light'}
-                          title="Light polarity: mist field and airy gradient"
+                          title="Light polarity: mist field and airy gradient. Also sets the Lenore tone to Light."
                           onClick={() => setTone('light')}
                         >
                           <Sun className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2863,7 +2861,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                           className="ts-picker-pol-btn"
                           data-picker-polarity="dark"
                           aria-pressed={pickerPolarity === 'dark'}
-                          title="Dark polarity: charcoal field and deep gradient"
+                          title="Dark polarity: charcoal field and deep gradient. Also sets the Lenore tone to Dark."
                           onClick={() => setTone('dark')}
                         >
                           <Moon className="h-3.5 w-3.5" aria-hidden="true" />
