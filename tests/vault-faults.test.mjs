@@ -19,6 +19,7 @@ import {
 } from '../src/main/vault/store.ts'
 import { VaultError, isVaultError } from '../src/main/vault/errors.ts'
 import { openEnvelopeWithKey } from '../src/main/vault/crypto.ts'
+import { MAX_ENVELOPE_BYTES } from '../src/main/vault/limits.ts'
 import { deriveKey } from '../src/main/vault/kdf.ts'
 import {
   IMPORT_PASSWORD,
@@ -559,6 +560,74 @@ test('importVault over a damaged primary: interruption keeps damaged bytes copya
       }
       if (primaryState === 'imported') {
         assert.ok(copies.length >= 1, `no damaged-bytes copy at ${JSON.stringify(context)}`)
+      }
+    },
+    secrets
+  )
+})
+
+test('importVault over an oversized primary: interruption keeps oversized bytes copyable and backup untouched', async (t) => {
+  const source = await makeImportedSource()
+  const scratch = makeTempDir()
+  t.after(() => {
+    source.key.fill(0)
+    removeDir(scratch)
+  })
+  const base = await makeOldBase(scratch)
+  t.after(() => base.oldKey.fill(0))
+  const oversizedBytes = Buffer.concat([
+    Buffer.from('OVERSIZED DAMAGED PRIMARY START ', 'utf8'),
+    Buffer.alloc(MAX_ENVELOPE_BYTES + 4096, 0x5a)
+  ])
+  const baseFiles = {
+    [PRIMARY_FILE]: oversizedBytes,
+    [BACKUP_FILE]: base.oldBackupBytes
+  }
+  const secrets = [
+    ...fetchSecrets(source.payload),
+    ...fetchSecrets(base.v1),
+    ...fetchSecrets(base.v2)
+  ]
+
+  await runFaultMatrix(
+    t,
+    baseFiles,
+    async (trialDir, fs) => {
+      const result = await importVault({
+        dir: trialDir,
+        importedBytes: source.bytes,
+        password: IMPORT_PASSWORD,
+        now: T2,
+        replace: { confirmed: true, allowDamagedCurrent: true },
+        fs
+      })
+      result.key.fill(0)
+    },
+    async (dir, context) => {
+      const primary = fileOrNull(dir, PRIMARY_FILE)
+      const backup = fileOrNull(dir, BACKUP_FILE)
+      assert.ok(primary, `primary missing at ${JSON.stringify(context)}`)
+      assert.ok(backup, `backup missing at ${JSON.stringify(context)}`)
+      assert.deepEqual(backup, base.oldBackupBytes)
+      assert.equal(
+        classify(backup, [{ label: 'v1', key: base.oldKey, expectTag: 'ONE' }]),
+        'v1'
+      )
+      const primaryState = classify(primary, [
+        { label: 'imported', key: source.key, expectTag: 'IMPORTED' }
+      ])
+      const isOversized = Buffer.compare(primary, oversizedBytes) === 0
+      assert.ok(
+        primaryState === 'imported' || isOversized,
+        `primary neither oversized-original nor imported at ${JSON.stringify(context)}`
+      )
+
+      const copies = preImportFiles(dir)
+      for (const name of copies) {
+        assert.deepEqual(readFileSync(join(dir, name)), oversizedBytes)
+      }
+      if (primaryState === 'imported') {
+        assert.ok(copies.length >= 1, `no oversized-bytes copy at ${JSON.stringify(context)}`)
       }
     },
     secrets

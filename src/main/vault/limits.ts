@@ -36,6 +36,52 @@ export const SCRYPT_LIMITS = {
   p: { min: 1, max: 4 }
 } as const
 
+/** Memory ceiling passed to Node's `crypto.scrypt` (`maxmem`). */
+export const SCRYPT_MAXMEM_BYTES = 256 * 1024 * 1024
+
+/**
+ * Working memory OpenSSL/Node require for a scrypt parameter set. The extra
+ * `p + 2` blocks matter at the boundary: N=2^18,r=8 needs 268,438,528 bytes,
+ * which is 3 KiB over the 256 MiB maxmem even though 128*N*r fits exactly.
+ */
+export function scryptRequiredMemoryBytes(N: number, r: number, p: number): number {
+  return 128 * r * (N + p + 2)
+}
+
+/**
+ * Whether Node's crypto.scrypt accepts this allowlisted parameter set with
+ * `maxmem = SCRYPT_MAXMEM_BYTES`. Besides the memory formula, OpenSSL rejects
+ * N >= 2^(16*r) (for r=1 that means N >= 2^16, so N=2^16..2^20 are not
+ * derivable even though their memory use is small). Rejecting both here keeps
+ * every accepted spec derivable instead of failing later as `kdf-failed`.
+ */
+export function isValidScryptParams(n: unknown, r: unknown, p: unknown): boolean {
+  if (
+    typeof n !== 'number' ||
+    typeof r !== 'number' ||
+    typeof p !== 'number' ||
+    !Number.isInteger(n) ||
+    !Number.isInteger(r) ||
+    !Number.isInteger(p)
+  ) {
+    return false
+  }
+  if (n <= 0 || (n & (n - 1)) !== 0) return false
+  if (
+    n < SCRYPT_LIMITS.N.min ||
+    n > SCRYPT_LIMITS.N.max ||
+    r < SCRYPT_LIMITS.r.min ||
+    r > SCRYPT_LIMITS.r.max ||
+    p < SCRYPT_LIMITS.p.min ||
+    p > SCRYPT_LIMITS.p.max
+  ) {
+    return false
+  }
+  if (scryptRequiredMemoryBytes(n, r, p) > SCRYPT_MAXMEM_BYTES) return false
+  if (n >= 2 ** (16 * r)) return false
+  return true
+}
+
 export interface Argon2idSpec {
   name: 'argon2id'
   memoryKiB: number
@@ -226,19 +272,10 @@ export function kdfSpecFromJson(
     }
   }
   if (kdf.name === 'scrypt') {
-    const n = kdf.N
-    const isPowerOfTwo = typeof n === 'number' && Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0
-    if (
-      validateLimits &&
-      (!isPowerOfTwo ||
-        n < SCRYPT_LIMITS.N.min ||
-        n > SCRYPT_LIMITS.N.max ||
-        !isIntInRange(kdf.r, SCRYPT_LIMITS.r.min, SCRYPT_LIMITS.r.max) ||
-        !isIntInRange(kdf.p, SCRYPT_LIMITS.p.min, SCRYPT_LIMITS.p.max))
-    ) {
+    if (validateLimits && !isValidScryptParams(kdf.N, kdf.r, kdf.p)) {
       throw new VaultError('kdf-params-invalid', 'limits')
     }
-    return { name: 'scrypt', N: n, r: kdf.r, p: kdf.p, salt }
+    return { name: 'scrypt', N: kdf.N, r: kdf.r, p: kdf.p, salt }
   }
   throw new VaultError('kdf-params-invalid', 'name')
 }
@@ -265,15 +302,7 @@ export function assertKdfSpecAllowlisted(spec: KdfSpec): void {
     }
     return
   }
-  const n = spec.N
-  const isPowerOfTwo = typeof n === 'number' && Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0
-  if (
-    !isPowerOfTwo ||
-    n < SCRYPT_LIMITS.N.min ||
-    n > SCRYPT_LIMITS.N.max ||
-    !isIntInRange(spec.r, SCRYPT_LIMITS.r.min, SCRYPT_LIMITS.r.max) ||
-    !isIntInRange(spec.p, SCRYPT_LIMITS.p.min, SCRYPT_LIMITS.p.max)
-  ) {
+  if (!isValidScryptParams(spec.N, spec.r, spec.p)) {
     throw new VaultError('kdf-params-invalid', 'limits')
   }
 }
@@ -309,21 +338,13 @@ function parseKdfJson(value: unknown): VaultKdfJson {
     if (!hasExactKeys(value, ['name', 'N', 'r', 'p', 'salt'])) {
       throw new VaultError('kdf-params-invalid', 'shape')
     }
-    const n = value.N
-    const isPowerOfTwo = typeof n === 'number' && Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0
-    if (
-      !isPowerOfTwo ||
-      n < SCRYPT_LIMITS.N.min ||
-      n > SCRYPT_LIMITS.N.max ||
-      !isIntInRange(value.r, SCRYPT_LIMITS.r.min, SCRYPT_LIMITS.r.max) ||
-      !isIntInRange(value.p, SCRYPT_LIMITS.p.min, SCRYPT_LIMITS.p.max)
-    ) {
+    if (!isValidScryptParams(value.N, value.r, value.p)) {
       throw new VaultError('kdf-params-invalid', 'limits')
     }
     decodeStrictBase64(value.salt, { exact: SALT_BYTES }, 'kdf-params-invalid')
     return {
       name: 'scrypt',
-      N: n,
+      N: value.N as number,
       r: value.r as number,
       p: value.p as number,
       salt: value.salt as string

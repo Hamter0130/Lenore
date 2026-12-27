@@ -7,21 +7,28 @@ import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import {
   BACKUP_FILE,
+  BACKUP_TMP_FILE,
   PRIMARY_FILE,
   changeMasterPassword,
   createVault,
   getVaultState,
   importVault,
+  nodeVaultFs,
   openBackup,
   openPrimary,
   openVault,
+  reconcileBackupAfterUnlock,
   restoreFromBackup,
   saveVault,
   vaultDirFor,
   vaultPaths
 } from '../src/main/vault/store.ts'
 import { VaultError, isVaultError } from '../src/main/vault/errors.ts'
-import { parseEnvelope, validateVaultPayload } from '../src/main/vault/limits.ts'
+import {
+  MAX_ENVELOPE_BYTES,
+  parseEnvelope,
+  validateVaultPayload
+} from '../src/main/vault/limits.ts'
 import {
   IMPORT_PASSWORD,
   NEW_PASSWORD,
@@ -687,4 +694,180 @@ test('validateVaultPayload is used when opening and no tmp/backup file ever cont
   opened.key.fill(0)
   assert.deepEqual(readdirSync(dir), [PRIMARY_FILE])
   assertNoPlaintextInDir(dir, fetchSecrets(payload))
+})
+test('importVault over a damaged or oversized primary copies raw bytes first and aborts if the copy fails', async (t) => {
+  const source = makeTempDir()
+  const target = makeTempDir()
+  const damagedTarget = makeTempDir()
+  t.after(() => {
+    removeDir(source)
+    removeDir(target)
+    removeDir(damagedTarget)
+  })
+  const importedPayload = makePayload('IMPORTED')
+  const created = await createVault({
+    dir: source,
+    password: IMPORT_PASSWORD,
+    payload: importedPayload,
+    kdf: makeFastKdf(),
+    now: T0
+  })
+  created.key.fill(0)
+  const importedBytes = readFileSync(join(source, PRIMARY_FILE))
+
+  // --- Oversized primary (> 2 MiB) with an unrelated valid backup.
+  const oversizedBytes = Buffer.concat([
+    Buffer.from('OVERSIZED DAMAGED PRIMARY START ', 'utf8'),
+    Buffer.alloc(MAX_ENVELOPE_BYTES + 1024, 0x5a)
+  ])
+  writeFileSync(join(target, PRIMARY_FILE), oversizedBytes)
+  const backupBytes = Buffer.from('BACKUP BYTES MUST SURVIVE IMPORT', 'utf8')
+  writeFileSync(join(target, BACKUP_FILE), backupBytes)
+
+  const base = { dir: target, importedBytes, password: IMPORT_PASSWORD, now: T2 }
+  await expectReject(importVault({ ...base, replace: { confirmed: true } }), 'current-key-required')
+  await expectReject(
+    importVault({ ...base, replace: { confirmed: true, currentKey: randomBytes(32) } }),
+    'current-vault-damaged'
+  )
+  assert.deepEqual(readFileSync(join(target, PRIMARY_FILE)), oversizedBytes)
+  assert.deepEqual(readFileSync(join(target, BACKUP_FILE)), backupBytes)
+  assert.deepEqual(readdirSync(target).sort(), [BACKUP_FILE, PRIMARY_FILE])
+
+  // Simulate a copy failure at the raw-copy step: the import must abort and
+  // leave the oversized primary and backup untouched.
+  const failingFs = {
+    ...nodeVaultFs,
+    async copyFile() {
+      throw new VaultError('io-error', 'copy-injected')
+    }
+  }
+  await expectReject(
+    importVault({
+      ...base,
+      replace: { confirmed: true, allowDamagedCurrent: true },
+      fs: failingFs
+    }),
+    'io-error'
+  )
+  assert.deepEqual(readFileSync(join(target, PRIMARY_FILE)), oversizedBytes)
+  assert.deepEqual(readFileSync(join(target, BACKUP_FILE)), backupBytes)
+  assert.deepEqual(readdirSync(target).sort(), [BACKUP_FILE, PRIMARY_FILE])
+
+  const imported = await importVault({
+    ...base,
+    replace: { confirmed: true, allowDamagedCurrent: true }
+  })
+  assert.equal(imported.currentAuthenticated, false)
+  assert.equal(typeof imported.preImportCopyPath, 'string')
+  // The raw oversized bytes are preserved byte-for-byte in the timestamped file.
+  assert.deepEqual(readFileSync(imported.preImportCopyPath), oversizedBytes)
+  assert.deepEqual(readFileSync(join(target, PRIMARY_FILE)), importedBytes)
+  assert.deepEqual(readFileSync(join(target, BACKUP_FILE)), backupBytes)
+  imported.key.fill(0)
+
+  // --- Ordinary damaged (small, non-envelope) primary: same abort-on-copy rule.
+  const damagedBytes = Buffer.concat([Buffer.from('DAMAGED PRIMARY ', 'utf8'), Buffer.from([0, 1, 2])])
+  writeFileSync(join(damagedTarget, PRIMARY_FILE), damagedBytes)
+  await expectReject(
+    importVault({
+      dir: damagedTarget,
+      importedBytes,
+      password: IMPORT_PASSWORD,
+      now: T2,
+      replace: { confirmed: true, allowDamagedCurrent: true },
+      fs: failingFs
+    }),
+    'io-error'
+  )
+  assert.deepEqual(readFileSync(join(damagedTarget, PRIMARY_FILE)), damagedBytes)
+  assert.deepEqual(readdirSync(damagedTarget), [PRIMARY_FILE])
+})
+
+test('reconcileBackupAfterUnlock repairs an old-password backup after an interrupted master change', async (t) => {
+  const dir = makeTempDir()
+  t.after(() => removeDir(dir))
+  const v1 = makePayload('ONE')
+  const v2 = makePayload('TWO')
+  const created = await createVault({ dir, password: OLD_PASSWORD, payload: v1, kdf: makeFastKdf(), now: T0 })
+  created.key.fill(0)
+  const opened = await openPrimary({ dir, password: OLD_PASSWORD })
+  await saveVault({ dir, key: opened.key, kdf: opened.kdf, payload: v2, now: T1 })
+  opened.key.fill(0)
+  const oldBackupBytes = readFileSync(join(dir, BACKUP_FILE))
+  assert.deepEqual(await tryOpenBackupPayload(dir, OLD_PASSWORD), v1)
+
+  // Interrupt changeMasterPassword after the new primary rename but before the
+  // backup re-encryption: primary is now NEW_PASSWORD, backup still OLD_PASSWORD.
+  const backupTmpPath = join(dir, BACKUP_TMP_FILE)
+  const failBeforeBackupWrite = {
+    ...nodeVaultFs,
+    async writeFile(path, bytes) {
+      if (path === backupTmpPath) throw new VaultError('io-error', 'backup-write-injected')
+      return nodeVaultFs.writeFile(path, bytes)
+    }
+  }
+  await expectReject(
+    changeMasterPassword({
+      dir,
+      currentPassword: OLD_PASSWORD,
+      nextPassword: NEW_PASSWORD,
+      kdf: makeFastKdf(),
+      now: T2,
+      fs: failBeforeBackupWrite
+    }),
+    'io-error'
+  )
+  const unlocked = await openPrimary({ dir, password: NEW_PASSWORD })
+  assert.deepEqual(unlocked.payload, v2)
+  await expectReject(openPrimary({ dir, password: OLD_PASSWORD }), 'invalid-password')
+  assert.deepEqual(readFileSync(join(dir, BACKUP_FILE)), oldBackupBytes)
+  assert.deepEqual(await tryOpenBackupPayload(dir, OLD_PASSWORD), v1)
+  assert.equal(await tryOpenBackupPayload(dir, NEW_PASSWORD), null)
+
+  // A successful unlock reconciles the stale backup under the current key.
+  const first = await reconcileBackupAfterUnlock({
+    dir,
+    key: unlocked.key,
+    kdf: unlocked.kdf,
+    payload: unlocked.payload,
+    now: T3
+  })
+  assert.equal(first.backupReplaced, true)
+  assert.deepEqual(await tryOpenBackupPayload(dir, NEW_PASSWORD), v2)
+  assert.equal(await tryOpenBackupPayload(dir, OLD_PASSWORD), null)
+  const reconciledBytes = readFileSync(join(dir, BACKUP_FILE))
+  assert.notDeepEqual(reconciledBytes, oldBackupBytes)
+  // Backup is a fresh-nonce seal, not a byte copy of the primary.
+  assert.notDeepEqual(reconciledBytes, readFileSync(join(dir, PRIMARY_FILE)))
+  assert.deepEqual(await latestPayload(dir, NEW_PASSWORD), v2)
+
+  // A second unlock leaves an already-current backup byte-for-byte untouched.
+  const second = await reconcileBackupAfterUnlock({
+    dir,
+    key: unlocked.key,
+    kdf: unlocked.kdf,
+    payload: unlocked.payload,
+    now: T4
+  })
+  assert.equal(second.backupReplaced, false)
+  assert.deepEqual(readFileSync(join(dir, BACKUP_FILE)), reconciledBytes)
+
+  // Missing backup is left missing (reconcile only repairs an existing one).
+  const emptyDir = makeTempDir()
+  t.after(() => removeDir(emptyDir))
+  const eCreated = await createVault({ dir: emptyDir, password: OLD_PASSWORD, payload: v1, kdf: makeFastKdf(), now: T0 })
+  eCreated.key.fill(0)
+  const eOpened = await openPrimary({ dir: emptyDir, password: OLD_PASSWORD })
+  const missing = await reconcileBackupAfterUnlock({
+    dir: emptyDir,
+    key: eOpened.key,
+    kdf: eOpened.kdf,
+    payload: eOpened.payload,
+    now: T3
+  })
+  assert.equal(missing.backupReplaced, false)
+  assert.equal(existsSync(join(emptyDir, BACKUP_FILE)), false)
+  eOpened.key.fill(0)
+  unlocked.key.fill(0)
 })

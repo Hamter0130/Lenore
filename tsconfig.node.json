@@ -13,7 +13,8 @@
     "types": ["node"],
     "baseUrl": ".",
     "paths": {
-      "@lenore/test-support": ["src/main/testSupport.prod.ts"]
+      "@lenore/test-support": ["src/main/testSupport.prod.ts"],
+      "@lenore/vault-kdf-smoke": ["src/main/vault/kdfSmoke.prod.ts"]
     }
   },
   "include": [

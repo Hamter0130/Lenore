@@ -130,6 +130,7 @@ export function makeFaultFs(options = {}) {
     'ensureDir',
     'pathExists',
     'readFileBounded',
+    'copyFile',
     'writeFile',
     'fsyncFile',
     'rename',

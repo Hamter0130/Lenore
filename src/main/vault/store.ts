@@ -52,6 +52,8 @@ export interface VaultFs {
   ensureDir(dir: string): Promise<void>
   pathExists(path: string): Promise<boolean>
   readFileBounded(path: string, maxBytes: number): Promise<BoundedRead>
+  /** Raw byte copy without loading the file into memory (for oversized damaged primaries). */
+  copyFile(from: string, to: string): Promise<void>
   writeFile(path: string, bytes: Uint8Array): Promise<void>
   fsyncFile(path: string): Promise<void>
   rename(from: string, to: string): Promise<void>
@@ -96,6 +98,13 @@ export const nodeVaultFs: VaultFs = {
       } catch {
         // ignore close failure
       }
+    }
+  },
+  async copyFile(from, to) {
+    try {
+      await nodeFs.copyFile(from, to)
+    } catch (error) {
+      throw asIoError(error)
     }
   },
   async writeFile(path, bytes) {
@@ -260,6 +269,33 @@ async function replaceBackupWithAuthenticated(
   await writeTmpAndSync(fs, paths.backupTmp, authenticatedBytes)
   await fs.rename(paths.backupTmp, paths.backup)
   await fs.fsyncDir(dir)
+}
+
+/**
+ * Copy raw bytes (of any size) to a new timestamped file via tmp -> fsync ->
+ * rename -> fsync dir. A failure aborts the caller before the source or
+ * primary is replaced; the best-effort unlink only removes our temp file.
+ */
+async function atomicCopyRaw(
+  fs: VaultFs,
+  dir: string,
+  sourcePath: string,
+  targetPath: string
+): Promise<void> {
+  const tmpPath = `${targetPath}.tmp`
+  try {
+    await fs.copyFile(sourcePath, tmpPath)
+    await fs.fsyncFile(tmpPath)
+    await fs.rename(tmpPath, targetPath)
+    await fs.fsyncDir(dir)
+  } catch (error) {
+    try {
+      await fs.unlink(tmpPath)
+    } catch {
+      // best effort; the import is aborted regardless
+    }
+    throw isVaultError(error) ? error : asIoError(error)
+  }
 }
 
 /** Read a bounded envelope file from the vault directory. */
@@ -594,6 +630,57 @@ export async function restoreFromBackup(options: {
   }
 }
 
+/**
+ * After a successful unlock, make sure an existing backup is a current
+ * generation under the unlocked key. This repairs an interrupted master-
+ * password change where the new primary was written but the old-password
+ * backup was never re-encrypted. The backup is left byte-for-byte untouched
+ * when it already opens with the current key; otherwise it is replaced by a
+ * fresh-nonce seal of the authenticated payload (never by unauthenticated
+ * bytes). A missing backup is not created here.
+ */
+export async function reconcileBackupAfterUnlock(options: {
+  dir: string
+  key: Buffer
+  kdf: KdfSpec
+  payload: VaultPayload
+  fs?: VaultFs
+  now?: Date
+}): Promise<{ backupReplaced: boolean }> {
+  const fs = resolveFs(options)
+  const paths = vaultPaths(options.dir)
+  const validated = validateVaultPayload(options.payload)
+  let read: BoundedRead
+  try {
+    read = await fs.readFileBounded(paths.backup, MAX_ENVELOPE_BYTES)
+  } catch (error) {
+    throw isVaultError(error) ? error : asIoError(error)
+  }
+  if (!read.exists) return { backupReplaced: false }
+
+  if (!read.tooLarge && read.bytes && read.bytes.byteLength <= MAX_ENVELOPE_BYTES) {
+    try {
+      openEnvelopeWithKey(read.bytes, options.key)
+      return { backupReplaced: false }
+    } catch (error) {
+      // Old-password, corrupt, tampered or oversized backups are all stale;
+      // fall through and replace them with authenticated bytes under the
+      // current unlocked key.
+      if (!isVaultError(error)) throw asIoError(error)
+    }
+  }
+
+  try {
+    const backupBytes = sealPayloadWithKey(validated, options.key, options.kdf, {
+      now: options.now
+    })
+    await replaceBackupWithAuthenticated(fs, options.dir, backupBytes)
+    return { backupReplaced: true }
+  } catch (error) {
+    throw isVaultError(error) ? error : asIoError(error)
+  }
+}
+
 function timestampSlug(date: Date): string {
   return date.toISOString().replace(/[-:.]/g, '')
 }
@@ -695,39 +782,38 @@ export async function importVault(options: ImportVaultOptions): Promise<{
 
     if (existing) {
       const clock = options.now ?? new Date()
-      // Snapshot whatever represents the current vault.
-      let sourceBytes: Buffer | null = null
-      let sourceKind: 'primary' | 'backup' | null = null
+      // Snapshot whatever represents the current vault BEFORE touching the
+      // primary. This is a raw byte copy (not a bounded read), so a damaged or
+      // oversized primary is preserved exactly and cannot be replaced without
+      // its timestamped copy already in place.
       if (state.hasPrimary) {
-        const read = await fs.readFileBounded(paths.primary, MAX_ENVELOPE_BYTES)
-        if (read.exists && read.bytes && !read.tooLarge) {
-          sourceBytes = read.bytes
-          sourceKind = 'primary'
-        }
-      }
-      if (!sourceBytes && state.hasBackup) {
-        const read = await fs.readFileBounded(paths.backup, MAX_ENVELOPE_BYTES)
-        if (read.exists && read.bytes && !read.tooLarge) {
-          sourceBytes = read.bytes
-          sourceKind = 'backup'
-        }
-      }
-
-      if (sourceKind === 'primary' && sourceBytes) {
         let authenticated = false
-        if (options.replace?.currentKey) {
-          try {
-            openEnvelopeWithKey(sourceBytes, options.replace.currentKey)
-            authenticated = true
-          } catch (error) {
-            if (isVaultError(error)) authenticated = false
-            else throw asIoError(error)
+        let readable = false
+        let read: BoundedRead
+        try {
+          read = await fs.readFileBounded(paths.primary, MAX_ENVELOPE_BYTES)
+        } catch (error) {
+          throw isVaultError(error) ? error : asIoError(error)
+        }
+        if (read.exists && !read.tooLarge && read.bytes && read.bytes.byteLength <= MAX_ENVELOPE_BYTES) {
+          readable = true
+          if (options.replace?.currentKey) {
+            try {
+              openEnvelopeWithKey(read.bytes, options.replace.currentKey)
+              authenticated = true
+            } catch (error) {
+              if (isVaultError(error)) authenticated = false
+              else throw asIoError(error)
+            }
           }
         }
         if (!authenticated) {
           // Distinguish "caller did not supply the unlocked key" from "the
-          // current primary failed authentication"; either way the caller must
-          // explicitly confirm replacing a vault it could not authenticate.
+          // primary is damaged/oversized or failed authentication"; either way
+          // the caller must explicitly confirm replacing a vault it could not
+          // authenticate. `readable` is kept for clarity: an oversized or
+          // unreadable primary can never be authenticated here.
+          void readable
           if (options.replace?.currentKey) {
             if (options.replace.allowDamagedCurrent !== true) {
               throw new VaultError('current-vault-damaged')
@@ -738,19 +824,16 @@ export async function importVault(options: ImportVaultOptions): Promise<{
         }
         currentAuthenticated = authenticated
         preImportCopyPath = await uniquePreImportPath(fs, options.dir, clock)
-        await atomicReplace(fs, options.dir, `${preImportCopyPath}.tmp`, preImportCopyPath, sourceBytes)
-      } else if (sourceBytes) {
+        await atomicCopyRaw(fs, options.dir, paths.primary, preImportCopyPath)
+      } else if (state.hasBackup) {
         // Missing primary with an existing backup: copy the backup too.
         currentAuthenticated = false
         preImportCopyPath = await uniquePreImportPath(fs, options.dir, clock)
-        await atomicReplace(fs, options.dir, `${preImportCopyPath}.tmp`, preImportCopyPath, sourceBytes)
+        await atomicCopyRaw(fs, options.dir, paths.backup, preImportCopyPath)
       } else {
-        // Existing path(s) but unreadable/oversized: cannot snapshot safely.
-        // Explicit confirmation is still required and the backup is untouched.
-        if (!options.replace || options.replace.confirmed !== true) {
-          throw new VaultError('confirmation-required')
-        }
-        currentAuthenticated = false
+        // getVaultState said something exists but both are now gone: abort
+        // rather than replacing without a snapshot.
+        throw new VaultError('io-error', 'vault-vanished')
       }
 
       // Replace only the primary. The existing backup is intentionally left

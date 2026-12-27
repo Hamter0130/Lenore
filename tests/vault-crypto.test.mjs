@@ -18,10 +18,15 @@ import {
   MAX_PASSWORD_FIELD_CHARS,
   NONCE_BYTES,
   SALT_BYTES,
+  SCRYPT_MAXMEM_BYTES,
   TAG_BYTES,
+  assertKdfSpecAllowlisted,
   buildVaultHeader,
+  isValidScryptParams,
   kdfJsonFromSpec,
+  kdfSpecFromJson,
   parseEnvelope,
+  scryptRequiredMemoryBytes,
   validateExistingPassword,
   validateNewPassword,
   validateVaultPayload
@@ -29,9 +34,9 @@ import {
 import {
   createDefaultArgon2idSpec,
   deriveKey,
-  generateSalt,
-  runVaultKdfSmoke
+  generateSalt
 } from '../src/main/vault/kdf.ts'
+import { runVaultKdfSmoke } from '../src/main/vault/kdfSmoke.test.ts'
 import {
   openEnvelope,
   openEnvelopeWithKey,
@@ -317,6 +322,71 @@ test('oversized KDF settings and bad KDF shapes are rejected before derivation',
     )
   }
   password.fill(0)
+})
+
+test('scrypt settings over the 256 MiB maxmem are rejected during validation, before any KDF call', async () => {
+  const salt = randomBytes(SALT_BYTES)
+  const saltB64 = salt.toString('base64')
+  // Boundary arithmetic: N=2^18,r=8 uses exactly 128*N*r = 256 MiB but the
+  // real scrypt working set (N+p+2 blocks) is 3 KiB over the limit.
+  assert.equal(scryptRequiredMemoryBytes(2 ** 18, 8, 1), 268_438_528)
+  assert.ok(scryptRequiredMemoryBytes(2 ** 18, 8, 1) > SCRYPT_MAXMEM_BYTES)
+  assert.equal(isValidScryptParams(2 ** 18, 8, 1), false)
+  assert.equal(isValidScryptParams(2 ** 19, 4, 1), false)
+  assert.equal(isValidScryptParams(2 ** 17, 16, 4), false)
+  assert.equal(isValidScryptParams(2 ** 20, 2, 1), false)
+  // OpenSSL also rejects N >= 2^(16*r) (r=1: N >= 2^16) regardless of memory.
+  assert.equal(isValidScryptParams(2 ** 19, 1, 1), false)
+  assert.equal(isValidScryptParams(2 ** 16, 1, 1), false)
+  // Still-allowed sets near the ceiling stay valid.
+  assert.equal(isValidScryptParams(2 ** 19, 3, 1), true)
+  assert.equal(isValidScryptParams(2 ** 17, 8, 1), true)
+  assert.equal(isValidScryptParams(2 ** 14, 1, 1), true)
+  assert.equal(isValidScryptParams(2 ** 14, 16, 4), true)
+
+  const rejected = [
+    { name: 'scrypt', N: 2 ** 18, r: 8, p: 1, salt: saltB64 },
+    { name: 'scrypt', N: 2 ** 19, r: 4, p: 1, salt: saltB64 },
+    { name: 'scrypt', N: 2 ** 17, r: 16, p: 4, salt: saltB64 },
+    { name: 'scrypt', N: 2 ** 20, r: 2, p: 1, salt: saltB64 },
+    { name: 'scrypt', N: 2 ** 19, r: 1, p: 1, salt: saltB64 }
+  ]
+  for (const kdfJson of rejected) {
+    // Validation-only entry points reject immediately (no derivation).
+    expectCode(() => kdfSpecFromJson(kdfJson), 'kdf-params-invalid')
+    const spec = { name: 'scrypt', N: kdfJson.N, r: kdfJson.r, p: kdfJson.p, salt }
+    expectCode(() => assertKdfSpecAllowlisted(spec), 'kdf-params-invalid')
+
+    // Envelope parsing rejects before any KDF would run.
+    const envelope = {
+      format: 'lenore-vault',
+      version: 1,
+      cipher: 'aes-256-gcm',
+      header: buildVaultHeader(kdfJson),
+      kdf: kdfJson,
+      nonce: randomBytes(NONCE_BYTES).toString('base64'),
+      tag: randomBytes(TAG_BYTES).toString('base64'),
+      ciphertext: Buffer.from('x').toString('base64'),
+      updatedAt: '2026-12-27T10:00:00.000Z'
+    }
+    expectCode(() => parseEnvelope(encodeJson(envelope)), 'kdf-params-invalid')
+
+    // Derivation/sealing reject with kdf-params-invalid, never kdf-failed.
+    await expectReject(
+      deriveKey(spec, Buffer.from(PASSWORD, 'utf8')),
+      'kdf-params-invalid'
+    )
+    await expectReject(
+      sealPayload(makePayload('ONE'), Buffer.from(PASSWORD, 'utf8'), { kdf: spec }),
+      'kdf-params-invalid'
+    )
+  }
+
+  // A boundary-valid set (N=2^19, r=3, p=1) still derives successfully.
+  const boundary = { name: 'scrypt', N: 2 ** 19, r: 3, p: 1, salt }
+  const key = await deriveKey(boundary, Buffer.from(PASSWORD, 'utf8'))
+  assert.equal(key.length, 32)
+  key.fill(0)
 })
 
 test('file size and ciphertext size caps are enforced before JSON parsing', async () => {

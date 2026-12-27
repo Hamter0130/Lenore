@@ -8,7 +8,6 @@ import {
   protocol,
   screen
 } from 'electron'
-import { writeFileSync, writeSync } from 'node:fs'
 import { release } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -24,7 +23,7 @@ import { assertSenderRole, requireSenderRole, resolveSenderRole } from './sender
 import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigationGuard'
 import { createVaultAuthController, type VaultAuthController } from './vaultAuthWindow'
 import { installTestHooks } from '@lenore/test-support'
-import { runVaultKdfSmoke } from './vault/kdf'
+import { runVaultKdfSmokeCli } from '@lenore/vault-kdf-smoke'
 import {
   VAULT_DEFAULT_AUTO_LOCK_MS,
   VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
@@ -121,36 +120,13 @@ let mainWindow: BrowserWindow | null = null
 let engine: BrowserEngine | null = null
 let vaultAuth: VaultAuthController | null = null
 
-// Packaged-build KDF proof: `Lenore.exe --vault-kdf-smoke` derives a key
-// with public constants only and prints PASS/FAIL, then exits without taking
-// the single-instance lock, loading settings or creating any window.
-if (process.argv.includes('--vault-kdf-smoke')) {
-  const resultArg = process.argv.find((arg) => arg.startsWith('--vault-kdf-smoke-result='))
-  const resultPath = resultArg ? resultArg.slice('--vault-kdf-smoke-result='.length) : ''
-  void runVaultKdfSmoke().then((ok) => {
-    const line = ok ? 'PASS\n' : 'FAIL\n'
-    // Electron's GUI subsystem has no console on Windows, so process.stdout
-    // may be a broken stream; write straight to fd 1 and best-effort to an
-    // optional result file for automated packaging checks.
-    try {
-      writeSync(1, line)
-    } catch {
-      try {
-        process.stdout.write(line)
-      } catch {
-        // No usable stdout; the exit code still carries the result.
-      }
-    }
-    if (resultPath) {
-      try {
-        writeFileSync(resultPath, line, { encoding: 'utf8', mode: 0o600 })
-      } catch {
-        // ignored: exit code still carries the result
-      }
-    }
-    app.exit(ok ? 0 : 1)
-  })
-} else {
+// Test-build-only packaged KDF proof (selected at build time via the alias;
+// the production stub always returns false, so this block is just the normal
+// single-instance launch path in production).
+const smokeRequested = runVaultKdfSmokeCli(process.argv, {
+  exit: (code) => app.exit(code)
+})
+if (!smokeRequested) {
   const gotLock = app.requestSingleInstanceLock()
   if (!gotLock) {
     app.exit(0)

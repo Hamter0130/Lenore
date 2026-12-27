@@ -19,6 +19,12 @@ export default defineConfig({
         '@lenore/test-support': resolve(
           __dirname,
           testBuild ? 'src/main/testSupport.test.ts' : 'src/main/testSupport.prod.ts'
+        ),
+        '@lenore/vault-kdf-smoke': resolve(
+          __dirname,
+          testBuild
+            ? 'src/main/vault/kdfSmoke.test.ts'
+            : 'src/main/vault/kdfSmoke.prod.ts'
         )
       }
     }
