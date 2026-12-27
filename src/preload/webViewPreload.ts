@@ -6,26 +6,6 @@ import { shortcutActionFor, shortcutInputFromEvent } from '../shared/shortcuts'
 // (for the fingerprint guard below), where page-level relays must stay quiet.
 if (process.isMainFrame) {
 
-// First-paint acknowledgement for the home-tab loading overlay: main keeps the
-// home canvas above a new page view until the view is ready to reveal. The
-// double requestAnimationFrame runs after the first rendered frame on a
-// visible page; main has DOM-ready / load / timeout fallbacks for hidden views
-// where rAF is throttled until the view is shown.
-{
-  const reportPainted = (): void => {
-    try {
-      ipcRenderer.send('lenore:webview-page-painted', { href: location.href })
-    } catch {
-      // preload may be torn down with its document
-    }
-  }
-  const scheduleFirstPaint = (): void => {
-    requestAnimationFrame(() => requestAnimationFrame(reportPainted))
-  }
-  if (document.readyState === 'complete') scheduleFirstPaint()
-  else window.addEventListener('load', scheduleFirstPaint, { once: true })
-}
-
 // Sandboxed preload for external web pages:
 // Exposes ZERO globals to window. Only relays Shift+Click (Peek) and browser shell shortcuts.
 window.addEventListener(

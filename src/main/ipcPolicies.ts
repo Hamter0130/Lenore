@@ -119,7 +119,6 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   // WebView preload relays: sandboxed page views only.
   'lenore:webview-peek': PAGE_ONLY,
   'lenore:webview-shortcut': PAGE_ONLY,
-  'lenore:webview-page-painted': PAGE_ONLY,
   'lenore:media-report': PAGE_ONLY,
 
   // Page-generated shield frame config (sendSync from the page preload).

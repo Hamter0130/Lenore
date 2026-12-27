@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowRight, Bookmark as BookmarkIcon, Clock, Image as ImageIcon, Loader2, Search, X } from 'lucide-react'
+import { ArrowRight, Bookmark as BookmarkIcon, Clock, Image as ImageIcon, Search, X } from 'lucide-react'
 import type { Bookmark, HistoryEntry, HomeWallpaper, SpaceTheme } from '../../../shared/types'
 import { getHomeSuggestions } from '../../../shared/homeSuggestions'
 import { getGrainTexture } from '../../../shared/themes'
@@ -22,8 +22,6 @@ interface HomePageProps {
   wallpaper: HomeWallpaper | null
   /** Active homepage tab id, or null when no tab is open. */
   tabId: string | null
-  /** True while a search from this home tab is still waiting for its page view. */
-  loading?: boolean
   /** Global Transparency slider value (0-100, 70 = tuned Zen Acrylic look). */
   transparency: number
   /** Effective grain layer opacity from the global Grain intensity slider. */
@@ -47,7 +45,6 @@ export const HomePage: React.FC<HomePageProps> = ({
   isLightBg,
   wallpaper,
   tabId,
-  loading = false,
   transparency,
   grainOpacity,
   history,
@@ -596,28 +593,6 @@ export const HomePage: React.FC<HomePageProps> = ({
               })}
             </div>
           )}
-          {loading ? (
-            <div
-              data-home-loading
-              role="status"
-              aria-live="polite"
-              aria-label="Loading page"
-              className={`home-loading pointer-events-none absolute left-1/2 top-[calc(100%+12px)] z-20 inline-flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium backdrop-blur-xl ${
-                isOled
-                  ? 'border-white/10 bg-[#0A0A0E] text-[#ECEAEF]'
-                  : isLightBg
-                    ? 'border-black/10 bg-white/75 text-zinc-700'
-                    : 'border-white/15 bg-zinc-900/65 text-white/80'
-              }`}
-            >
-              <Loader2
-                className="h-3 w-3 animate-spin motion-reduce:animate-none"
-                style={{ color: accent.usable }}
-                aria-hidden="true"
-              />
-              <span>Loading…</span>
-            </div>
-          ) : null}
         </form>
 
         {wallpaperError ? (

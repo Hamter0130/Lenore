@@ -371,11 +371,6 @@ export interface BrowserTab {
   customTitle?: string
   favicon?: string
   isLoading: boolean
-  /**
-   * Transient snapshot-only flag: true while a home-tab search is still
-   * behind the home loading overlay. Never stored on the saved tab record.
-   */
-  homePending?: boolean
   canGoBack: boolean
   canGoForward: boolean
   isMuted: boolean
