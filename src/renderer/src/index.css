@@ -4818,7 +4818,8 @@ select.lenore-field option {
      The mesh/grid/dot layers clip themselves with border-radius: inherit. */
   overflow: visible;
   isolation: isolate;
-  border-radius: 20px;
+  /* 24px stage radius - 5px stage padding: keep the rim concentric. */
+  border-radius: 19px;
   background: #8b8784;
   cursor: crosshair;
   touch-action: none;
@@ -4865,6 +4866,7 @@ select.lenore-field option {
   content: '';
   position: absolute;
   inset: 0;
+  border-radius: inherit;
   background: linear-gradient(180deg, var(--pk-field-veil-a), var(--pk-field-veil-b));
 }
 
@@ -5539,7 +5541,8 @@ select.lenore-field option {
   }
   .ts-picker-field {
     aspect-ratio: 1 / 0.92;
-    border-radius: 15px;
+    /* 18px stage radius - 4px stage padding: keep the rim concentric. */
+    border-radius: 14px;
   }
   .ts-picker-fieldctl {
     bottom: 8px;
