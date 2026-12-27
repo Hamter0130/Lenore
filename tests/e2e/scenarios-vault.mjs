@@ -1,0 +1,770 @@
+// Real-app E2E scenarios: locking, crash recovery, clipboard, export/import.
+import assert from 'node:assert/strict'
+import { mkdirSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import * as H from './helpers.mjs'
+import { A, sleep, waitFor } from './helpers.mjs'
+
+async function hardKill(s) {
+  try { s.tracker.close() } catch {}
+  try { s.shell.close() } catch {}
+  try { await A.killTree(s.app, { timeout: 6000 }) } catch {}
+  try { A.killProfileProcesses(s.prof.marker) } catch {}
+  await sleep(500)
+}
+
+async function saveExpectCrash(shell, input) {
+  let crashed = false
+  try {
+    await Promise.race([
+      A.vaultSave(shell, input),
+      sleep(12000).then(() => {
+        throw new Error('save returned instead of crashing')
+      })
+    ])
+  } catch {
+    crashed = true
+  }
+  return crashed
+}
+
+// ---------------------------------------------------------------------------
+// 4. Locking: manual, lock-screen, suspend, shutdown, quit/relaunch.
+// ---------------------------------------------------------------------------
+async function lockingEvents(ctx) {
+  let s = await H.startApp(ctx, 'locking-events', { env: { LENORE_E2E_POWER_CONTROL: '1' } })
+  let entry
+  try {
+    assert.equal(A.isAlive(s.app), true, 'app did not stay alive: ' + s.app.getLog().slice(-800))
+    const initial = await A.vaultStatus(s.shell)
+    assert.equal(initial.exists, false)
+    assert.equal(initial.locked, true)
+    assert.equal(initial.autoLockMs, 300000)
+    assert.equal(initial.clipboardClearMs, 20000)
+    assert.deepEqual(await A.vaultList(s.shell), { ok: false, error: 'locked' })
+
+    await A.createVault(s.port, s.shell)
+    const saved = await A.vaultSave(s.shell, {
+      title: 'Lock Entry',
+      url: 'https://localhost:8443/',
+      username: 'alice@example.test',
+      password: 'FAKE-PASSWORD-LOCK-1'
+    })
+    assert.equal(saved.ok, true, 'baseline save: ' + JSON.stringify(saved))
+    entry = await H.entryByUsername(s.shell, 'alice@example.test')
+    assert.ok(entry, 'baseline entry missing')
+    const st = await A.vaultStatus(s.shell)
+    assert.equal(st.locked, false)
+    assert.equal(st.autoLockMs, 300000)
+    assert.equal(st.clipboardClearMs, 20000)
+    assert.equal(st.clipboardWarning, false)
+
+    // Copy username: shape and clipboard content.
+    H.clipboardClear()
+    const copyUser = await A.vaultCopy(s.shell, entry.id, 'username')
+    assert.deepEqual(copyUser, { ok: true, clearedInMs: 20000, historyExcluded: true })
+    assert.equal((await H.clipboardRead()).text, 'alice@example.test')
+
+    // Copy password, then manual lock clears our clipboard secret and drops state.
+    const copyPass = await A.vaultCopy(s.shell, entry.id, 'password')
+    assert.deepEqual(copyPass, { ok: true, clearedInMs: 20000, historyExcluded: true })
+    const clip = await H.clipboardRead()
+    assert.equal(clip.text, 'FAKE-PASSWORD-LOCK-1')
+    H.assertClipboardExcluded(clip)
+    assert.equal((await A.vaultStatus(s.shell)).clipboardWarning, false)
+
+    const locked = await A.vaultLockCall(s.shell)
+    assert.equal(locked.ok, true)
+    await A.waitLocked(s.shell)
+    assert.equal((await H.clipboardRead()).text, '', 'manual lock must clear our clipboard secret')
+    assert.deepEqual(await A.vaultList(s.shell), { ok: false, error: 'locked' })
+    assert.deepEqual(await A.vaultCopy(s.shell, entry.id, 'password'), {
+      ok: false,
+      error: 'locked'
+    })
+    assert.deepEqual(
+      await A.vaultSave(s.shell, {
+        title: 'Nope',
+        url: 'https://localhost:8443/',
+        username: 'nope@example.test',
+        password: 'FAKE-PASSWORD-NOPE-1'
+      }),
+      { ok: false, error: 'locked' }
+    )
+    assert.deepEqual(
+      await A.shellCall(s.shell, 'window.lenore.vaultGetForEdit(' + JSON.stringify(entry.id) + ')'),
+      { ok: false, error: 'locked' }
+    )
+  } catch (e) {
+    // Fall through only after cleanup below; rethrow after finally.
+    await H.stopApp(s)
+    throw e
+  }
+  // The block above intentionally ends after manual lock checks; finish the
+  // remaining lifecycle checks with the same app instance.
+  const run = async () => {
+    // Auth window closes when the vault locks.
+    await A.unlockVault(s.port, s.shell)
+    let opened = await A.openAuth(s.shell, 'change')
+    assert.equal(opened.ok, true, 'openAuth(change): ' + JSON.stringify(opened))
+    let auth = await A.connectAuthReady(s.port)
+    assert.equal(await H.authTargetPresent(s.port), true)
+    await A.lockVault(s.shell)
+    await A.waitAuthClosed(s.port)
+    assert.equal(await H.authTargetPresent(s.port), false, 'auth window should be closed by lock')
+    assert.equal((await A.vaultStatus(s.shell)).locked, true)
+    await A.unlockVault(s.port, s.shell)
+
+    // Simulated lock-screen uses the same handler as powerMonitor: locks + closes auth.
+    opened = await A.openAuth(s.shell, 'change')
+    assert.equal(opened.ok, true)
+    auth = await A.connectAuthReady(s.port)
+    s.app.sendControl({ cmd: 'power', event: 'lock-screen' })
+    await A.waitLocked(s.shell, 8000)
+    await A.waitAuthClosed(s.port)
+    assert.equal(await H.authTargetPresent(s.port), false)
+    assert.equal((await A.vaultStatus(s.shell)).locked, true)
+    await A.unlockVault(s.port, s.shell)
+
+    // Simulated suspend locks and clears a copied password.
+    const copy2 = await A.vaultCopy(s.shell, entry.id, 'password')
+    assert.equal(copy2.ok, true)
+    assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-LOCK-1')
+    s.app.sendControl({ cmd: 'power', event: 'suspend' })
+    await A.waitLocked(s.shell, 8000)
+    await waitFor(async () => (await H.clipboardRead()).text === '', {
+      label: 'clipboard cleared on suspend',
+      timeout: 6000,
+      interval: 150
+    })
+    await A.unlockVault(s.port, s.shell)
+
+    // Simulated shutdown locks, closes auth and clears a copied secret.
+    const copy3 = await A.vaultCopy(s.shell, entry.id, 'username')
+    assert.equal(copy3.ok, true)
+    assert.equal((await H.clipboardRead()).text, 'alice@example.test')
+    opened = await A.openAuth(s.shell, 'change')
+    assert.equal(opened.ok, true)
+    auth = await A.connectAuthReady(s.port)
+    s.app.sendControl({ cmd: 'power', event: 'shutdown' })
+    await A.waitLocked(s.shell, 8000)
+    await A.waitAuthClosed(s.port)
+    await waitFor(async () => (await H.clipboardRead()).text === '', {
+      label: 'clipboard cleared on shutdown',
+      timeout: 6000,
+      interval: 150
+    })
+    await A.unlockVault(s.port, s.shell)
+
+    // Closing the window quits: locks and clears our clipboard secret.
+    const copy4 = await A.vaultCopy(s.shell, entry.id, 'password')
+    assert.equal(copy4.ok, true)
+    assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-LOCK-1')
+    // DOM and logs never contain the fake secret or master password.
+    const shellHtml = await s.shell.eval('document.documentElement.outerHTML')
+    H.assertNoNeedles(shellHtml, ['FAKE-PASSWORD-LOCK-1', A.MASTER], 'shell DOM')
+    const log = s.app.getLog()
+    H.assertNoNeedles(log, ['FAKE-PASSWORD-LOCK-1', A.MASTER], 'app log')
+    await s.shell.eval("(window.lenore.windowAction('close'), 'ok')").catch(() => {})
+    await A.waitExit(s.app, 15000)
+    await waitFor(async () => (await H.clipboardRead()).text === '', {
+      label: 'clipboard cleared on quit',
+      timeout: 6000,
+      interval: 150
+    })
+    try { s.tracker.close() } catch {}
+    try { s.shell.close() } catch {}
+    try { A.killProfileProcesses(s.prof.marker) } catch {}
+    await sleep(600)
+
+    // Relaunch the same profile: vault starts locked, entry persists, clipboard empty.
+    const next = await H.relaunch(ctx, s)
+    try {
+      const st2 = await A.vaultStatus(next.shell)
+      assert.equal(st2.exists, true)
+      assert.equal(st2.locked, true)
+      assert.equal((await H.clipboardRead()).text, '')
+      assert.deepEqual(await A.vaultList(next.shell), { ok: false, error: 'locked' })
+      await A.unlockVault(next.port, next.shell)
+      const list = await H.entries(next.shell)
+      assert.deepEqual(list.map((e) => e.username), ['alice@example.test'])
+      const copied = await A.vaultCopy(next.shell, list[0].id, 'password')
+      assert.equal(copied.ok, true)
+      assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-LOCK-1')
+      H.clipboardClear()
+      H.assertNoNeedlesInDir(
+        A.vaultDirForProfile(next.prof.profile),
+        ['FAKE-PASSWORD-LOCK-1', A.MASTER],
+        'vault files after relaunch'
+      )
+    } finally {
+      await H.stopApp(next)
+    }
+  }
+  try {
+    await run()
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Inactivity auto-lock (shortened via test-only env override).
+// ---------------------------------------------------------------------------
+async function lockingInactivity(ctx) {
+  const s = await H.startApp(ctx, 'locking-inactivity', {
+    env: { LENORE_E2E_AUTO_LOCK_MS: '3000', LENORE_E2E_CLIPBOARD_CLEAR_MS: '2000' }
+  })
+  try {
+    await A.createVault(s.port, s.shell)
+    const st = await A.vaultStatus(s.shell)
+    assert.equal(st.autoLockMs, 3000)
+    assert.equal(st.clipboardClearMs, 2000)
+    assert.equal(st.locked, false)
+
+    await sleep(1600)
+    assert.equal((await A.vaultStatus(s.shell)).locked, false, 'locked before inactivity timeout')
+
+    // Vault activity resets the inactivity timer.
+    const listed = await A.vaultList(s.shell)
+    assert.equal(listed.ok, true)
+    await sleep(1500)
+    assert.equal(
+      (await A.vaultStatus(s.shell)).locked,
+      false,
+      'activity did not reset the inactivity timer'
+    )
+
+    // No further activity: the vault locks itself shortly after 3 s.
+    await A.waitLocked(s.shell, 4500)
+    assert.deepEqual(await A.vaultList(s.shell), { ok: false, error: 'locked' })
+    // Unlocking resets the timer and the vault stays unlocked for activity again.
+    await A.unlockVault(s.port, s.shell)
+    assert.equal((await A.vaultStatus(s.shell)).locked, false)
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Crash recovery: hard kill, fault injection, corrupt primary + restore.
+// ---------------------------------------------------------------------------
+async function crashAfterSave(ctx) {
+  const s = await H.startApp(ctx, 'crash-a')
+  try {
+    await A.createVault(s.port, s.shell)
+    const sa = await A.vaultSave(s.shell, {
+      title: 'A',
+      url: 'https://localhost:8443/',
+      username: 'a@example.test',
+      password: 'FAKE-PASSWORD-CRASH-A-1'
+    })
+    const sb = await A.vaultSave(s.shell, {
+      title: 'B',
+      url: 'https://localhost:8443/',
+      username: 'b@example.test',
+      password: 'FAKE-PASSWORD-CRASH-B-1'
+    })
+    assert.equal(sa.ok, true)
+    assert.equal(sb.ok, true)
+    await hardKill(s)
+
+    const r = await H.relaunch(ctx, s)
+    try {
+      const st = await A.vaultStatus(r.shell)
+      assert.equal(st.exists, true)
+      assert.equal(st.locked, true)
+      await A.unlockVault(r.port, r.shell)
+      const list = await H.entries(r.shell)
+      assert.deepEqual(list.map((e) => e.username).sort(), ['a@example.test', 'b@example.test'])
+      const b = list.find((e) => e.username === 'b@example.test')
+      assert.equal((await A.vaultCopy(r.shell, b.id, 'password')).ok, true)
+      assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-CRASH-B-1')
+      H.clipboardClear()
+      H.assertNoNeedlesInDir(
+        A.vaultDirForProfile(r.prof.profile),
+        ['FAKE-PASSWORD-CRASH-A-1', 'FAKE-PASSWORD-CRASH-B-1', A.MASTER],
+        'vault dir after hard kill'
+      )
+    } finally {
+      await H.stopApp(r)
+    }
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
+async function crashFaultCase(ctx, name, fault, label) {
+  const s = await H.startApp(ctx, name)
+  try {
+    await A.createVault(s.port, s.shell)
+    const sa = await A.vaultSave(s.shell, {
+      title: 'A',
+      url: 'https://localhost:8443/',
+      username: 'a@example.test',
+      password: 'FAKE-PASSWORD-CRASH-A-1'
+    })
+    assert.equal(sa.ok, true)
+    await H.closeViaWindow(s)
+    assert.ok(H.vaultFileNames(s.prof.profile).includes('vault.json'))
+
+    // Relaunch with the injected crash point; the next save hard-kills main.
+    const s2 = await H.relaunch(ctx, s, { env: { LENORE_E2E_VAULT_FAULT: JSON.stringify(fault) } })
+    try {
+      await A.unlockVault(s2.port, s2.shell)
+      await saveExpectCrash(s2.shell, {
+        title: 'B',
+        url: 'https://localhost:8443/',
+        username: 'b@example.test',
+        password: 'FAKE-PASSWORD-CRASH-B-1'
+      })
+      await H.crashAndWait(s2)
+      assert.equal(A.isAlive(s2.app), false, label + ': app should have crashed')
+      const names = H.vaultFileNames(s.prof.profile)
+      assert.ok(names.includes('vault.json.tmp'), label + ': expected vault.json.tmp, files=' + names)
+      assert.ok(names.includes('vault.json'), label + ': primary missing')
+    } finally {
+      await H.stopApp(s2)
+    }
+
+    // Relaunch normally: primary or backup decrypts; B was never committed.
+    const s3 = await H.relaunch(ctx, s)
+    try {
+      await A.unlockVault(s3.port, s3.shell)
+      const list = await H.entries(s3.shell)
+      assert.deepEqual(list.map((e) => e.username), ['a@example.test'], label + ': after crash')
+      assert.equal(
+        (await A.vaultCopy(s3.shell, list[0].id, 'password')).ok,
+        true,
+        label + ': copied restored entry'
+      )
+      assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-CRASH-A-1')
+      H.clipboardClear()
+
+      // The next save succeeds and the vault keeps working.
+      const sc = await A.vaultSave(s3.shell, {
+        title: 'C',
+        url: 'https://localhost:8443/',
+        username: 'c@example.test',
+        password: 'FAKE-PASSWORD-CRASH-C-1'
+      })
+      assert.equal(sc.ok, true, label + ': save after recovery: ' + JSON.stringify(sc))
+      assert.deepEqual(
+        (await H.entries(s3.shell)).map((e) => e.username).sort(),
+        ['a@example.test', 'c@example.test']
+      )
+      H.assertNoNeedlesInDir(
+        A.vaultDirForProfile(s3.prof.profile),
+        ['FAKE-PASSWORD-CRASH-A-1', 'FAKE-PASSWORD-CRASH-B-1', 'FAKE-PASSWORD-CRASH-C-1', A.MASTER],
+        label + ': vault files'
+      )
+    } finally {
+      await H.stopApp(s3)
+    }
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
+async function crashCorruptPrimaryRestore(ctx) {
+  const s = await H.startApp(ctx, 'crash-d')
+  try {
+    await A.createVault(s.port, s.shell)
+    for (const [u, p] of [
+      ['a@example.test', 'FAKE-PASSWORD-CRASH-A-1'],
+      ['b@example.test', 'FAKE-PASSWORD-CRASH-B-1'],
+      ['c@example.test', 'FAKE-PASSWORD-CRASH-C-1']
+    ]) {
+      const saved = await A.vaultSave(s.shell, {
+        title: 'Entry ' + u,
+        url: 'https://localhost:8443/',
+        username: u,
+        password: p
+      })
+      assert.equal(saved.ok, true, 'save ' + u + ': ' + JSON.stringify(saved))
+    }
+    await H.closeViaWindow(s)
+    const primaryPath = join(A.vaultDirForProfile(s.prof.profile), 'vault.json')
+    assert.ok(existsSync(primaryPath))
+    writeFileSync(primaryPath, 'GARBAGE-NOT-A-VAULT-FILE-0123456789')
+
+    const r = await H.relaunch(ctx, s)
+    try {
+      const st = await A.vaultStatus(r.shell)
+      assert.equal(st.exists, true)
+      assert.equal(st.hasBackup, true)
+      assert.equal(st.locked, true)
+
+      // Unlock via the auth window: corrupt primary fails cleanly, auth stays open.
+      const opened = await A.openAuth(r.shell, 'unlock')
+      assert.equal(opened.ok, true)
+      const auth = await A.connectAuthReady(r.port)
+      await A.fillAuthInputs(auth, [A.MASTER])
+      await A.submitAuthForm(auth)
+      const msg = await H.waitAuthMessage(auth, 'The vault is not available right now.', {
+        isError: true,
+        timeout: 20000
+      })
+      assert.equal(msg.isError, true)
+      assert.equal(await H.authTargetPresent(r.port), true, 'auth stays open on corrupt primary')
+      assert.equal((await A.vaultStatus(r.shell)).locked, true)
+      await H.clickAuthButton(auth, 'Cancel')
+      await A.waitAuthClosed(r.port)
+      assert.equal((await A.vaultStatus(r.shell)).locked, true)
+
+      // Restore from backup through the auth window: A and B come back, C is gone.
+      const restored = await A.authRestoreBackup(r.port, r.shell, A.MASTER)
+      assert.equal(restored.ok, true, 'restore result: ' + JSON.stringify(restored))
+      await A.waitAuthClosed(r.port, 15000).catch(() => {})
+      await A.waitUnlocked(r.shell)
+      const list = await H.entries(r.shell)
+      assert.deepEqual(list.map((e) => e.username).sort(), ['a@example.test', 'b@example.test'])
+      const b = list.find((e) => e.username === 'b@example.test')
+      assert.equal((await A.vaultCopy(r.shell, b.id, 'password')).ok, true)
+      assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-CRASH-B-1')
+      H.clipboardClear()
+      H.assertNoNeedlesInDir(
+        A.vaultDirForProfile(r.prof.profile),
+        [
+          'FAKE-PASSWORD-CRASH-A-1',
+          'FAKE-PASSWORD-CRASH-B-1',
+          'FAKE-PASSWORD-CRASH-C-1',
+          A.MASTER
+        ],
+        'vault files after restore'
+      )
+    } finally {
+      await H.stopApp(r)
+    }
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
+async function crashRecovery(ctx) {
+  // (a) hard kill right after a completed save
+  await crashAfterSave(ctx)
+  // (b) crash between tmp write and fsync
+  await crashFaultCase(
+    ctx,
+    'crash-b',
+    { operation: 'fsyncFile', argIndex: 0, argIncludes: 'vault.json.tmp', when: 'before' },
+    'crash-before-fsync'
+  )
+  // (c) crash after backup promotion, before primary rename
+  await crashFaultCase(
+    ctx,
+    'crash-c',
+    { operation: 'rename', argIndex: 0, argIncludes: 'vault.json.tmp', when: 'before' },
+    'crash-before-primary-rename'
+  )
+  // (d) corrupt primary -> restore from backup via auth window
+  await crashCorruptPrimaryRestore(ctx)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Clipboard in the real app: exclusion formats, auto-clear, user copy kept.
+// ---------------------------------------------------------------------------
+async function clipboard(ctx) {
+  const s = await H.startApp(ctx, 'clipboard', {
+    env: { LENORE_E2E_CLIPBOARD_CLEAR_MS: '2500' }
+  })
+  try {
+    await A.createVault(s.port, s.shell)
+    const saved = await A.vaultSave(s.shell, {
+      title: 'Clip Entry',
+      url: 'https://localhost:8443/',
+      username: 'alice@example.test',
+      password: 'FAKE-PASSWORD-CLIP-1'
+    })
+    assert.equal(saved.ok, true)
+    const st = await A.vaultStatus(s.shell)
+    assert.equal(st.clipboardClearMs, 2500)
+    assert.equal(st.clipboardWarning, false)
+    const entry = await H.entryByUsername(s.shell, 'alice@example.test')
+    assert.ok(entry)
+
+    H.clipboardWriteText('PRE-EXISTING-USER-CLIP')
+    const res = await A.vaultCopy(s.shell, entry.id, 'password')
+    assert.deepEqual(res, { ok: true, clearedInMs: 2500, historyExcluded: true })
+    assert.equal((await A.vaultStatus(s.shell)).clipboardWarning, false)
+    const clip = await H.clipboardRead()
+    assert.equal(clip.text, 'FAKE-PASSWORD-CLIP-1')
+    H.assertClipboardExcluded(clip)
+
+    // Auto-clear after 2.5 s.
+    await sleep(3000)
+    assert.equal((await H.clipboardRead()).text, '', 'auto-clear should empty our copied secret')
+
+    // Copy again and then let the user copy something else: never clobber it.
+    const res2 = await A.vaultCopy(s.shell, entry.id, 'password')
+    assert.equal(res2.ok, true)
+    assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-CLIP-1')
+    H.clipboardWriteText('USER-COPY-KEEP')
+    await sleep(3000)
+    assert.equal(
+      (await H.clipboardRead()).text,
+      'USER-COPY-KEEP',
+      'auto-clear must not clobber a newer user copy'
+    )
+
+    // Username copy uses the same protection.
+    H.clipboardClear()
+    const resU = await A.vaultCopy(s.shell, entry.id, 'username')
+    assert.deepEqual(resU, { ok: true, clearedInMs: 2500, historyExcluded: true })
+    const clipU = await H.clipboardRead()
+    assert.equal(clipU.text, 'alice@example.test')
+    H.assertClipboardExcluded(clipU)
+    H.clipboardClear()
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Export/import: encrypted export, wrong/correct password import, create
+//    over existing, import over unlocked (confirm + pre-import copy) and
+//    import over locked (damaged/locked confirm + backup copy).
+// ---------------------------------------------------------------------------
+async function exportImport(ctx) {
+  const exportDir = join(A.PROFILE_ROOT, 'exports')
+  mkdirSync(exportDir, { recursive: true })
+  const sA = await H.startApp(ctx, 'export-a', { env: { LENORE_E2E_EXPORT_PATH: exportDir } })
+  let fileName = null
+  let exportFile = null
+  try {
+    await A.createVault(sA.port, sA.shell)
+    assert.equal(
+      (await A.vaultSave(sA.shell, {
+        title: 'Export Entry',
+        url: 'https://localhost:8443/',
+        username: 'alice@example.test',
+        password: 'FAKE-PASSWORD-EXPORT-1',
+        notes: 'NOTE-EXPORT-SECRET-1'
+      })).ok,
+      true
+    )
+    assert.equal(
+      (await A.vaultSave(sA.shell, {
+        title: 'Export Bob',
+        url: 'https://localhost:8443/',
+        username: 'bob@example.test',
+        password: 'FAKE-PASSWORD-EXPORT-2',
+        notes: 'NOTE-EXPORT-SECRET-2'
+      })).ok,
+      true
+    )
+    const exp = await A.vaultExport(sA.shell)
+    assert.equal(exp.ok, true, 'export result: ' + JSON.stringify(exp))
+    assert.equal(exp.exported, true)
+    assert.ok(
+      typeof exp.fileName === 'string' && exp.fileName.endsWith('.lenorevault'),
+      'export file name: ' + exp.fileName
+    )
+    fileName = exp.fileName
+    exportFile = join(exportDir, fileName)
+    assert.ok(existsSync(exportFile), 'export file missing: ' + exportFile)
+    const bytes = readFileSync(exportFile)
+    assert.ok(bytes.length > 100, 'export too small: ' + bytes.length)
+    H.assertNoNeedles(
+      bytes.toString('utf8'),
+      [
+        'FAKE-PASSWORD-EXPORT-1',
+        'FAKE-PASSWORD-EXPORT-2',
+        'alice@example.test',
+        'bob@example.test',
+        'NOTE-EXPORT-SECRET-1',
+        A.MASTER
+      ],
+      'exported file'
+    )
+    // Export never writes plaintext vault files; export refuses when locked.
+    await A.lockVault(sA.shell)
+    assert.deepEqual(await A.vaultExport(sA.shell), { ok: false, error: 'locked' })
+  } finally {
+    await H.stopApp(sA)
+  }
+
+  // --- second profile: import with wrong then correct password ---
+  const sB = await H.startApp(ctx, 'import-b', { env: { LENORE_E2E_IMPORT_PATH: exportFile } })
+  try {
+    const wrong = await A.authImport(sB.port, sB.shell, 'WrongPass#12345')
+    assert.equal(wrong.picked.ok, true, 'pick result: ' + JSON.stringify(wrong.picked))
+    assert.equal(wrong.picked.picked, true)
+    assert.equal(wrong.picked.fileName, fileName)
+    assert.deepEqual(wrong.result, { ok: false, error: 'invalid' })
+    assert.equal(await H.authTargetPresent(sB.port), true, 'auth stays open after wrong password')
+    assert.equal((await A.vaultStatus(sB.shell)).locked, true)
+
+    const good = await A.authResult(
+      wrong.auth,
+      'window.vaultAuth.importFile(' + JSON.stringify(A.MASTER) + ')'
+    )
+    assert.equal(good.ok, true, 'correct-password import: ' + JSON.stringify(good))
+    await A.waitUnlocked(sB.shell)
+    await A.waitAuthClosed(sB.port)
+    let list = await H.entries(sB.shell)
+    assert.deepEqual(list.map((e) => e.username).sort(), ['alice@example.test', 'bob@example.test'])
+    let alice = list.find((e) => e.username === 'alice@example.test')
+    const details = await H.entryDetails(sB.shell, alice.id)
+    assert.equal(details.title, 'Export Entry')
+    assert.equal(details.url, 'https://localhost:8443/')
+    assert.equal(details.notes, 'NOTE-EXPORT-SECRET-1')
+    assert.equal(details.hasPassword, true)
+    assert.equal((await A.vaultCopy(sB.shell, alice.id, 'password')).ok, true)
+    assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-EXPORT-1')
+    H.clipboardClear()
+
+    // --- create over an existing unlocked vault is refused ---
+    const opened = await A.openAuth(sB.shell, 'create')
+    assert.equal(opened.ok, true)
+    let auth = await A.connectAuthReady(sB.port)
+    await A.fillAuthInputs(auth, [A.MASTER, A.MASTER])
+    await A.submitAuthForm(auth)
+    const present = await H.waitAuthMessage(auth, 'A vault or backup already exists', {
+      isError: true
+    })
+    assert.equal(present.isError, true)
+    assert.equal(await H.authTargetPresent(sB.port), true)
+    await H.clickAuthButton(auth, 'Cancel')
+    await A.waitAuthClosed(sB.port)
+    assert.equal((await A.vaultStatus(sB.shell)).locked, false)
+    assert.deepEqual(
+      (await H.entries(sB.shell)).map((e) => e.username).sort(),
+      ['alice@example.test', 'bob@example.test']
+    )
+
+    // --- import over an unlocked vault: confirm required, cancel keeps all ---
+    const extra = await A.vaultSave(sB.shell, {
+      title: 'Extra Entry',
+      url: 'https://localhost:8443/',
+      username: 'extra@example.test',
+      password: 'FAKE-PASSWORD-EXTRA-1'
+    })
+    assert.equal(extra.ok, true)
+    assert.equal((await H.entries(sB.shell)).length, 3)
+    const oldPrimary = Buffer.from(A.readVaultFile(sB.prof.profile, 'vault.json'))
+    const piBefore = H.preImportFiles(sB.prof.profile).length
+    assert.equal(piBefore, 0)
+
+    let imp = await A.openAuth(sB.shell, 'import')
+    assert.equal(imp.ok, true)
+    auth = await A.connectAuthReady(sB.port)
+    await H.clickAuthButton(auth, 'Choose encrypted file…')
+    await waitFor(
+      async () => (await auth.eval("document.querySelector('.pick-name')?.textContent || ''")) === fileName,
+      { label: 'picked file name shown', timeout: 8000, interval: 80 }
+    )
+    await A.fillAuthInputs(auth, [A.MASTER])
+    await A.submitAuthForm(auth)
+    await H.waitAuthConfirmVisible(auth, 10000)
+    let confirmText = await H.authConfirmText(auth)
+    assert.ok(
+      confirmText.includes('An existing vault was found.'),
+      'unlocked import confirm copy: ' + confirmText
+    )
+    await H.clickAuthButton(auth, 'Keep current vault')
+    const cancelled = await H.waitAuthMessage(auth, 'Import cancelled. Nothing was changed.', {
+      isError: false
+    })
+    assert.equal(cancelled.isError, false)
+    assert.equal(
+      await auth.eval("document.querySelector('.auth-confirm').hidden"),
+      true,
+      'confirm box should hide after Keep'
+    )
+    assert.equal(await H.authTargetPresent(sB.port), true)
+    assert.equal(H.preImportFiles(sB.prof.profile).length, 0, 'cancelled import wrote a pre-import copy')
+    assert.equal((await H.entries(sB.shell)).length, 3)
+    assert.equal((await A.vaultStatus(sB.shell)).locked, false)
+
+    // Confirm replace: auth closes, imported entries replace current, pre-import kept.
+    await A.fillAuthInputs(auth, [A.MASTER])
+    await A.submitAuthForm(auth)
+    await H.waitAuthConfirmVisible(auth, 10000)
+    confirmText = await H.authConfirmText(auth)
+    assert.ok(confirmText.includes('An existing vault was found.'))
+    await H.clickAuthButton(auth, 'Replace vault')
+    await A.waitAuthClosed(sB.port, 20000)
+    await A.waitUnlocked(sB.shell)
+    list = await H.entries(sB.shell)
+    assert.deepEqual(list.map((e) => e.username).sort(), ['alice@example.test', 'bob@example.test'])
+    const piAfterUnlocked = H.preImportFiles(sB.prof.profile)
+    assert.ok(piAfterUnlocked.length >= 1, 'unlocked import should keep a pre-import copy')
+    const plain = piAfterUnlocked.filter((n) => !n.endsWith('-backup.json'))
+    assert.ok(plain.length >= 1, 'plain pre-import copy missing: ' + JSON.stringify(piAfterUnlocked))
+    const copiedPrimary = readFileSync(join(A.vaultDirForProfile(sB.prof.profile), plain[0]))
+    assert.ok(copiedPrimary.equals(oldPrimary), 'pre-import copy must preserve the old primary bytes')
+    const newPrimary = A.readVaultFile(sB.prof.profile, 'vault.json')
+    assert.ok(!newPrimary.equals(oldPrimary), 'import should replace the primary')
+
+    // --- import over a locked vault: damaged/locked confirm + backup copy ---
+    await A.lockVault(sB.shell)
+    assert.equal((await A.vaultStatus(sB.shell)).locked, true)
+    const oldPrimary2 = Buffer.from(A.readVaultFile(sB.prof.profile, 'vault.json'))
+    const piBeforeLocked = H.preImportFiles(sB.prof.profile).length
+
+    imp = await A.openAuth(sB.shell, 'import')
+    assert.equal(imp.ok, true, 'openAuth(import) while locked: ' + JSON.stringify(imp))
+    auth = await A.connectAuthReady(sB.port)
+    await H.clickAuthButton(auth, 'Choose encrypted file…')
+    await waitFor(
+      async () => (await auth.eval("document.querySelector('.pick-name')?.textContent || ''")) === fileName,
+      { label: 'picked file name shown (locked)', timeout: 8000, interval: 80 }
+    )
+    await A.fillAuthInputs(auth, [A.MASTER])
+    await A.submitAuthForm(auth)
+    await H.waitAuthConfirmVisible(auth, 10000)
+    confirmText = await H.authConfirmText(auth)
+    assert.ok(
+      confirmText.includes('locked or damaged'),
+      'locked import confirm copy: ' + confirmText
+    )
+    await H.clickAuthButton(auth, 'Replace vault')
+    await A.waitAuthClosed(sB.port, 20000)
+    await A.waitUnlocked(sB.shell)
+    list = await H.entries(sB.shell)
+    assert.deepEqual(list.map((e) => e.username).sort(), ['alice@example.test', 'bob@example.test'])
+    const piAfterLocked = H.preImportFiles(sB.prof.profile)
+    assert.ok(
+      piAfterLocked.length >= piBeforeLocked + 2,
+      'locked import should keep primary and backup copies: ' + JSON.stringify(piAfterLocked)
+    )
+    const backups = piAfterLocked.filter((n) => n.endsWith('-backup.json'))
+    assert.ok(backups.length >= 1, 'locked import should keep a -backup pre-import copy')
+    const plainLocked = piAfterLocked
+      .filter((n) => !n.endsWith('-backup.json'))
+      .map((n) => readFileSync(join(A.vaultDirForProfile(sB.prof.profile), n)))
+    assert.ok(
+      plainLocked.some((b) => b.equals(oldPrimary2)),
+      'locked import plain pre-import copy should equal the previous primary'
+    )
+    // Imported vault really decrypts after the locked replace.
+    const alice2 = list.find((e) => e.username === 'alice@example.test')
+    assert.equal((await A.vaultCopy(sB.shell, alice2.id, 'password')).ok, true)
+    assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-EXPORT-1')
+    H.clipboardClear()
+    H.assertNoNeedlesInDir(
+      A.vaultDirForProfile(sB.prof.profile),
+      [
+        'FAKE-PASSWORD-EXPORT-1',
+        'FAKE-PASSWORD-EXPORT-2',
+        'FAKE-PASSWORD-EXTRA-1',
+        'NOTE-EXPORT-SECRET-1',
+        'NOTE-EXPORT-SECRET-2',
+        A.MASTER
+      ],
+      'vault dir after imports'
+    )
+  } finally {
+    await H.stopApp(sB)
+  }
+}
+
+export const VAULT_SCENARIOS = [
+  { name: 'locking-events', run: lockingEvents, watchdogMs: 240000 },
+  { name: 'locking-inactivity', run: lockingInactivity, watchdogMs: 120000 },
+  { name: 'crash-recovery', run: crashRecovery, watchdogMs: 300000 },
+  { name: 'clipboard', run: clipboard, watchdogMs: 150000 },
+  { name: 'export-import', run: exportImport, watchdogMs: 300000 }
+]

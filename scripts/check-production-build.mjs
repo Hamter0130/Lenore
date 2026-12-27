@@ -17,7 +17,17 @@ import { fileURLToPath } from 'node:url'
 export const TEST_BUILD_MODULES = [
   {
     module: 'src/main/testSupport.test.ts',
-    markers: ['__LENORE_E2E_HOOKS__', '__LENORE_E2E_TEST_CERT__', 'LENORE_TEST_CERT_HOSTS']
+    markers: [
+      '__LENORE_E2E_HOOKS__',
+      '__LENORE_E2E_TEST_CERT__',
+      'LENORE_TEST_CERT_HOSTS',
+      'LENORE_E2E_AUTO_LOCK_MS',
+      'LENORE_E2E_CLIPBOARD_CLEAR_MS',
+      'LENORE_E2E_IMPORT_PATH',
+      'LENORE_E2E_EXPORT_PATH',
+      'LENORE_E2E_VAULT_FAULT',
+      'LENORE_E2E_POWER_CONTROL'
+    ]
   },
   {
     module: 'src/main/vault/kdfSmoke.test.ts',

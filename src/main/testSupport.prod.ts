@@ -10,3 +10,15 @@ export const installTestHooks: TestSupport['installTestHooks'] = () => {
 }
 
 export const isTestCertificateTrusted: TestSupport['isTestCertificateTrusted'] = () => false
+
+export const vaultTimingOverrides: TestSupport['vaultTimingOverrides'] = () => ({})
+
+export const pickImportPathOverride: TestSupport['pickImportPathOverride'] = () => null
+
+export const pickExportPathOverride: TestSupport['pickExportPathOverride'] = () => null
+
+export const registerTestControl: TestSupport['registerTestControl'] = () => {
+  // Intentionally empty: production builds have no test control channel.
+}
+
+export const wrapVaultFs: TestSupport['wrapVaultFs'] = (fs) => fs

@@ -801,6 +801,51 @@ mapping and test certificate handling from the test-build-only module. Scenarios
 
 All pre-existing unit tests and Theme Studio performance guardrails stay green throughout.
 
+### 10.1 Phase 7 real-app E2E suite and residual limitations
+
+**Running the suite:** `npm run test:e2e` builds a test-only bundle into `.e2e-out/`
+(`LENORE_TEST_BUILD=1`, `LENORE_E2E_OUT=1`), starts fake HTTPS servers on
+`localhost:8443/8444/8445` (test certificate) and a plain HTTP server, and runs the 14
+scenarios sequentially in temp profiles under the OS temp directory. Use
+`--skip-build` to reuse `.e2e-out/`, `--only=name1,name2` to select scenarios and
+`--list` to list them. Production `npm run build` writes `out/` (never the test bundle)
+and `scripts/check-production-build.mjs` fails if any test-build marker is present.
+The launcher never touches the user's installed app or profile.
+
+**Phase 7 findings / notes:**
+- Overlay clamping is correct against the main window's content rect (including the
+  sidebar offset and shell chrome), so the suggestion overlay stays inside the window even
+  when a field sits in the bottom-right corner. The E2E assertion compares against the shell
+  window rect because a page's `window.screenX`/`innerWidth` do not include the sidebar
+  offset.
+- **Autofocus click gap (usability, not security):** if a page autofocuses a login field on
+  load, clicking that already-focused field produces no `focusin`, so the preload never
+  sends the field-focus hint and suggestions/capture do not open until the field is blurred
+  and refocused. The core E2E scenario blurs first to exercise the rest of the flow. Fixing
+  this touches security-sensitive preload focus/activation rules and was left unchanged
+  pending approval.
+- The shell `frame-src` directive was not tightened to `'none'`: Case Files intentionally
+  embeds web pages and PDF previews in iframes, which requires `'self' https: http: blob:`.
+  The vault auth and overlay documents use their own strict CSP (`frame-src 'none'`).
+- Static guardrails (`tests/vault-guardrails.test.mjs`) assert vault modules make no
+  network imports/requests, do not log to the console, never log password/secret/master
+  values, contain no eval/dynamic code loading, and use their strict CSP placeholders.
+
+**Residual limitations / untested in E2E:**
+- The 60 s hard capture cap is covered by unit tests with a fake clock, not waited out in
+  the real-app suite; E2E covers the 10 s pending expiry, lock, tab close and navigation
+  zeroization. The unlock-pending session timeout is likewise unit-tested.
+- OS-native lock-screen/suspend/shutdown events are exercised by writing the same
+  `lockForPowerEvent` handler through a test-build-only control file; real OS power
+  transitions were not automated.
+- Clipboard exclusion markers and DWORD 0 payloads are verified through an Electron helper;
+  how each third-party clipboard manager honours those Windows formats is not testable
+  here.
+- The suite is Windows-oriented (PowerShell/taskkill helpers, fake localhost cert) and is
+  not part of `npm run test:unit`.
+- Packaged-app verification is a local `npm run package` plus a temp-profile smoke launch;
+  no installer is installed or published.
+
 ## 11. Implementation phases
 
 1. **Plumbing + auth-window skeleton (done):** explicit `sandbox: true` on the main window; add

@@ -1,0 +1,267 @@
+import https from 'node:https'
+import http from 'node:http'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const pfx = readFileSync(join(here, 'fixtures', 'cert.pfx'))
+const PASSPHRASE = 'lenore-test'
+
+export const HTTPS_PORTS = [8443, 8444, 8445]
+export const HTTP_PORT = 18080
+
+const BASE_CSS = `
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", system-ui, sans-serif; background: #eef0f4; color: #1c2230; }
+  header { display:flex; align-items:center; gap:10px; height:44px; padding:0 18px; background:#fff; border-bottom:1px solid #d9dde6; }
+  header .logo { width:20px; height:20px; border-radius:6px; background:#5b5bd6; }
+  main { padding: 16px; }
+  .card { background:#fff; border:1px solid #d9dde6; border-radius:12px; padding:18px; width:420px; max-width:100%; }
+  h1 { margin:0 0 4px; font-size:20px; }
+  p.sub { margin:0 0 14px; color:#5b6475; font-size:13px; }
+  label { display:block; font-size:12px; font-weight:600; margin:0 0 4px; color:#333c4e; }
+  input[type=text], input[type=password] { width:100%; height:36px; padding:0 10px; border:1px solid #c6ccd8; border-radius:8px; font-size:14px; background:#fff; color:#111; }
+  input:focus { outline:none; border-color:#5b5bd6; box-shadow:0 0 0 3px rgba(91,91,214,.2); }
+  .field { margin-bottom:10px; }
+  button[type=submit], button[type=button] { height:36px; padding:0 18px; border:0; border-radius:8px; background:#5b5bd6; color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+  .other { margin-top:12px; font-size:12px; color:#5b6475; }
+  .msg { margin-top:10px; font-size:13px; color:#a12b2b; }
+  body.embed { background:#fff; }
+  body.embed header, body.embed h1, body.embed .sub, body.embed label, body.embed .other { display:none; }
+  body.embed main { padding:0; }
+  body.embed .card { width:100%; border:0; border-radius:0; padding:0; box-shadow:none; }
+  body.embed .field { margin:0 0 8px; }
+  body.embed button { display:block; }
+  #frame { position:absolute; left:40px; top:470px; width:440px; height:140px; border:0; background:#fff; }
+`
+
+function page({ title = 'Acme Account', body, script = '', embedAware = false }) {
+  const embedScript = embedAware
+    ? "(function(){ if (new URLSearchParams(location.search).get('embed') === '1') { document.body.classList.add('embed'); var ping = function(m){ try { fetch('/ping?embed=' + m + '&t=' + encodeURIComponent(new URLSearchParams(location.search).get('t') || '')); } catch (e) {} }; var u = document.getElementById('user'); if (u) u.addEventListener('focus', function(){ ping('focus-user'); }); var p = document.getElementById('pass'); if (p) p.addEventListener('focus', function(){ ping('focus-pass'); }); var f = document.getElementById('login-form'); if (f) f.addEventListener('submit', function(){ ping('submit'); }); } })();"
+    : ''
+  return (
+    '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>' + title + '</title>' +
+    '<style>' + BASE_CSS + '</style></head><body>' +
+    body +
+    '<script>' + embedScript + '\n' + script + '</script></body></html>'
+  )
+}
+
+const DONE_REPLACE_SCRIPT = `
+  function showDone(form, text) {
+    var done = document.createElement('div');
+    done.id = 'login-done';
+    done.textContent = text || 'Signed in.';
+    form.replaceWith(done);
+  }
+`
+
+function loginBody(opts = {}) {
+  const autofocus = opts.autofocus ? ' autofocus' : '';
+  const pwAutocomplete = opts.newPassword ? 'new-password' : 'current-password';
+  return `<header><span class="logo"></span><strong>Acme Account</strong></header>
+<main><div class="card" id="login-card">
+  <h1>Sign in</h1>
+  <p class="sub">Use your Acme account to continue.</p>
+  <form id="login-form" method="post" action="/login" novalidate>
+    <div class="field"><label for="user">Username or email</label><input id="user" name="username" type="text" autocomplete="username" placeholder="you@example.com"${autofocus}></div>
+    <div class="field"><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="${pwAutocomplete}" placeholder="Your password"></div>
+    <button type="submit" id="submit">Sign in</button>
+    <div class="msg" id="msg" hidden>Invalid username or password.</div>
+    <div class="other">New here? Create an account</div>
+  </form>
+</div></main>`
+}
+
+function loginScript(behavior) {
+  const head = DONE_REPLACE_SCRIPT + `
+  var form = document.getElementById('login-form');
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var behavior = ` + JSON.stringify(behavior) + `;
+    if (behavior === 'stay') {
+      var m = document.getElementById('msg');
+      m.hidden = false;
+      return;
+    }
+    if (behavior === 'spa') {
+      history.pushState({}, '', location.pathname + '?step=2&t=' + (new URLSearchParams(location.search).get('t') || ''));
+      showDone(form, 'Signed in (single-page app).');
+      return;
+    }
+    if (behavior === 'redirect') {
+      showDone(form, 'Signed in. Redirecting...');
+      setTimeout(function () { location.href = 'https://localhost:8444/done?from=' + location.port; }, 20);
+      return;
+    }
+    showDone(form, 'Signed in. Redirecting to your dashboard...');
+  });
+`
+  return head
+}
+
+const TWO_STEP_BODY = `<header><span class="logo"></span><strong>Acme Account</strong></header>
+<main><div class="card">
+  <h1>Sign in</h1>
+  <p class="sub">Two-step sign in.</p>
+  <form id="step1">
+    <div class="field"><label for="user">Username or email</label><input id="user" name="username" type="text" autocomplete="username"></div>
+    <button type="button" id="next">Next</button>
+  </form>
+</div></main>`
+
+const TWO_STEP_SCRIPT = DONE_REPLACE_SCRIPT + `
+  document.getElementById('next').addEventListener('click', function () {
+    var username = document.getElementById('user').value;
+    var step1 = document.getElementById('step1');
+    var step2 = document.createElement('form');
+    step2.id = 'step2';
+    step2.setAttribute('novalidate', '');
+    step2.innerHTML = '<input type="hidden" name="username" id="username-hidden" autocomplete="username">' +
+      '<div class="field"><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password"></div>' +
+      '<button type="submit" id="submit">Sign in</button>';
+    step2.querySelector('#username-hidden').value = username;
+    step1.replaceWith(step2);
+    step2.addEventListener('submit', function (e) {
+      e.preventDefault();
+      showDone(step2, 'Signed in (two-step).');
+    });
+  });
+`
+
+const SIGNUP_BODY = `<header><span class="logo"></span><strong>Acme Account</strong></header>
+<main><div class="card">
+  <h1>Create account</h1>
+  <p class="sub">New account.</p>
+  <form id="signup-form" novalidate>
+    <div class="field"><label for="user">Username or email</label><input id="user" name="username" type="text" autocomplete="username"></div>
+    <div class="field"><label for="pass">New password</label><input id="pass" name="new-password" type="password" autocomplete="new-password"></div>
+    <div class="field"><label for="confirm">Confirm password</label><input id="confirm" name="confirm-password" type="password" autocomplete="new-password"></div>
+    <button type="submit" id="submit">Create account</button>
+  </form>
+</div></main>`
+
+const SIGNUP_SCRIPT = DONE_REPLACE_SCRIPT + `
+  var form = document.getElementById('signup-form');
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    showDone(form, 'Account created.');
+  });
+`
+
+const IFRAME_BODY = `<header><span class="logo"></span><strong>Acme Account</strong></header>
+<main><div class="card" style="width:520px">
+  <h1>Sign in</h1>
+  <p class="sub">Top frame login form.</p>
+  <form id="login-form" novalidate>
+    <div class="field"><label for="user">Username or email</label><input id="user" name="username" type="text" autocomplete="username"></div>
+    <div class="field"><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password"></div>
+    <button type="submit" id="submit">Sign in</button>
+  </form>
+</div></main>
+<iframe id="frame" title="Embedded sign in"></iframe>`
+
+const IFRAME_SCRIPT = DONE_REPLACE_SCRIPT + `
+  var form = document.getElementById('login-form');
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    showDone(form, 'Top frame signed in.');
+  });
+  var t = new URLSearchParams(location.search).get('t') || '';
+  document.getElementById('frame').src = 'https://localhost:8444/login?embed=1&t=' + encodeURIComponent(t);
+`
+
+const DONE_BODY = `<header><span class="logo"></span><strong>Acme Account</strong></header>
+<main><div class="card"><h1 id="done">Done</h1><p class="sub" id="done-text">Redirected.</p></div></main>`
+
+const DONE_SCRIPT = `
+  document.getElementById('done-text').textContent = 'Redirected to ' + location.href;
+`
+
+export const pingLog = [];
+export function clearPingLog() {
+  pingLog.length = 0;
+}
+
+function handler(req, res) {
+  const url = new URL(req.url, 'https://localhost')
+  if (url.pathname === '/ping') {
+    pingLog.push(url.search.replace(/^\?/, ''));
+    res.writeHead(204, { 'cache-control': 'no-store' })
+    res.end()
+    return
+  }
+  if (url.pathname !== '/favicon.ico') pingLog.push('req:' + req.headers.host + url.pathname)
+  const send = (html, status = 200) => {
+    res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(html)
+  }
+  if (url.pathname === '/login') {
+    const opts = {
+      autofocus: url.searchParams.get('autofocus') === '1',
+      newPassword: url.searchParams.get('newpw') === '1'
+    };
+    if (url.searchParams.get('embed') === '1') {
+      return send(page({ title: 'Embedded login', body: loginBody(opts), script: loginScript('replace'), embedAware: true }))
+    }
+    return send(page({ title: 'Acme Account', body: loginBody(opts), script: loginScript('replace') }))
+  }
+  if (url.pathname === '/login-stay') {
+    return send(page({ title: 'Acme Account', body: loginBody(), script: loginScript('stay') }))
+  }
+  if (url.pathname === '/login-spa') {
+    return send(page({ title: 'Acme Account', body: loginBody(), script: loginScript('spa') }))
+  }
+  if (url.pathname === '/login-redirect') {
+    return send(page({ title: 'Acme Account', body: loginBody(), script: loginScript('redirect') }))
+  }
+  if (url.pathname === '/two-step') {
+    return send(page({ title: 'Acme Account', body: TWO_STEP_BODY, script: TWO_STEP_SCRIPT }))
+  }
+  if (url.pathname === '/signup') {
+    return send(page({ title: 'Acme Account', body: SIGNUP_BODY, script: SIGNUP_SCRIPT }))
+  }
+  if (url.pathname === '/iframe') {
+    return send(page({ title: 'Acme Account', body: IFRAME_BODY, script: IFRAME_SCRIPT }))
+  }
+  if (url.pathname === '/done') {
+    return send(page({ title: 'Done', body: DONE_BODY, script: DONE_SCRIPT }))
+  }
+  if (url.pathname === '/capture') {
+    return send(page({ title: 'Acme Account', body: '<main><div class="card"><h1>Welcome back</h1><p class="sub">Your dashboard is ready.</p></div></main>' }))
+  }
+  if (url.pathname === '/') {
+    return send(page({ title: 'Acme Account', body: '<main><div class="card"><h1>Home</h1><p class="sub">Acme home page.</p></div></main>' }))
+  }
+  return send(page({ title: 'Not found', body: '<main><h1>404</h1></main>' }), 404)
+}
+
+export async function startServers() {
+  const servers = []
+  const listenHttps = (port) =>
+    new Promise((resolve, reject) => {
+      const s = https.createServer({ pfx, passphrase: PASSPHRASE }, handler)
+      s.on('error', reject)
+      s.listen(port, '127.0.0.1', () => resolve(s))
+    })
+  const listenHttp = (port) =>
+    new Promise((resolve, reject) => {
+      const s = http.createServer(handler)
+      s.on('error', reject)
+      s.listen(port, '127.0.0.1', () => resolve(s))
+    })
+  for (const port of HTTPS_PORTS) servers.push(await listenHttps(port))
+  servers.push(await listenHttp(HTTP_PORT))
+  return {
+    close: async () => {
+      await Promise.all(servers.map((s) => new Promise((r) => s.close(() => r()))))
+    }
+  }
+}
+
+if (process.argv[1] && process.argv[1].endsWith('servers.mjs')) {
+  const s = await startServers()
+  console.log('servers up on https 8443/8444/8445 + http 8080')
+  process.on('SIGTERM', async () => { await s.close(); process.exit(0) })
+}

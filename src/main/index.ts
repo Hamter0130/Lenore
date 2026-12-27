@@ -28,9 +28,17 @@ import { createVaultOverlayWindow, type VaultOverlayWindow } from './vaultOverla
 import { createAutofillController, type AutofillController } from './autofillController'
 import { canonicalHttpsOrigin } from '../shared/vaultAutofill'
 import { createVaultManager, type VaultManager } from './vault/manager'
+import { nodeVaultFs } from './vault/store'
 import { createElectronVaultClipboard } from './vault/electronClipboard'
 import { vaultDirFor } from './vault/store'
-import { installTestHooks } from '@lenore/test-support'
+import {
+  installTestHooks,
+  pickExportPathOverride,
+  pickImportPathOverride,
+  registerTestControl,
+  vaultTimingOverrides,
+  wrapVaultFs
+} from '@lenore/test-support'
 import { runVaultKdfSmokeCli } from '@lenore/vault-kdf-smoke'
 import {
   VAULT_DEFAULT_AUTO_LOCK_MS,
@@ -243,9 +251,13 @@ function bootstrapApp(): void {
     // Local-only password manager: main owns the keys, decrypted vault state,
     // operation queue, rate limiting, auto-lock and clipboard policy. The
     // renderers only ever receive the shell/auth IPC surfaces.
+    const vaultTiming = vaultTimingOverrides()
     vaultManager = createVaultManager({
       dir: vaultDirFor(app.getPath('userData')),
       clipboard: createElectronVaultClipboard(),
+      fs: wrapVaultFs(nodeVaultFs),
+      autoLockMs: vaultTiming.autoLockMs,
+      clipboardClearMs: vaultTiming.clipboardClearMs,
       emit: (channel, payload) => {
         // Autofill overlay reacts to lock/change before the shell re-renders.
         try {
@@ -260,6 +272,8 @@ function bootstrapApp(): void {
       },
       closeAuthWindow: () => vaultAuth?.close(),
       pickImportPath: async () => {
+        const override = pickImportPathOverride()
+        if (override !== null) return override
         const result = await dialog.showOpenDialog({
           title: 'Import encrypted vault',
           properties: ['openFile'],
@@ -272,6 +286,8 @@ function bootstrapApp(): void {
         return result.filePaths[0] ?? null
       },
       pickExportPath: async (suggestedName) => {
+        const override = pickExportPathOverride(suggestedName)
+        if (override !== null) return override
         const options: Electron.SaveDialogOptions = {
           title: 'Export encrypted vault',
           defaultPath: join(app.getPath('documents'), suggestedName),
@@ -375,15 +391,18 @@ function bootstrapApp(): void {
         ),
       onLayoutChanged: () => autofillController?.notifyLayoutChanged()
     })
-    // OS session events lock the vault immediately (not queued).
-    powerMonitor.on('lock-screen', () => {
-      void vaultManager?.lock('lock-screen')
-    })
-    powerMonitor.on('suspend', () => {
-      void vaultManager?.lock('suspend')
-    })
-    powerMonitor.on('shutdown', () => {
-      void vaultManager?.lock('shutdown')
+    // OS session events lock the vault immediately (not queued). The test
+    // launcher drives the same handler through test-build-only hooks.
+    const lockForPowerEvent = (reason: 'lock-screen' | 'suspend' | 'shutdown'): void => {
+      void vaultManager?.lock(reason)
+    }
+    powerMonitor.on('lock-screen', () => lockForPowerEvent('lock-screen'))
+    powerMonitor.on('suspend', () => lockForPowerEvent('suspend'))
+    powerMonitor.on('shutdown', () => lockForPowerEvent('shutdown'))
+    registerTestControl({
+      lockScreen: () => lockForPowerEvent('lock-screen'),
+      suspend: () => lockForPowerEvent('suspend'),
+      shutdown: () => lockForPowerEvent('shutdown')
     })
     mainWindow.on('focus', () => autofillController?.notifyMainWindowFocus())
     mainWindow.on('blur', () => autofillController?.notifyMainWindowBlur())

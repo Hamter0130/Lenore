@@ -11,10 +11,16 @@ import { vaultOverlayCsp } from './src/shared/vaultOverlayCsp'
 // runtime environment variable can turn them on). `scripts/check-production-build.mjs`
 // scans `out/` for the test module's markers and fails `npm run build` if found.
 const testBuild = process.env.LENORE_TEST_BUILD === '1'
+// Real-app E2E builds write to their own ignored directory so production `out/`
+// (and the production build-exclusion scan) is never clobbered.
+const e2eOutDir = process.env.LENORE_E2E_OUT === '1' ? '.e2e-out' : 'out'
+const buildOutDir = (part: 'main' | 'preload' | 'renderer'): string =>
+  resolve(__dirname, e2eOutDir, part)
 
 export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
+    build: { outDir: buildOutDir('main') },
     resolve: {
       alias: {
         '@lenore/test-support': resolve(
@@ -32,6 +38,7 @@ export default defineConfig({
   },
   preload: {
     build: {
+      outDir: buildOutDir('preload'),
       // Sandboxed preloads can only `require('electron')` and a few built-ins —
       // they cannot load relative chunks. Bundle every entry separately with
       // its dependencies inlined (no shared ./chunks/*.js requires) and skip
@@ -69,6 +76,7 @@ export default defineConfig({
       }
     },
     build: {
+      outDir: buildOutDir('renderer'),
       rollupOptions: {
         input: {
           // Main shell document + the separate password-manager auth window.

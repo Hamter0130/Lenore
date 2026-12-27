@@ -15,9 +15,13 @@ asarUnpack:
 files:
   - "!**/.vscode/*"
   - "!src/*"
+  - "!tests/**"
+  - "!scripts/**"
+  - "!docs/**"
   - "!extensions/**"
   - "!dist/**"
   - "!dist-*/**"
+  - "!.e2e-out/**"
   - "!backups/**"
   - "!uploads/**"
   - "!artifacts/**"
