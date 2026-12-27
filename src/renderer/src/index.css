@@ -3032,7 +3032,7 @@ select.lenore-field option {
   --ts-line-soft: rgba(255, 255, 255, 0.06);
   --ts-text: #f4f4f5;
   --ts-muted: #a1a1aa;
-  --ts-dim: #7c7c87;
+  --ts-dim: #8a8a94;
   /* Layout rhythm: one horizontal guide shared by the header and every view,
      one section gap, and one inner-card gap. */
   --ts-pad-x: 32px;
@@ -3183,7 +3183,7 @@ select.lenore-field option {
   font-size: 10.5px;
   font-weight: 500;
   letter-spacing: 0.03em;
-  color: #6e6e79;
+  color: #8a8a94;
 }
 
 .ts-nav-item {
@@ -3894,7 +3894,7 @@ select.lenore-field option {
   width: 13px;
   height: 13px;
   border-radius: 50%;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.42);
 }
 
 .ts-card-connect {
@@ -4163,14 +4163,14 @@ select.lenore-field option {
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #74747f;
+  color: #8a8a94;
 }
 
 .ts-panel-note {
   margin: 0;
   font-size: 11.5px;
   line-height: 1.5;
-  color: #7c7c87;
+  color: #85858f;
 }
 
 /* Color swatches: uniform square tiles (aspect-ratio 1) in an evenly gapped,
@@ -4579,7 +4579,7 @@ select.lenore-field option {
 .ts-tuning-note {
   font-size: 11.5px;
   line-height: 1.5;
-  color: #7c7c87;
+  color: #85858f;
 }
 
 .ts-slider-row {
@@ -4621,7 +4621,7 @@ select.lenore-field option {
   font-weight: 600;
   letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: #74747f;
+  color: #8a8a94;
 }
 
 .ts-info-name {
@@ -4671,7 +4671,7 @@ select.lenore-field option {
   height: 10px;
   flex-shrink: 0;
   border-radius: 50%;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.42);
 }
 
 /* ---------- Advanced Dial: semicircular arc gauge card ---------- */
@@ -4796,7 +4796,7 @@ select.lenore-field option {
   --pk-surface-2: #ece8e2;
   --pk-surface-3: #e3ded7;
   --pk-text: #28252b;
-  --pk-muted: #736e6b;
+  --pk-muted: #6a6562;
   --pk-line: rgba(30, 26, 34, 0.1);
   --pk-line-strong: rgba(30, 26, 34, 0.2);
   --pk-glow: rgba(255, 255, 255, 0.5);
@@ -9449,7 +9449,7 @@ select.lenore-field option {
 }
 
 [data-ui-skin='journal'] .ts-mini-dot {
-  box-shadow: inset 0 0 0 1px rgba(90, 74, 53, 0.4) !important;
+  box-shadow: inset 0 0 0 1px rgba(69, 43, 26, 0.72) !important;
 }
 
 [data-ui-skin='journal'] .ts-pill-btn {
