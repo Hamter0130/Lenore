@@ -17,9 +17,17 @@ import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
  * - `popup`           Shields / extensions / downloads / find bar, Lenore Mini window
  * - `extension-popup` extension popup view (uses per-WebContents `wc.ipc`, never ipcMain)
  * - `page`            sandboxed web pages (webViewPreload: tabs, peek, mini page, capture)
+ * - `vault-auth`      password-manager auth window (dedicated preload, vault-auth:* only)
  * - `unknown`         anything not registered; never allowed through a policy check
  */
-export type SenderRole = 'shell' | 'overlay' | 'popup' | 'page' | 'extension-popup' | 'unknown'
+export type SenderRole =
+  | 'shell'
+  | 'overlay'
+  | 'popup'
+  | 'page'
+  | 'extension-popup'
+  | 'vault-auth'
+  | 'unknown'
 
 const roleByWebContentsId = new Map<number, SenderRole>()
 

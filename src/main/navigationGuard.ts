@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url'
 import type { WebContents } from 'electron'
-import { registerSenderRole, revokeSenderRole } from './senderGuard'
+import { registerSenderRole, revokeSenderRole } from './senderGuard.ts'
 
 /**
  * SEC-01 Phase 2: navigation & attachment guards for privileged views.
@@ -20,7 +20,7 @@ import { registerSenderRole, revokeSenderRole } from './senderGuard'
  * Sandboxed page views (`page` role) are intentionally NOT hardened here:
  * they are supposed to navigate anywhere, and their preload exposes no bridge.
  */
-export type PrivilegedRole = 'shell' | 'overlay' | 'popup' | 'extension-popup'
+export type PrivilegedRole = 'shell' | 'overlay' | 'popup' | 'extension-popup' | 'vault-auth'
 
 const lastWarnAt = new Map<string, number>()
 const WARN_INTERVAL_MS = 5000
@@ -98,6 +98,43 @@ export function createRendererUrlGuard(
 }
 
 /**
+ * Allowlist predicate for the password-manager auth window. Production allows
+ * only the exact bundled `vault-auth.html` file (query/hash ignored, so
+ * `?mode=...` is covered). Development additionally allows the Vite dev
+ * server, but only for that same document path — never the shell document or
+ * any other route.
+ */
+export function createVaultAuthUrlGuard(
+  authHtmlPath: string,
+  rendererUrl?: string
+): (rawUrl: string) => boolean {
+  const fileGuard = createRendererUrlGuard(authHtmlPath, undefined)
+
+  let devOrigin: string | null = null
+  if (rendererUrl) {
+    try {
+      const dev = new URL(rendererUrl)
+      if (dev.protocol === 'http:' || dev.protocol === 'https:') devOrigin = dev.origin
+    } catch {
+      devOrigin = null
+    }
+  }
+
+  return (rawUrl: string): boolean => {
+    let u: URL
+    try {
+      u = new URL(rawUrl)
+    } catch {
+      return false
+    }
+    if (u.protocol === 'file:') return fileGuard(rawUrl)
+    if (!devOrigin || (u.protocol !== 'http:' && u.protocol !== 'https:')) return false
+    if (u.origin !== devOrigin || u.username || u.password) return false
+    return u.pathname.toLowerCase() === '/vault-auth.html'
+  }
+}
+
+/**
  * Allowlist predicate for an extension popup: only URLs on the same
  * `chrome-extension://<id>` (or `moz-extension://<uuid>`) origin as the popup
  * page the view was created for. Extension popups cannot follow remote
@@ -157,6 +194,47 @@ export function hardenPrivilegedWebContents(
     warnRateLimited(
       `attach|${role}|${webContents.id}`,
       `[sec] blocked <webview> attachment in ${role} view; sender role revoked`
+    )
+  })
+}
+
+/**
+ * Hardening for the password-manager auth window (role `vault-auth`). On top
+ * of the standard privileged-view guards it:
+ *  - blocks every subframe navigation (the auth document embeds no frames),
+ *  - re-checks main-frame redirects against the same exact-document allowlist,
+ *  - always denies window.open / target=_blank.
+ * Any violation prevents the navigation and revokes the sender role.
+ */
+export function hardenVaultAuthWebContents(
+  webContents: WebContents,
+  options: { isAllowedUrl: (url: string) => boolean }
+): void {
+  const { isAllowedUrl } = options
+  const role: PrivilegedRole = 'vault-auth'
+  hardenPrivilegedWebContents(webContents, { role, isAllowedUrl })
+
+  webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
+  webContents.on('will-redirect', (event, url) => {
+    if (isAllowedUrl(url)) return
+    event.preventDefault()
+    revokeSenderRole(webContents)
+    warnRateLimited(
+      `redir|${role}|${webContents.id}`,
+      `[sec] blocked ${role} redirect to ${describeUrlForLog(url)}; sender role revoked`
+    )
+  })
+
+  // Single-argument event object in Electron 45: carries the target URL and
+  // whether the navigation is for the main frame.
+  webContents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame && isAllowedUrl(details.url)) return
+    details.preventDefault()
+    revokeSenderRole(webContents)
+    warnRateLimited(
+      `frame|${role}|${webContents.id}`,
+      `[sec] blocked ${details.isMainFrame ? 'main-frame' : 'subframe'} navigation in ${role} view to ${describeUrlForLog(details.url)}; sender role revoked`
     )
   })
 }

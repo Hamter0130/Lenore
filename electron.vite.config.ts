@@ -2,10 +2,26 @@ import { resolve } from 'path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { vaultAuthCsp } from './src/shared/vaultAuthCsp'
+
+// Phase-7 real-app tests need hooks and fake-HTTPS certificate handling. They
+// are a separate module selected HERE, at build time: a normal build resolves
+// the production stub, so test hooks never exist in production output (and no
+// runtime environment variable can turn them on). `scripts/check-production-build.mjs`
+// scans `out/` for the test module's markers and fails `npm run build` if found.
+const testBuild = process.env.LENORE_TEST_BUILD === '1'
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin()]
+    plugins: [externalizeDepsPlugin()],
+    resolve: {
+      alias: {
+        '@lenore/test-support': resolve(
+          __dirname,
+          testBuild ? 'src/main/testSupport.test.ts' : 'src/main/testSupport.prod.ts'
+        )
+      }
+    }
   },
   preload: {
     build: {
@@ -24,6 +40,8 @@ export default defineConfig({
           popupPreload: resolve(__dirname, 'src/preload/popupPreload.ts'),
           webViewPreload: resolve(__dirname, 'src/preload/webViewPreload.ts'),
           extensionPopupPreload: resolve(__dirname, 'src/preload/extensionPopupPreload.ts'),
+          // Dedicated minimal bridge for the password-manager auth window only.
+          vaultAuthPreload: resolve(__dirname, 'src/preload/vaultAuthPreload.ts'),
           // MV3 service-worker shim (registered per session via
           // registerPreloadScript type:'service-worker'); never a webContents preload.
           extensionServiceWorkerPreload: resolve(
@@ -41,6 +59,15 @@ export default defineConfig({
         '@shared': resolve('src/shared')
       }
     },
+    build: {
+      rollupOptions: {
+        input: {
+          // Main shell document + the separate password-manager auth window.
+          index: resolve(__dirname, 'src/renderer/index.html'),
+          vaultAuth: resolve(__dirname, 'src/renderer/vault-auth.html')
+        }
+      }
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -53,7 +80,9 @@ export default defineConfig({
           order: 'pre',
           handler(html, ctx) {
             const connect = ctx.server ? "'self' ws: wss: http: https:" : "'self'"
-            return html.replace('__LENORE_CONNECT_SRC__', connect)
+            return html
+              .replace('__LENORE_CONNECT_SRC__', connect)
+              .replace('__LENORE_VAULT_AUTH_CSP__', vaultAuthCsp(Boolean(ctx.server)))
           }
         }
       }

@@ -38,6 +38,9 @@ const PAGE_ONLY: Policy = ['page']
 /** Main shell plus sandboxed pages (the webview preload relays these). */
 const SHELL_PAGE: Policy = ['shell', 'page']
 
+/** Dedicated password-manager auth window only (own preload, own role). */
+const VAULT_AUTH_ONLY: Policy = ['vault-auth']
+
 // --- Channel allowlist ------------------------------------------------------
 
 export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
@@ -257,5 +260,31 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   // Find bar (a popup view; the shell opens it via main-process shortcuts)
   'lenore:find-query': POPUP_ONLY,
   'lenore:find-step': POPUP_ONLY,
-  'lenore:close-find-bar': POPUP_ONLY
+  'lenore:close-find-bar': POPUP_ONLY,
+
+  // Password manager (v1, local only). The two roles are mutually exclusive:
+  // the shell never receives the master password and the auth window never
+  // sees vault listings or stored entries. There is deliberately NO
+  // `vault:reveal` channel in v1 — passwords stay write-only for the shell.
+  'vault:open-auth': SHELL,
+  'vault:status': SHELL,
+  'vault:list': SHELL,
+  'vault:get-for-edit': SHELL,
+  'vault:save': SHELL,
+  'vault:delete': SHELL,
+  'vault:generate': SHELL,
+  'vault:copy': SHELL,
+  'vault:export': SHELL,
+  'vault:matches-tab': SHELL,
+  'vault:autofill': SHELL,
+  'vault:lock': SHELL,
+
+  'vault-auth:status': VAULT_AUTH_ONLY,
+  'vault-auth:create': VAULT_AUTH_ONLY,
+  'vault-auth:unlock': VAULT_AUTH_ONLY,
+  'vault-auth:change-master': VAULT_AUTH_ONLY,
+  'vault-auth:restore-backup': VAULT_AUTH_ONLY,
+  'vault-auth:pick-import-file': VAULT_AUTH_ONLY,
+  'vault-auth:import-file': VAULT_AUTH_ONLY,
+  'vault-auth:cancel': VAULT_AUTH_ONLY
 }

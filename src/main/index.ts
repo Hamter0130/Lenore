@@ -21,6 +21,13 @@ import { configureDrm } from './drm'
 import { IPC_ROLE_POLICIES } from './ipcPolicies'
 import { assertSenderRole, requireSenderRole, resolveSenderRole } from './senderGuard'
 import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigationGuard'
+import { createVaultAuthController, type VaultAuthController } from './vaultAuthWindow'
+import { installTestHooks } from '@lenore/test-support'
+import {
+  VAULT_DEFAULT_AUTO_LOCK_MS,
+  VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
+  type VaultAuthStatus
+} from '../shared/vaultAuth'
 import { WALLPAPER_SCHEME, resolveWallpaperPath } from './wallpaper'
 import { normalizeWebsiteTheme, websiteThemeToSource } from './websiteTheme'
 import type { BrowserSettings, GlassPreviewVars, MediaToolName, ShieldSiteRule } from '../shared/types'
@@ -110,6 +117,7 @@ app.commandLine.appendSwitch('enable-quic')
 
 let mainWindow: BrowserWindow | null = null
 let engine: BrowserEngine | null = null
+let vaultAuth: VaultAuthController | null = null
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
@@ -148,6 +156,8 @@ function bootstrapApp(): void {
   let quitting = false
 
   app.whenReady().then(async () => {
+    // Test-build-only hooks; production resolves a no-op stub at build time.
+    installTestHooks()
     // Widevine / component updater gate (Privacy panel -> DRM playback).
     // Off by default: no component-updater connection or CDM download runs.
     // Applied before any window exists (Electron 45 starts the component
@@ -209,11 +219,21 @@ function bootstrapApp(): void {
       process.env['ELECTRON_RENDERER_URL'],
       join(__dirname, '../renderer/index.html')
     )
+    // Dedicated password-manager auth window controller (phase 1 plumbing).
+    vaultAuth = createVaultAuthController({
+      getParentWindow: () => mainWindow,
+      preloadPath: join(__dirname, '../preload/vaultAuthPreload.js'),
+      authHtmlPath: join(__dirname, '../renderer/vault-auth.html'),
+      devRendererUrl: process.env['ELECTRON_RENDERER_URL']
+    })
     registerIpc(engine)
     // Closing the main window ends the browser: quit explicitly rather than
     // relying only on `window-all-closed`, so no helper window or background
     // page can keep the process tree alive after the user closed the browser.
     mainWindow.on('closed', () => {
+      // The auth window is modal to the main window; close it explicitly so no
+      // vault-auth WebContents can outlive the shell it belongs to.
+      vaultAuth?.close()
       mainWindow = null
       if (process.platform !== 'darwin' && !quitting) app.quit()
     })
@@ -379,6 +399,7 @@ function createMainWindow(): BrowserWindow {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       spellcheck: false
     }
   })
@@ -960,6 +981,60 @@ function registerIpc(eng: BrowserEngine): void {
     eng.closeTabGroupMenu(true, typeof seq === 'number' ? seq : undefined)
   })
 
+  // --- Password manager (v1, local only) — phase 1 plumbing ----------------
+  // Only the auth-window lifecycle and non-secret status exist so far. No
+  // password storage or crypto is implemented yet: every vault data channel
+  // fails closed with a typed error and the auth channels that would accept a
+  // master password return `not-implemented`. Policies in ipcPolicies.ts keep
+  // `vault:*` (shell only) and `vault-auth:*` (auth window only) disjoint.
+  handle('vault:open-auth', (_e, payload: unknown) => {
+    const mode =
+      payload && typeof payload === 'object' ? (payload as { mode?: unknown }).mode : undefined
+    if (!vaultAuth) return { ok: false, error: 'unavailable' }
+    return vaultAuth.open(mode)
+  })
+  handle('vault:status', () => ({
+    exists: false,
+    hasBackup: false,
+    locked: true,
+    autoLockMs: VAULT_DEFAULT_AUTO_LOCK_MS,
+    clipboardClearMs: VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
+    clipboardWarning: false
+  }))
+  for (const channel of [
+    'vault:list',
+    'vault:get-for-edit',
+    'vault:save',
+    'vault:delete',
+    'vault:generate',
+    'vault:copy',
+    'vault:export',
+    'vault:matches-tab',
+    'vault:autofill'
+  ]) {
+    handle(channel, () => ({ ok: false, error: 'locked' }))
+  }
+  handle('vault:lock', () => ({ ok: true }))
+
+  handle('vault-auth:status', (): VaultAuthStatus => {
+    if (!vaultAuth) {
+      return { mode: 'unlock', hasPrimary: false, hasBackup: false, backupRestorableHint: false }
+    }
+    return vaultAuth.getStatus()
+  })
+  for (const channel of [
+    'vault-auth:create',
+    'vault-auth:unlock',
+    'vault-auth:change-master',
+    'vault-auth:restore-backup',
+    'vault-auth:pick-import-file',
+    'vault-auth:import-file'
+  ]) {
+    handle(channel, () => ({ ok: false, error: 'not-implemented' }))
+  }
+  handle('vault-auth:cancel', () => {
+    vaultAuth?.close()
+  })
 }
 
 

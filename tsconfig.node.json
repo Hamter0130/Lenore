@@ -10,7 +10,11 @@
     "strict": true,
     "target": "ES2022",
     "lib": ["ES2022"],
-    "types": ["node"]
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@lenore/test-support": ["src/main/testSupport.prod.ts"]
+    }
   },
   "include": [
     "electron.vite.config.*",
@@ -18,6 +22,7 @@
     "src/preload/index.ts",
     "src/preload/overlayPreload.ts",
     "src/preload/popupPreload.ts",
+    "src/preload/vaultAuthPreload.ts",
     "src/shared/**/*"
   ]
 }

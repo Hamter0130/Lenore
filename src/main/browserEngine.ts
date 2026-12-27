@@ -198,6 +198,7 @@ import {
   createRendererUrlGuard,
   hardenPrivilegedWebContents
 } from './navigationGuard'
+import { isTestCertificateTrusted } from '@lenore/test-support'
 import {
   FUTURISTIC_FLYOUT_SLACK,
   SIDEBAR_COLLAPSED_WIDTH,
@@ -11931,6 +11932,12 @@ export class BrowserEngine {
     callback: (isTrusted: boolean) => void
   ): void => {
     event.preventDefault()
+    // Test-build-only certificate trust for fake HTTPS origins. The production
+    // module answers `false` unconditionally and contains no test logic.
+    if (isTestCertificateTrusted(url)) {
+      callback(true)
+      return
+    }
     try {
       if (wc && !wc.isDestroyed()) {
         const tabId = this.tabIdForWebContents(wc)

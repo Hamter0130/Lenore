@@ -1,0 +1,59 @@
+/**
+ * Shared contract for the password-manager auth window (phase 1 plumbing).
+ * Pure types/constants only so both Electron main, preload and the sandboxed
+ * auth renderer can import it (and unit tests can exercise it in Node).
+ */
+
+export const VAULT_AUTH_MODES = ['create', 'unlock', 'change', 'restore', 'import'] as const
+export type VaultAuthMode = (typeof VAULT_AUTH_MODES)[number]
+
+export function isVaultAuthMode(value: unknown): value is VaultAuthMode {
+  return typeof value === 'string' && (VAULT_AUTH_MODES as readonly string[]).includes(value)
+}
+
+/**
+ * Session partition for the auth window. Intentionally NOT prefixed with
+ * `persist:`: Electron keeps it in memory only, so nothing the auth document
+ * could ever touch is written to disk.
+ */
+export const VAULT_AUTH_PARTITION = 'lenore-vault-auth'
+
+/** Stub defaults exposed by `vault:status` until phase 3 implements settings. */
+export const VAULT_DEFAULT_AUTO_LOCK_MS = 5 * 60 * 1000
+export const VAULT_DEFAULT_CLIPBOARD_CLEAR_MS = 20 * 1000
+
+export type VaultAuthErrorCode =
+  | 'not-implemented'
+  | 'locked'
+  | 'vault-present'
+  | 'invalid'
+  | 'invalid-mode'
+  | 'unavailable'
+  | 'throttled'
+  | 'io-error'
+
+export type VaultAuthResult = { ok: true } | { ok: false; error: VaultAuthErrorCode }
+
+export type VaultImportPickResult =
+  | { ok: true; picked: boolean; fileName?: string }
+  | { ok: false; error: VaultAuthErrorCode }
+
+export type VaultOpenAuthResult =
+  | { ok: true }
+  | { ok: false; error: 'invalid-mode' | 'unavailable' }
+
+export interface VaultAuthStatus {
+  mode: VaultAuthMode
+  hasPrimary: boolean
+  hasBackup: boolean
+  backupRestorableHint: boolean
+}
+
+export interface VaultStatus {
+  exists: boolean
+  hasBackup: boolean
+  locked: boolean
+  autoLockMs: number
+  clipboardClearMs: number
+  clipboardWarning: boolean
+}

@@ -39,6 +39,7 @@ import type {
   UblockUpdateResult,
   WebsiteTheme
 } from '../../shared/types'
+import type { VaultAuthMode, VaultOpenAuthResult, VaultStatus } from '../../shared/vaultAuth'
 
 /**
  * SEC-01 Phase 2: shell-only bridge methods (main browser window). Never
@@ -256,6 +257,12 @@ export const shellBridge = {
     ipcRenderer.on('lenore:media-tool-notice', handler)
     return () => ipcRenderer.removeListener('lenore:media-tool-notice', handler)
   },
+  // Password manager: the shell can only open the dedicated auth window and
+  // read non-secret status. It never receives the master password or any
+  // auth-window IPC channel; vault data channels live here too as phases land.
+  openVaultAuth: (mode: VaultAuthMode): Promise<VaultOpenAuthResult> =>
+    ipcRenderer.invoke('vault:open-auth', { mode }),
+  vaultStatus: (): Promise<VaultStatus> => ipcRenderer.invoke('vault:status'),
   /** Absolute path of a dropped File (for drag-and-drop wallpaper upload). */
   getPathForFile: (file: File): string => {
     try {
