@@ -177,7 +177,10 @@ then tells the user that **older exported `.lenorevault` files still use the old
 
 - **Export:** unlocked sheet → "Export encrypted vault" → main save dialog → writes a copy of the
   current encrypted envelope (ciphertext only, no decryption) with a `.lenorevault` extension.
-  Export never writes plaintext and requires the vault to be unlocked.
+  Export never writes plaintext and requires the vault to be unlocked. Targets inside the vault
+  directory are refused after resolving symlinks/junctions on the target and its nearest existing
+  ancestor (so non-existent paths under a linked folder are caught); if resolution fails the
+  export fails closed.
 - **Import (no existing vault, or damaged primary):** from the create/restore screen → "Import
   encrypted vault" → main open dialog (main holds the chosen path; the renderer only gets a file
   name) → size cap, header/KDF limits validation → password in the auth window → derive with the

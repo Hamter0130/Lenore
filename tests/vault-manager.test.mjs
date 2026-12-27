@@ -4,7 +4,7 @@
 // folders and an injected fast/fake KDF where possible; no Electron needed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import {
@@ -1824,6 +1824,67 @@ test('exportVault cleans up temp files on write failures and aborts on lock duri
   assert.equal(existsSync(join(exportDir, 'locked-during-write.lenorevault')), false)
   assert.deepEqual(Object.keys(readDirFiles(exportDir)), [])
   assert.deepEqual(Object.keys(readDirFiles(writeDir)).sort(), ['vault.bak.json', 'vault.json'])
+}))
+
+test('exportVault resolves symlinks and junctions before rejecting targets inside the vault', withTempDir(async (dir) => {
+  const vaultDir = join(dir, 'vault-profile')
+  const exportDir = join(dir, 'exports')
+  const outsideDir = join(dir, 'outside')
+  mkdirSync(exportDir, { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  let nextTarget = null
+  const setup = makeSetup(vaultDir, {
+    autoLockMs: 60_000,
+    pickExportPath: async () => nextTarget
+  })
+  const manager = setup.manager
+  await createUnlocked(setup)
+  await addEntry(manager)
+  const vaultFilesBefore = readDirFiles(vaultDir)
+  const primaryBefore = readFileSync(vaultPaths(vaultDir).primary)
+  const backupBefore = readFileSync(vaultPaths(vaultDir).backup)
+
+  // Directory junction/symlink from the export folder into the vault folder.
+  const linkDir = join(exportDir, 'into-vault')
+  symlinkSync(vaultDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+  // Leaf link whose name already has the export extension.
+  const leafLink = join(exportDir, 'leaf-link' + EXPORT_EXTENSION)
+  symlinkSync(vaultDir, leafLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+  const refused = [
+    join(linkDir, 'escaped'),
+    join(linkDir, 'nested', 'escaped'),
+    join(linkDir, 'vault.json'),
+    join(linkDir, 'vault.bak.json'),
+    leafLink,
+    // Unresolvable path fails closed instead of being written.
+    join(exportDir, 'bad\u0000name')
+  ]
+  for (const target of refused) {
+    nextTarget = target
+    assert.deepEqual(
+      await manager.exportVault(),
+      { ok: false, error: 'invalid-input' },
+      JSON.stringify(target)
+    )
+  }
+  // Nothing was written through the links and the vault files are untouched.
+  assert.deepEqual(readDirFiles(vaultDir), vaultFilesBefore)
+  assert.deepEqual(readFileSync(vaultPaths(vaultDir).primary), primaryBefore)
+  assert.deepEqual(readFileSync(vaultPaths(vaultDir).backup), backupBefore)
+  assert.deepEqual(readdirSync(exportDir).sort(), ['into-vault', 'leaf-link.lenorevault'])
+  assert.equal(manager.isLocked(), false)
+
+  // A real path outside the vault still exports the encrypted primary bytes.
+  nextTarget = join(outsideDir, 'export')
+  assert.deepEqual(await manager.exportVault(), {
+    ok: true,
+    exported: true,
+    fileName: 'export.lenorevault'
+  })
+  assert.deepEqual(readFileSync(nextTarget + EXPORT_EXTENSION), primaryBefore)
+  assert.deepEqual(readDirFiles(vaultDir), vaultFilesBefore)
+  await manager.lock('manual')
 }))
 
 test('vault modules stay Electron-free, network-free and silent (except the adapter)', () => {

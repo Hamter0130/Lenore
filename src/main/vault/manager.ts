@@ -4,7 +4,8 @@
 // injected) so the whole lifecycle can be unit-tested in Node.
 
 import { randomBytes, randomUUID } from 'node:crypto'
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { VaultError, isVaultError } from './errors.ts'
 import {
   createVault,
@@ -212,6 +213,48 @@ function pathInsideDir(target: string, dir: string): boolean {
   }
   const rel = relative(normalize(dir), normalize(target))
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+}
+
+/**
+ * Resolve symlinks/junctions for a path that may not exist yet: resolve the
+ * nearest existing ancestor with realpath() and append the missing segments.
+ * Returns null if any step cannot be resolved so callers can fail closed.
+ */
+async function resolveRealPathLoose(value: string): Promise<string | null> {
+  try {
+    let current = resolve(value)
+    const missing: string[] = []
+    for (;;) {
+      try {
+        const real = await realpath(current)
+        return missing.length === 0 ? real : join(real, ...missing.reverse())
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | null)?.code
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') return null
+        const parent = dirname(current)
+        if (parent === current) return null
+        missing.push(basename(current))
+        current = parent
+      }
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * True when target is the vault directory itself or anything inside it, both
+ * lexically and after resolving symlinks/junctions on existing ancestors.
+ * Unresolvable paths count as inside (fail closed).
+ */
+async function pathInsideDirResolved(target: string, dir: string): Promise<boolean> {
+  if (pathInsideDir(target, dir)) return true
+  const [realTarget, realDir] = await Promise.all([
+    resolveRealPathLoose(target),
+    resolveRealPathLoose(dir)
+  ])
+  if (realTarget === null || realDir === null) return true
+  return pathInsideDir(realTarget, realDir)
 }
 
 function prepareSave(
@@ -987,7 +1030,9 @@ export class VaultManager {
    * Encrypted export (§4.5): unlocked only. Asks for a save path, then writes
    * a copy of the current encrypted primary envelope (ciphertext only, never
    * decrypted) atomically with the `.lenorevault` extension. Refuses targets
-   * inside the vault directory so an export can never overwrite vault files.
+   * inside the vault directory (resolving symlinks/junctions, including under
+   * non-existent paths) so an export can never overwrite vault files; fails
+   * closed when a path cannot be resolved.
    */
   exportVault(): Promise<VaultExportResult> {
     const generation = this.lockGeneration
@@ -1012,7 +1057,9 @@ export class VaultManager {
       const target = chosen.toLowerCase().endsWith(EXPORT_EXTENSION)
         ? chosen
         : `${chosen}${EXPORT_EXTENSION}`
-      if (pathInsideDir(target, this.dir)) return { ok: false, error: 'invalid-input' }
+      if (await pathInsideDirResolved(target, this.dir)) {
+        return { ok: false, error: 'invalid-input' }
+      }
 
       let bytes: Buffer
       try {
