@@ -8,6 +8,10 @@ electronDownload:
 afterSign: scripts/evs-vmp-after-sign.cjs
 directories:
   buildResources: resources
+# Native N-API binaries cannot be loaded from inside app.asar; unpack the
+# Argon2id binding (and its platform package) next to the archive.
+asarUnpack:
+  - "**/node_modules/@node-rs/argon2*/**"
 files:
   - "!**/.vscode/*"
   - "!src/*"
