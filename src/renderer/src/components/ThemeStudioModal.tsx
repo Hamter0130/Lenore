@@ -388,10 +388,11 @@ function fieldMappedPickerHex(raw: string): string {
 }
 
 /**
- * Memoized preset card for the Palettes grid: glowing ambient corner, faint
- * Lenore flame watermark bleeding off the top-right corner, title + copy, three
- * palette dots and an iOS-style apply switch. Only re-renders when its selected
- * state flips.
+ * Memoized preset card for the Palettes grid: a miniature browser window drawn
+ * in the palette's own gradient (toolbar, active tab, address bar), with title,
+ * copy, palette dots and an apply / connected checkmark footer. Only re-renders
+ * when its selected state flips. The preview uses flat gradients only (no
+ * images, blur or shadows) so Palettes scrolling stays cheap.
  */
 const PresetCard = React.memo<{
   preset: SpaceTheme
@@ -404,9 +405,9 @@ const PresetCard = React.memo<{
   const isOledPreset = preset.id === 'lenore-pure-black'
   const description =
     PALETTE_COPY[preset.id] ?? `${isCalm ? 'Calm' : 'Vivid'} Lenore palette for your Space.`
-  const badgeBackground = `linear-gradient(140deg, ${preset.colors[0]}, ${
-    preset.colors[preset.colors.length - 1]
-  })`
+  const badgeBackground = `linear-gradient(140deg, ${preset.colors[0]}, ${preset.colors[preset.colors.length - 1]})`
+  const browserBackground = `linear-gradient(${Math.round(preset.angle ?? 135)}deg, ${preset.colors.join(', ')})`
+  const previewLine = preset.id === 'lenore-pure-black' ? 'OLED' : preset.name
   return (
     <button
       type="button"
@@ -440,6 +441,32 @@ const PresetCard = React.memo<{
       </span>
       <span className="ts-card-title">{preset.name}</span>
       <span className="ts-card-desc">{description}</span>
+      <span className="ts-card-browser" aria-hidden="true">
+        <span className="ts-card-browser-bar" style={{ background: browserBackground }}>
+          <span className="ts-card-browser-tab">
+            <span className="ts-card-browser-tab-dot" style={{ backgroundColor: primary }} />
+            <span className="ts-card-browser-tab-name">{previewLine}</span>
+          </span>
+          <span className="ts-card-browser-tab is-idle">
+            <span className="ts-card-browser-tab-line" />
+          </span>
+          <span className="ts-card-browser-lines">
+            <span className="ts-card-browser-line" />
+            <span className="ts-card-browser-line" />
+          </span>
+        </span>
+        <span className="ts-card-browser-address">
+          <span className="ts-card-browser-pill" />
+        </span>
+        <span className="ts-card-browser-page">
+          <span className="ts-card-browser-hero" style={{ background: browserBackground }} />
+          <span className="ts-card-browser-text">
+            <span className="ts-card-browser-text-line is-wide" />
+            <span className="ts-card-browser-text-line" />
+            <span className="ts-card-browser-text-line is-short" />
+          </span>
+        </span>
+      </span>
       <span className="ts-card-foot">
         <span className="ts-card-dots" aria-hidden="true">
           {preset.colors.map((c, i) => (
@@ -448,8 +475,8 @@ const PresetCard = React.memo<{
         </span>
         <span className="ts-card-connect">
           <span className="ts-card-connect-label">{selected ? 'Connected' : 'Apply'}</span>
-          <span className="ts-switch" data-on={selected ? 'true' : 'false'} aria-hidden="true">
-            <span className="ts-switch-knob" />
+          <span className="ts-card-check" data-on={selected ? 'true' : 'false'} aria-hidden="true">
+            {selected ? <Check className="h-[13px] w-[13px]" aria-hidden="true" /> : null}
           </span>
         </span>
       </span>

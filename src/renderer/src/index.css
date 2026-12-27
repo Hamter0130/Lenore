@@ -3683,7 +3683,7 @@ select.lenore-field option {
   min-width: 0;
   height: 100%;
   min-height: 218px;
-  padding: 20px 20px 0;
+  padding: 14px 20px 0;
   border-radius: var(--ts-radius-card, 26px);
   border: 1px solid rgba(255, 255, 255, 0.07);
   background: var(--ts-card);
@@ -3794,6 +3794,7 @@ select.lenore-field option {
 .ts-card-top,
 .ts-card-title,
 .ts-card-desc,
+.ts-card-browser,
 .ts-card-foot {
   position: relative;
   z-index: 1;
@@ -3804,7 +3805,7 @@ select.lenore-field option {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 24px;
+  margin-bottom: 10px;
   flex-shrink: 0;
 }
 
@@ -3812,10 +3813,10 @@ select.lenore-field option {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
   flex-shrink: 0;
-  border-radius: 11px;
+  border-radius: 9px;
   color: #fff;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
 }
@@ -3851,7 +3852,7 @@ select.lenore-field option {
   letter-spacing: -0.01em;
   line-height: 1.3;
   color: #ffffff;
-  margin-bottom: 6px;
+  margin-bottom: 3px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3866,10 +3867,10 @@ select.lenore-field option {
   -webkit-line-clamp: 2;
   overflow: hidden;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.4;
   color: #a1a1aa;
-  min-height: 36px;
-  margin-bottom: 16px;
+  min-height: 34px;
+  margin-bottom: 8px;
   flex-shrink: 0;
 }
 
@@ -3879,7 +3880,7 @@ select.lenore-field option {
   justify-content: space-between;
   gap: 12px;
   margin: auto -20px 0;
-  padding: 13px 20px;
+  padding: 10px 20px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
@@ -3915,37 +3916,124 @@ select.lenore-field option {
   opacity: 1;
 }
 
-/* iOS-style apply switch (decorative: the whole card is the button). */
-.ts-switch {
-  position: relative;
+/* Miniature browser preview: flat toolbar/tab/address shapes painted with the
+   palette gradient. No images, blur or shadows, so it stays cheap while
+   scrolling; the card's 218px intrinsic size is unchanged. */
+.ts-card-browser {
+  display: block;
+  flex-shrink: 0;
+  margin-bottom: 8px;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(10, 10, 12, 0.72);
+}
+.ts-card-browser-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 19px;
+  padding: 0 6px;
+}
+.ts-card-browser-tab {
   display: inline-flex;
   align-items: center;
-  width: 38px;
+  gap: 5px;
+  max-width: 58%;
+  height: 13px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #18181b;
+  font-size: 7.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+.ts-card-browser-tab.is-idle {
+  background: rgba(255, 255, 255, 0.22);
+  width: 34px;
+}
+.ts-card-browser-tab-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+.ts-card-browser-tab-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ts-card-browser-tab-line {
+  width: 16px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.65);
+}
+.ts-card-browser-lines {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-left: auto;
+}
+.ts-card-browser-line {
+  display: block;
+  width: 14px;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.75);
+}
+.ts-card-browser-address {
+  display: block;
+  padding: 4px 6px 0;
+}
+.ts-card-browser-pill {
+  display: block;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+.ts-card-browser-page {
+  display: block;
+  padding: 4px 6px 5px;
+}
+.ts-card-browser-hero {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+}
+.ts-card-browser-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+.ts-card-browser-text-line {
+  display: block;
+  width: 72%;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.32);
+}
+.ts-card-browser-text-line.is-wide { width: 88%; }
+.ts-card-browser-text-line.is-short { width: 46%; }
+
+/* Selected indicator: a bordered check badge (the whole card is the button). */
+.ts-card-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
   height: 22px;
   flex-shrink: 0;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
-}
-
-.ts-switch-knob {
-  position: absolute;
-  left: 2px;
-  top: 2px;
-  width: 18px;
-  height: 18px;
   border-radius: 50%;
-  background: #fafafa;
-  transition: transform 220ms cubic-bezier(0.22, 1.32, 0.36, 1);
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  color: #fff;
+  background: transparent;
 }
-
-.ts-switch[data-on='true'] {
-  background: var(--ts-primary);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
-}
-
-.ts-switch[data-on='true'] .ts-switch-knob {
-  transform: translateX(16px);
+.ts-card-check[data-on='true'] {
+  border-color: var(--ts-primary);
+  background: color-mix(in srgb, var(--ts-primary) 32%, transparent);
 }
 
 .ts-empty {
@@ -9230,6 +9318,24 @@ select.lenore-field option {
 [data-ui-skin='journal'] .ts-card[aria-pressed='true'] {
   border-color: rgba(138, 90, 43, 0.85) !important;
   outline: none;
+}
+
+/* Journal cards stay dark swatch cards on paper: the selected check uses the
+   ochre accent so it reads on the dark surface, and the miniature browser
+   preview keeps its palette colours with a sepia hairline. */
+[data-ui-skin='journal'] .ts-card-browser {
+  border-color: rgba(138, 90, 43, 0.45) !important;
+  background: rgba(30, 22, 13, 0.72) !important;
+}
+
+[data-ui-skin='journal'] .ts-card-check {
+  border-color: rgba(138, 90, 43, 0.55);
+}
+
+[data-ui-skin='journal'] .ts-card-check[data-on='true'] {
+  border-color: var(--jn-ochre) !important;
+  background: rgba(138, 90, 43, 0.32) !important;
+  color: #fff7e6 !important;
 }
 
 [data-ui-skin='journal'] .ts-empty {
