@@ -556,10 +556,17 @@ test('importVault over a damaged primary: interruption keeps damaged bytes copya
 
       const copies = preImportFiles(dir)
       for (const name of copies) {
-        assert.deepEqual(readFileSync(join(dir, name)), damagedBytes)
+        const copy = readFileSync(join(dir, name))
+        if (name.endsWith('-backup.json')) {
+          // The backup copy is preserved alongside the damaged-primary copy.
+          assert.deepEqual(copy, base.oldBackupBytes)
+        } else {
+          assert.deepEqual(copy, damagedBytes)
+        }
       }
       if (primaryState === 'imported') {
-        assert.ok(copies.length >= 1, `no damaged-bytes copy at ${JSON.stringify(context)}`)
+        assert.ok(copies.length >= 2, `missing copies at ${JSON.stringify(context)}`)
+        assert.ok(copies.some((name) => name.endsWith('-backup.json')))
       }
     },
     secrets
@@ -624,10 +631,17 @@ test('importVault over an oversized primary: interruption keeps oversized bytes 
 
       const copies = preImportFiles(dir)
       for (const name of copies) {
-        assert.deepEqual(readFileSync(join(dir, name)), oversizedBytes)
+        const copy = readFileSync(join(dir, name))
+        if (name.endsWith('-backup.json')) {
+          // The backup copy is preserved alongside the oversized-primary copy.
+          assert.deepEqual(copy, base.oldBackupBytes)
+        } else {
+          assert.deepEqual(copy, oversizedBytes)
+        }
       }
       if (primaryState === 'imported') {
-        assert.ok(copies.length >= 1, `no oversized-bytes copy at ${JSON.stringify(context)}`)
+        assert.ok(copies.length >= 2, `missing copies at ${JSON.stringify(context)}`)
+        assert.ok(copies.some((name) => name.endsWith('-backup.json')))
       }
     },
     secrets

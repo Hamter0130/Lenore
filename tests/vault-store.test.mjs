@@ -617,8 +617,22 @@ test('importVault over a damaged primary requires explicit confirmation and keep
   assert.equal(imported.currentAuthenticated, false)
   assert.equal(typeof imported.preImportCopyPath, 'string')
   assert.deepEqual(readFileSync(imported.preImportCopyPath), damagedBytes)
+  // The backup is never modified or deleted, and a timestamped copy of it is
+  // preserved alongside the copy of the damaged primary.
+  assert.equal(typeof imported.preImportBackupCopyPath, 'string')
+  assert.notEqual(imported.preImportBackupCopyPath, imported.preImportCopyPath)
+  assert.deepEqual(readFileSync(imported.preImportBackupCopyPath), backupBytes)
   assert.deepEqual(readFileSync(join(target, PRIMARY_FILE)), importedBytes)
   assert.deepEqual(readFileSync(join(target, BACKUP_FILE)), backupBytes)
+  assert.deepEqual(
+    readdirSync(target).sort(),
+    [
+      BACKUP_FILE,
+      PRIMARY_FILE,
+      imported.preImportCopyPath.split(/[\\/]/).pop(),
+      imported.preImportBackupCopyPath.split(/[\\/]/).pop()
+    ].sort()
+  )
   assert.deepEqual(imported.payload, importedPayload)
   assert.deepEqual(await tryOpenBackupPayload(target, OLD_PASSWORD), currentV1)
   imported.key.fill(0)
@@ -754,6 +768,29 @@ test('importVault over a damaged or oversized primary copies raw bytes first and
   assert.deepEqual(readFileSync(join(target, BACKUP_FILE)), backupBytes)
   assert.deepEqual(readdirSync(target).sort(), [BACKUP_FILE, PRIMARY_FILE])
 
+  // A failure while copying the backup (after the primary copy succeeded) must
+  // also abort the import, leaving both originals intact and undeleted.
+  let copyCalls = 0
+  const failingBackupCopyFs = {
+    ...nodeVaultFs,
+    async copyFile(from, to) {
+      copyCalls += 1
+      if (copyCalls === 2) throw new VaultError('io-error', 'backup-copy-injected')
+      return nodeVaultFs.copyFile(from, to)
+    }
+  }
+  await expectReject(
+    importVault({
+      ...base,
+      replace: { confirmed: true, allowDamagedCurrent: true },
+      fs: failingBackupCopyFs
+    }),
+    'io-error'
+  )
+  assert.equal(copyCalls, 2)
+  assert.deepEqual(readFileSync(join(target, PRIMARY_FILE)), oversizedBytes)
+  assert.deepEqual(readFileSync(join(target, BACKUP_FILE)), backupBytes)
+
   const imported = await importVault({
     ...base,
     replace: { confirmed: true, allowDamagedCurrent: true }
@@ -762,6 +799,10 @@ test('importVault over a damaged or oversized primary copies raw bytes first and
   assert.equal(typeof imported.preImportCopyPath, 'string')
   // The raw oversized bytes are preserved byte-for-byte in the timestamped file.
   assert.deepEqual(readFileSync(imported.preImportCopyPath), oversizedBytes)
+  // And the backup is copied too, while the original backup stays untouched.
+  assert.equal(typeof imported.preImportBackupCopyPath, 'string')
+  assert.match(imported.preImportBackupCopyPath, /-backup\.json$/)
+  assert.deepEqual(readFileSync(imported.preImportBackupCopyPath), backupBytes)
   assert.deepEqual(readFileSync(join(target, PRIMARY_FILE)), importedBytes)
   assert.deepEqual(readFileSync(join(target, BACKUP_FILE)), backupBytes)
   imported.key.fill(0)

@@ -1274,9 +1274,19 @@ test('pickImportFile and importFile adopt an imported vault with confirmation an
   })
   await current.lock('manual')
   await current.pickImportFile()
+  // A locked vault cannot be authenticated without its master password: the
+  // damaged-current path requires BOTH explicit confirmation flags.
+  assert.deepEqual(await current.importFile(IMPORT_PASSWORD), {
+    ok: false,
+    error: 'current-vault-damaged'
+  })
   assert.deepEqual(await current.importFile(IMPORT_PASSWORD, { confirmReplace: true }), {
     ok: false,
-    error: 'locked'
+    error: 'current-vault-damaged'
+  })
+  assert.deepEqual(await current.importFile(IMPORT_PASSWORD, { allowDamagedCurrent: true }), {
+    ok: false,
+    error: 'confirmation-required'
   })
   assert.deepEqual(await current.unlock(OLD_PASSWORD), { ok: true })
 
@@ -1349,11 +1359,133 @@ test('pickImportFile and importFile adopt an imported vault with confirmation an
   assert.deepEqual(readFileSync(vaultPaths(damagedDir).primary), importBytes)
   assert.deepEqual(readFileSync(vaultPaths(damagedDir).backup), damagedBackupBefore)
   const damagedFiles = readDirFiles(damagedDir)
-  const damagedPreImport = Object.keys(damagedFiles).filter((n) => n.startsWith('vault.pre-import-'))
+  const damagedPreImport = Object.keys(damagedFiles).filter(
+    (n) => n.startsWith('vault.pre-import-') && !n.endsWith('-backup.json')
+  )
+  const damagedBackupCopies = Object.keys(damagedFiles).filter((n) => n.endsWith('-backup.json'))
   assert.equal(damagedPreImport.length, 1)
+  assert.equal(damagedPreImport.length + damagedBackupCopies.length, 2)
   assert.equal(damagedFiles[damagedPreImport[0]].toString('utf8'), 'corrupt primary bytes')
+  assert.deepEqual(damagedFiles[damagedBackupCopies[0]], damagedBackupBefore)
   assert.equal((await damaged.list()).entries[0].title, 'Imported Entry')
 
+  rmSync(importFileDir, { recursive: true, force: true })
+}))
+
+test('damaged primary that cannot be unlocked can be replaced by import after confirmation with copies of primary and backup', withTempDir(async (dir) => {
+  const payload = {
+    entries: [
+      {
+        id: 'imp-1',
+        title: 'Imported Entry',
+        url: 'https://imported.example.test/login',
+        origin: 'https://imported.example.test',
+        username: 'imported-user',
+        password: 'FAKE-IMPORTED-PASSWORD',
+        notes: 'imported note'
+      }
+    ]
+  }
+  const { file: importFile, bytes: importBytes } = await writeImportedEnvelope(
+    IMPORT_PASSWORD,
+    payload,
+    'locked-damaged'
+  )
+  const importFileDir = join(importFile, '..')
+
+  // Build a vault with two generations so a backup exists, then lock and
+  // corrupt the primary. A fresh manager models a restart where the vault can
+  // never be unlocked again.
+  const vaultDir = join(dir, 'vault')
+  const setup = makeSetup(vaultDir, { autoLockMs: 60000 })
+  await createUnlocked(setup)
+  await addEntry(setup.manager, PASSWORD_A, { title: 'Damaged Entry' })
+  await setup.manager.save({
+    title: 'Damaged Second',
+    url: 'https://damaged2.example.test/',
+    username: 'damaged2',
+    password: PASSWORD_B
+  })
+  await setup.manager.lock('manual')
+  const backupBefore = readFileSync(vaultPaths(vaultDir).backup)
+  const damagedBytes = Buffer.from('DAMAGED PRIMARY THAT CANNOT BE UNLOCKED', 'utf8')
+  writeFileSync(vaultPaths(vaultDir).primary, damagedBytes)
+
+  const restarted = makeSetup(vaultDir, {
+    pickImportPath: async () => importFile,
+    autoLockMs: 60000
+  })
+  const manager = restarted.manager
+  assert.equal(manager.isLocked(), true)
+  // Unlocking the damaged vault fails and makes no changes.
+  assert.deepEqual(await manager.unlock(OLD_PASSWORD), { ok: false, error: 'unavailable' })
+  assert.deepEqual(readFileSync(vaultPaths(vaultDir).primary), damagedBytes)
+  assert.deepEqual(readFileSync(vaultPaths(vaultDir).backup), backupBefore)
+
+  assert.deepEqual(await manager.pickImportFile(), {
+    ok: true,
+    picked: true,
+    fileName: 'locked-damaged.lenorevault'
+  })
+  // Without explicit damaged-current confirmation nothing changes.
+  assert.deepEqual(await manager.importFile(IMPORT_PASSWORD), {
+    ok: false,
+    error: 'current-vault-damaged'
+  })
+  assert.deepEqual(await manager.importFile(IMPORT_PASSWORD, { confirmReplace: true }), {
+    ok: false,
+    error: 'current-vault-damaged'
+  })
+  assert.deepEqual(await manager.importFile(IMPORT_PASSWORD, { allowDamagedCurrent: true }), {
+    ok: false,
+    error: 'confirmation-required'
+  })
+  assert.deepEqual(
+    await manager.importFile('wrong-imported-password', {
+      confirmReplace: true,
+      allowDamagedCurrent: true
+    }),
+    { ok: false, error: 'invalid' }
+  )
+  assert.deepEqual(readFileSync(vaultPaths(vaultDir).primary), damagedBytes)
+  assert.deepEqual(readFileSync(vaultPaths(vaultDir).backup), backupBefore)
+  assert.deepEqual(
+    Object.keys(readDirFiles(vaultDir)).sort(),
+    ['vault.bak.json', 'vault.json']
+  )
+  assert.equal(manager.isLocked(), true)
+
+  // Both flags set after the user confirms: replace the primary, keep copies of
+  // the damaged primary AND the backup, and never delete either original.
+  assert.deepEqual(
+    await manager.importFile(IMPORT_PASSWORD, {
+      confirmReplace: true,
+      allowDamagedCurrent: true
+    }),
+    { ok: true }
+  )
+  assert.equal(manager.isLocked(), false)
+  assert.deepEqual((await manager.list()).entries[0].title, 'Imported Entry')
+  assert.deepEqual(readFileSync(vaultPaths(vaultDir).primary), importBytes)
+  assert.deepEqual(readFileSync(vaultPaths(vaultDir).backup), backupBefore)
+  const files = readDirFiles(vaultDir)
+  const primaryCopies = Object.keys(files).filter(
+    (name) => name.startsWith('vault.pre-import-') && !name.endsWith('-backup.json')
+  )
+  const backupCopies = Object.keys(files).filter((name) => name.endsWith('-backup.json'))
+  assert.equal(primaryCopies.length, 1)
+  assert.equal(backupCopies.length, 1)
+  assert.deepEqual(files[primaryCopies[0]], damagedBytes)
+  assert.deepEqual(files[backupCopies[0]], backupBefore)
+  assert.equal(files['vault.bak.json'] !== undefined, true)
+  assertNoPlaintextInDir(vaultDir, [
+    'FAKE-IMPORTED-PASSWORD',
+    PASSWORD_A,
+    PASSWORD_B,
+    'Damaged Entry',
+    'Damaged Second'
+  ])
+  await manager.lock('manual')
   rmSync(importFileDir, { recursive: true, force: true })
 }))
 

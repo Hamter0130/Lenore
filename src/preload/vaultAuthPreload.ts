@@ -35,8 +35,10 @@ export const vaultAuthApi = {
     ipcRenderer.invoke('vault-auth:pick-import-file'),
   /**
    * Import the chosen encrypted vault (password unlocks the imported file).
-   * Replacing an existing unlocked vault requires confirmReplace (and, for a
-   * current vault that cannot be authenticated, allowDamagedCurrent).
+   * Replacing an existing unlocked vault requires confirmReplace. Replacing a
+   * locked or damaged current vault that cannot be authenticated requires both
+   * confirmReplace and allowDamagedCurrent; main keeps timestamped copies of
+   * the current primary and backup and never deletes either.
    */
   importFile: (
     password: string,

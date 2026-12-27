@@ -950,19 +950,32 @@ export class VaultManager {
           | { confirmed: boolean; currentKey?: Buffer; allowDamagedCurrent?: boolean }
           | undefined
         if (presence.hasPrimary || presence.hasBackup) {
-          // Importing over an existing vault requires the current vault to be
-          // unlocked/authenticated with its own key plus explicit confirmation.
+          // Importing over an existing unlocked vault authenticates it with its
+          // own key and requires explicit confirmation. When the vault is
+          // locked, main cannot authenticate the primary at all (it may be
+          // damaged or the master password may be lost): the imported vault may
+          // still replace it, but only after the user explicitly confirms the
+          // damaged-current path, and the store keeps timestamped copies of
+          // both the existing primary and the backup before replacing anything.
           const current = this.unlocked
-          if (generation !== this.lockGeneration || !current) {
-            return { ok: false, error: 'locked' }
-          }
-          if (options.confirmReplace !== true) {
-            return { ok: false, error: 'confirmation-required' }
-          }
-          replace = {
-            confirmed: true,
-            currentKey: current.key,
-            allowDamagedCurrent: options.allowDamagedCurrent === true
+          const unlocked = generation === this.lockGeneration && current !== null
+          if (!unlocked) {
+            if (options.allowDamagedCurrent !== true) {
+              return { ok: false, error: 'current-vault-damaged' }
+            }
+            if (options.confirmReplace !== true) {
+              return { ok: false, error: 'confirmation-required' }
+            }
+            replace = { confirmed: true, allowDamagedCurrent: true }
+          } else {
+            if (options.confirmReplace !== true) {
+              return { ok: false, error: 'confirmation-required' }
+            }
+            replace = {
+              confirmed: true,
+              currentKey: current.key,
+              allowDamagedCurrent: options.allowDamagedCurrent === true
+            }
           }
         }
 

@@ -688,11 +688,15 @@ function timestampSlug(date: Date): string {
 async function uniquePreImportPath(
   fs: VaultFs,
   dir: string,
-  clock: Date
+  clock: Date,
+  suffix = ''
 ): Promise<string> {
   const stamp = timestampSlug(clock)
   for (let i = 1; i <= 1000; i++) {
-    const name = i === 1 ? `vault.pre-import-${stamp}.json` : `vault.pre-import-${stamp}-${i}.json`
+    const name =
+      i === 1
+        ? `vault.pre-import-${stamp}${suffix}.json`
+        : `vault.pre-import-${stamp}-${i}${suffix}.json`
     const candidate = join(dir, name)
     let exists: boolean
     try {
@@ -732,7 +736,9 @@ export interface ImportVaultOptions {
  *  - If any vault file exists, requires confirmation and saves a timestamped
  *    copy of the current primary (authenticated with currentKey when it
  *    authenticates; otherwise a copy of the damaged bytes) BEFORE replacing the
- *    primary. The backup is never touched/overwritten by import.
+ *    primary. When the current vault cannot be authenticated and a backup
+ *    exists, a timestamped copy of the backup is kept as well. The backup
+ *    itself is never touched, overwritten or deleted by import.
  *  - Writes the imported envelope atomically as the active vault.
  */
 export async function importVault(options: ImportVaultOptions): Promise<{
@@ -740,6 +746,7 @@ export async function importVault(options: ImportVaultOptions): Promise<{
   envelopeBytes: Buffer
   payload: VaultPayload
   preImportCopyPath: string | null
+  preImportBackupCopyPath: string | null
   currentAuthenticated: boolean | null
 }> {
   const fs = resolveFs(options)
@@ -778,6 +785,7 @@ export async function importVault(options: ImportVaultOptions): Promise<{
 
     const paths = vaultPaths(options.dir)
     let preImportCopyPath: string | null = null
+    let preImportBackupCopyPath: string | null = null
     let currentAuthenticated: boolean | null = null
 
     if (existing) {
@@ -825,8 +833,21 @@ export async function importVault(options: ImportVaultOptions): Promise<{
         currentAuthenticated = authenticated
         preImportCopyPath = await uniquePreImportPath(fs, options.dir, clock)
         await atomicCopyRaw(fs, options.dir, paths.primary, preImportCopyPath)
+        if (state.hasBackup && !authenticated) {
+          // An unauthenticated/damaged current vault: preserve a timestamped
+          // copy of the only backup as well. The backup file itself stays
+          // untouched and is never deleted.
+          preImportBackupCopyPath = await uniquePreImportPath(
+            fs,
+            options.dir,
+            clock,
+            '-backup'
+          )
+          await atomicCopyRaw(fs, options.dir, paths.backup, preImportBackupCopyPath)
+        }
       } else if (state.hasBackup) {
-        // Missing primary with an existing backup: copy the backup too.
+        // Missing primary with an existing backup: copy the backup (the only
+        // existing vault copy) before writing the new primary.
         currentAuthenticated = false
         preImportCopyPath = await uniquePreImportPath(fs, options.dir, clock)
         await atomicCopyRaw(fs, options.dir, paths.backup, preImportCopyPath)
@@ -844,6 +865,7 @@ export async function importVault(options: ImportVaultOptions): Promise<{
         envelopeBytes: importedBytes,
         payload: opened.payload,
         preImportCopyPath,
+        preImportBackupCopyPath,
         currentAuthenticated
       }
     }
@@ -855,6 +877,7 @@ export async function importVault(options: ImportVaultOptions): Promise<{
       envelopeBytes: importedBytes,
       payload: opened.payload,
       preImportCopyPath: null,
+      preImportBackupCopyPath: null,
       currentAuthenticated: null
     }
   } catch (error) {

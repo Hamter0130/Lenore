@@ -208,6 +208,32 @@ body {
   opacity: 0.85;
 }
 
+.auth-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid rgba(255, 138, 138, 0.45);
+  border-radius: 8px;
+  background: rgba(255, 138, 138, 0.08);
+}
+
+.auth-confirm[hidden] {
+  display: none;
+}
+
+.auth-confirm-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #ffd2d2;
+  user-select: text;
+}
+
+.auth-confirm .auth-actions {
+  margin-top: 2px;
+}
+
 .auth-message {
   margin: 2px 0 0;
   min-height: 18px;

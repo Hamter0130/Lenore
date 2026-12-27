@@ -92,6 +92,14 @@ function messageForError(code: VaultAuthErrorCode): string {
       return 'The vault is not available right now.'
     case 'io-error':
       return 'The vault files could not be read or written.'
+    case 'invalid-mode':
+      return 'The password window was opened with an unknown mode. Close it and try again.'
+    case 'cancelled':
+      return 'Cancelled. Nothing was changed.'
+    case 'confirmation-required':
+      return 'Confirm that you want to replace the current vault.'
+    case 'current-vault-damaged':
+      return 'The current vault is locked or damaged and could not be authenticated.'
     default:
       return 'Something went wrong. Nothing was changed.'
   }
@@ -196,7 +204,43 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
   const message = el('p', 'auth-message')
   message.setAttribute('role', 'status')
   message.setAttribute('aria-live', 'polite')
+
+  // Explicit replacement confirmation for import over an existing, locked or
+  // damaged vault. The master password is never kept after the request ends;
+  // it only stays in a local variable while this prompt is open.
+  let resolveConfirm: ((confirmed: boolean) => void) | null = null
+  const confirmBox = el('div', 'auth-confirm')
+  const confirmText = el('p', 'auth-confirm-text')
+  const confirmReplace = el('button', 'btn-primary', 'Replace vault')
+  confirmReplace.type = 'button'
+  const confirmKeep = el('button', 'btn-secondary', 'Keep current vault')
+  confirmKeep.type = 'button'
+  const confirmActions = el('div', 'auth-actions')
+  confirmActions.append(confirmReplace, confirmKeep)
+  confirmBox.append(confirmText, confirmActions)
+  confirmBox.hidden = true
+  const askConfirm = (code: 'confirmation-required' | 'current-vault-damaged'): Promise<boolean> => {
+    confirmText.textContent =
+      code === 'current-vault-damaged'
+        ? 'The current vault is locked or damaged and could not be authenticated. Lenore will keep timestamped copies of the current vault and its backup before replacing anything, and will never delete either. Replace the active vault with the imported file?'
+        : 'An existing vault was found. A timestamped copy of the current vault will be kept and the existing backup will not be changed or deleted. Replace the active vault with the imported file?'
+    confirmBox.hidden = false
+    confirmReplace.focus()
+    return new Promise<boolean>((resolve) => {
+      resolveConfirm = resolve
+    })
+  }
+  const finishConfirm = (confirmed: boolean): void => {
+    confirmBox.hidden = true
+    const resolve = resolveConfirm
+    resolveConfirm = null
+    resolve?.(confirmed)
+  }
+  confirmReplace.addEventListener('click', () => finishConfirm(true))
+  confirmKeep.addEventListener('click', () => finishConfirm(false))
+
   body.appendChild(form)
+  body.appendChild(confirmBox)
   body.appendChild(message)
   shell.appendChild(body)
   root.appendChild(shell)
@@ -217,6 +261,7 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
     event.preventDefault()
     void (async () => {
       let result: VaultAuthResult | null = null
+      let importSecret = ''
       setBusy(true)
       try {
         if (mode === 'create') {
@@ -248,14 +293,32 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
           const [password] = readAndClear(fields.unlock!)
           result = await window.vaultAuth.restoreBackup(password)
         } else {
-          const [password] = readAndClear(fields.importPassword!)
-          result = await window.vaultAuth.importFile(password)
+          ;[importSecret] = readAndClear(fields.importPassword!)
+          result = await window.vaultAuth.importFile(importSecret)
+          if (
+            !result.ok &&
+            (result.error === 'confirmation-required' || result.error === 'current-vault-damaged')
+          ) {
+            const confirmed = await askConfirm(result.error)
+            if (!confirmed) {
+              importSecret = ''
+              showMessage('Import cancelled. Nothing was changed.', false)
+              return
+            }
+            result = await window.vaultAuth.importFile(importSecret, {
+              confirmReplace: true,
+              allowDamagedCurrent: true
+            })
+          }
+          importSecret = ''
         }
         if (result && !result.ok) showMessage(messageForError(result.error), true)
         else if (result && result.ok) showMessage('Done.', false)
       } catch {
+        importSecret = ''
         showMessage('Something went wrong. Nothing was changed.', true)
       } finally {
+        importSecret = ''
         setBusy(false)
       }
     })()
