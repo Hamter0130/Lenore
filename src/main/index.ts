@@ -248,6 +248,10 @@ function bootstrapApp(): void {
       process.env['ELECTRON_RENDERER_URL'],
       join(__dirname, '../renderer/index.html')
     )
+    // Warm the active Space's session (uBlock Origin load) now, in parallel
+    // with the rest of window/vault startup. The fail-closed readiness gate is
+    // unchanged: external documents still wait for readyToFilter.
+    engine.warmActiveSpaceSession()
     // Local-only password manager: main owns the keys, decrypted vault state,
     // operation queue, rate limiting, auto-lock and clipboard policy. The
     // renderers only ever receive the shell/auth IPC surfaces.

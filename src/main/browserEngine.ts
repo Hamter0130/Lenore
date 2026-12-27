@@ -886,6 +886,10 @@ export class BrowserEngine {
   private rendererHtmlPath: string
   /** Allowlist predicate for privileged shell-preload views (bundled renderer or dev server). */
   private isTrustedRendererUrl: (url: string) => boolean
+  /** In-flight Space session setup keyed by partition, so concurrent warmups share one task. */
+  private spaceSessionTasks = new Map<string, Promise<Session>>()
+  /** Active Space session warmup kicked off as early as startup allows. */
+  private activeSpaceWarmup: { spaceId: string; promise: Promise<void> } | null = null
 
   constructor(rendererUrl: string | undefined, rendererHtmlPath: string) {
     this.rendererUrl = rendererUrl
@@ -1176,7 +1180,14 @@ export class BrowserEngine {
       this.setWebsiteTheme(
         normalizeWebsiteTheme(activeSpace.theme.websiteAppearance ?? store.settings.websiteTheme)
       )
-      await this.ensureSpaceSession(activeSpace)
+      // Reuse the early warmup task if index.ts already kicked it off; never
+      // run the active Space's initial session setup twice.
+      const warm = this.activeSpaceWarmup
+      if (warm && warm.spaceId === activeSpace.id) {
+        await warm.promise
+      } else {
+        await this.ensureSpaceSession(activeSpace)
+      }
     }
 
     const startup = store.settings.startupBehavior ?? 'continue'
@@ -1361,8 +1372,43 @@ export class BrowserEngine {
     this.ublockReadyHooks.delete(partition)
   }
 
-  private async ensureSpaceSession(space: Space): Promise<Session> {
+  /**
+   * Starts the active Space's session setup (and therefore uBlock Origin's
+   * background load) as early as the app is ready, in parallel with the rest
+   * of startup. Idempotent: repeated calls share the same in-flight task, and
+   * uBlock Origin itself deduplicates loading per partition. The external-load
+   * gate remains closed until `readyToFilter`, so this never weakens fail-closed
+   * protection.
+   */
+  warmActiveSpaceSession(): void {
+    const store = storeManager.get()
+    const activeSpace =
+      store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+    if (!activeSpace) return
+    if (this.activeSpaceWarmup?.spaceId === activeSpace.id) return
+    const promise = this.ensureSpaceSession(activeSpace).then(() => undefined)
+    // Keep the early task from becoming an unhandled rejection; init() still
+    // awaits the same promise and surfaces any failure there.
+    promise.catch((err) => {
+      console.warn('[Startup] Active Space session warmup failed:', err)
+    })
+    this.activeSpaceWarmup = { spaceId: activeSpace.id, promise }
+  }
+
+  private ensureSpaceSession(space: Space): Promise<Session> {
     const partition = this.ensureEphemeralPartition(space)
+    const inFlight = this.spaceSessionTasks.get(partition)
+    if (inFlight) return inFlight
+    const task = this.setupSpaceSession(space, partition).finally(() => {
+      if (this.spaceSessionTasks.get(partition) === task) {
+        this.spaceSessionTasks.delete(partition)
+      }
+    })
+    this.spaceSessionTasks.set(partition, task)
+    return task
+  }
+
+  private async setupSpaceSession(space: Space, partition: string): Promise<Session> {
     const ses = session.fromPartition(partition)
     // PRIV-01: clean, Chrome-aligned User-Agent per Space session (no
     // "Electron/<ver>" token). Set before any WebContents exists for this

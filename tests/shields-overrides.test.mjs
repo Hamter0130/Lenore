@@ -280,8 +280,14 @@ test('uBlock Origin is reported loaded only once its background can actually fil
   assert.ok(wait.includes('readyToFilter === true'), 'checks uBO readyToFilter')
   assert.ok(wait.includes("w.getType() === 'backgroundPage'"), 'looks at the extension background page')
   assert.ok(wait.includes('Date.now() < deadline'), 'bounded wait')
-  // Every Space session is awaited before its first tab can load.
+  // Every Space session is awaited before its first tab can load. The public
+  // wrapper dedupes setupSpaceSession per partition; the setup awaits configure.
   const engine = read('../src/main/browserEngine.ts')
-  const ensure = engine.slice(engine.indexOf('private async ensureSpaceSession('), engine.indexOf('private handleSessionCreated ='))
-  assert.ok(ensure.indexOf('await adblockManager.configureSession(') > 0)
+  const wrapperStart = engine.indexOf('private ensureSpaceSession(')
+  const wrapper = engine.slice(wrapperStart, engine.indexOf('private async setupSpaceSession(', wrapperStart))
+  assert.ok(wrapperStart > 0 && wrapper.includes('this.spaceSessionTasks.get(partition)'))
+  assert.ok(wrapper.includes('this.spaceSessionTasks.set(partition, task)'))
+  const setupStart = engine.indexOf('private async setupSpaceSession(')
+  const setup = engine.slice(setupStart, engine.indexOf('private handleSessionCreated =', setupStart))
+  assert.ok(setupStart > 0 && setup.indexOf('await adblockManager.configureSession(') > 0)
 })
