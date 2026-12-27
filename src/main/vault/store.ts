@@ -400,7 +400,7 @@ export async function openVault(options: OpenVaultOptions): Promise<{
 }
 
 export async function openPrimary(
-  options: OpenVaultOptions & { dir: string; fs?: VaultFs }
+  options: Omit<OpenVaultOptions, 'raw'> & { dir: string; fs?: VaultFs }
 ): Promise<{
   key: Buffer
   payload: VaultPayload
@@ -415,7 +415,7 @@ export async function openPrimary(
 }
 
 export async function openBackup(
-  options: OpenVaultOptions & { dir: string; fs?: VaultFs }
+  options: Omit<OpenVaultOptions, 'raw'> & { dir: string; fs?: VaultFs }
 ): Promise<{
   key: Buffer
   payload: VaultPayload

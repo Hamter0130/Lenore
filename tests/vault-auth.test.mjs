@@ -327,7 +327,22 @@ test('shell/overlay/popup/page preloads never reach vault-auth channels', () => 
 
   const shellBridge = read('../src/preload/bridge/shell.ts')
   const vaultChannels = [...shellBridge.matchAll(/'((?:vault|vault-auth):[^']+)'/g)].map((m) => m[1])
-  assert.deepEqual([...new Set(vaultChannels)].sort(), ['vault:open-auth', 'vault:status'])
+  assert.deepEqual([...new Set(vaultChannels)].sort(), [
+    'vault:autofill',
+    'vault:changed',
+    'vault:copy',
+    'vault:delete',
+    'vault:export',
+    'vault:generate',
+    'vault:get-for-edit',
+    'vault:list',
+    'vault:lock',
+    'vault:locked',
+    'vault:matches-tab',
+    'vault:open-auth',
+    'vault:save',
+    'vault:status'
+  ])
 })
 
 test('main window and vault auth window are explicitly sandboxed', () => {
@@ -355,15 +370,52 @@ test('main window and vault auth window are explicitly sandboxed', () => {
   assert.match(authWindow, /hardenVaultAuthWebContents/)
 })
 
-test('vault IPC handlers fail closed and the shell only gets status/open-auth', () => {
+test('vault IPC handlers are wired to the manager; deferred channels fail closed', () => {
   const main = read('../src/main/index.ts')
   const start = main.indexOf('// --- Password manager')
   assert.ok(start > 0)
   const vaultIpc = main.slice(start)
   assert.match(vaultIpc, /handle\('vault:open-auth'/)
   assert.match(vaultIpc, /handle\('vault:status'/)
-  assert.match(vaultIpc, /error: 'not-implemented'/)
-  assert.match(vaultIpc, /error: 'locked'/)
+  // Phase 5/6 channels are explicitly deferred and fail closed.
+  assert.match(
+    vaultIpc,
+    /for \(const channel of \['vault:export', 'vault:matches-tab', 'vault:autofill'\]\) \{\s*handle\(channel, \(\) => \(\{ ok: false, error: 'not-implemented' \}\)\)/
+  )
+  // No Phase 3 channel returns a blanket not-implemented from main itself;
+  // real work is delegated to the manager.
+  for (const call of [
+    'vaultManager.list(',
+    'vaultManager.getForEdit(',
+    'vaultManager.save(',
+    'vaultManager.remove(',
+    'vaultManager.generate(',
+    'vaultManager.copy(',
+    'vaultManager.status()',
+    'vaultManager.create(',
+    'vaultManager.unlock(',
+    'vaultManager.changeMaster(',
+    'vaultManager.restoreBackup(',
+    'vaultManager.pickImportFile()',
+    'vaultManager.importFile(',
+    "vaultManager.lock('manual')",
+    'cancelAuth()'
+  ]) {
+    assert.ok(vaultIpc.includes(call), `missing manager call ${call}`)
+  }
+  // Only vault-auth:create/unlock/change-master/restore-backup/import-file
+  // close the auth window, and only when the manager reported success.
+  assert.equal((vaultIpc.match(/if \(result\.ok\) vaultAuth\?\.close\(\)/g) || []).length, 5)
+  assert.match(main, /dir: vaultDirFor\(app\.getPath\('userData'\)\)/)
+  assert.match(main, /createElectronVaultClipboard\(\)/)
+  assert.match(main, /clipboard: createElectronVaultClipboard\(\)/)
+  assert.match(main, /closeAuthWindow: \(\) => vaultAuth\?\.close\(\)/)
+  assert.match(main, /onClosed: \(\) => vaultManager\?\.cancelAuth\(\)/)
+  assert.match(main, /powerMonitor\.on\('lock-screen'/)
+  assert.match(main, /powerMonitor\.on\('suspend'/)
+  assert.match(main, /powerMonitor\.on\('shutdown'/)
+  assert.match(main, /vaultManager\?\.lock\('window-closed'\)/)
+  assert.match(main, /vaultManager\.lock\('quit'\)/)
   assert.doesNotMatch(vaultIpc, /vault:reveal/)
   for (const channel of [...SHELL_VAULT_CHANNELS, ...AUTH_VAULT_CHANNELS]) {
     assert.ok(vaultIpc.includes(`'${channel}'`), `missing handler for ${channel}`)

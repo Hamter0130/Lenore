@@ -40,6 +40,20 @@ import type {
   WebsiteTheme
 } from '../../shared/types'
 import type { VaultAuthMode, VaultOpenAuthResult, VaultStatus } from '../../shared/vaultAuth'
+import type {
+  VaultChangedEvent,
+  VaultCopyField,
+  VaultCopyResult,
+  VaultDeleteResult,
+  VaultGenerateInput,
+  VaultGenerateResult,
+  VaultGetForEditResult,
+  VaultListResult,
+  VaultLockedEvent,
+  VaultSaveInput,
+  VaultSaveResult,
+  VaultShellResult
+} from '../../shared/vault'
 
 /**
  * SEC-01 Phase 2: shell-only bridge methods (main browser window). Never
@@ -257,12 +271,47 @@ export const shellBridge = {
     ipcRenderer.on('lenore:media-tool-notice', handler)
     return () => ipcRenderer.removeListener('lenore:media-tool-notice', handler)
   },
-  // Password manager: the shell can only open the dedicated auth window and
-  // read non-secret status. It never receives the master password or any
-  // auth-window IPC channel; vault data channels live here too as phases land.
+  // Password manager: shell-only, write-only vault surface. The shell never
+  // receives the master password, any auth-window IPC channel, stored
+  // passwords or a reveal channel; `vaultCopy` returns only the clear
+  // timeout and exclusion status.
   openVaultAuth: (mode: VaultAuthMode): Promise<VaultOpenAuthResult> =>
     ipcRenderer.invoke('vault:open-auth', { mode }),
   vaultStatus: (): Promise<VaultStatus> => ipcRenderer.invoke('vault:status'),
+  vaultList: (query?: string): Promise<VaultListResult> =>
+    ipcRenderer.invoke('vault:list', { query }),
+  vaultGetForEdit: (id: string): Promise<VaultGetForEditResult> =>
+    ipcRenderer.invoke('vault:get-for-edit', { id }),
+  vaultSave: (input: VaultSaveInput): Promise<VaultSaveResult> =>
+    ipcRenderer.invoke('vault:save', input),
+  vaultDelete: (id: string): Promise<VaultDeleteResult> =>
+    ipcRenderer.invoke('vault:delete', { id }),
+  vaultGenerate: (input: VaultGenerateInput): Promise<VaultGenerateResult> =>
+    ipcRenderer.invoke('vault:generate', input),
+  vaultCopy: (id: string, field: VaultCopyField): Promise<VaultCopyResult> =>
+    ipcRenderer.invoke('vault:copy', { id, field }),
+  /** Deferred to phase 5 (encrypted export): fails closed with not-implemented. */
+  vaultExport: (): Promise<VaultShellResult> => ipcRenderer.invoke('vault:export'),
+  /** Deferred to phase 6 (autofill): fails closed with not-implemented. */
+  vaultMatchesTab: (tabId: string): Promise<VaultShellResult> =>
+    ipcRenderer.invoke('vault:matches-tab', { tabId }),
+  vaultAutofill: (tabId: string, entryId: string): Promise<VaultShellResult> =>
+    ipcRenderer.invoke('vault:autofill', { tabId, entryId }),
+  vaultLock: (): Promise<VaultShellResult> => ipcRenderer.invoke('vault:lock'),
+  onVaultLocked: (cb: (event: VaultLockedEvent) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, payload: VaultLockedEvent) => {
+      if (payload && typeof payload === 'object') cb(payload)
+    }
+    ipcRenderer.on('vault:locked', handler)
+    return () => ipcRenderer.removeListener('vault:locked', handler)
+  },
+  onVaultChanged: (cb: (event: VaultChangedEvent) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, payload: VaultChangedEvent) => {
+      if (payload && typeof payload === 'object') cb(payload)
+    }
+    ipcRenderer.on('vault:changed', handler)
+    return () => ipcRenderer.removeListener('vault:changed', handler)
+  },
   /** Absolute path of a dropped File (for drag-and-drop wallpaper upload). */
   getPathForFile: (file: File): string => {
     try {

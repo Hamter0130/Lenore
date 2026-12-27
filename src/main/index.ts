@@ -2,9 +2,11 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   ipcMain,
   nativeTheme,
   net,
+  powerMonitor,
   protocol,
   screen
 } from 'electron'
@@ -22,6 +24,9 @@ import { IPC_ROLE_POLICIES } from './ipcPolicies'
 import { assertSenderRole, requireSenderRole, resolveSenderRole } from './senderGuard'
 import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigationGuard'
 import { createVaultAuthController, type VaultAuthController } from './vaultAuthWindow'
+import { createVaultManager, type VaultManager } from './vault/manager'
+import { createElectronVaultClipboard } from './vault/electronClipboard'
+import { vaultDirFor } from './vault/store'
 import { installTestHooks } from '@lenore/test-support'
 import { runVaultKdfSmokeCli } from '@lenore/vault-kdf-smoke'
 import {
@@ -119,6 +124,7 @@ app.commandLine.appendSwitch('enable-quic')
 let mainWindow: BrowserWindow | null = null
 let engine: BrowserEngine | null = null
 let vaultAuth: VaultAuthController | null = null
+let vaultManager: VaultManager | null = null
 
 // Test-build-only packaged KDF proof (selected at build time via the alias;
 // the production stub always returns false, so this block is just the normal
@@ -228,18 +234,61 @@ function bootstrapApp(): void {
       process.env['ELECTRON_RENDERER_URL'],
       join(__dirname, '../renderer/index.html')
     )
-    // Dedicated password-manager auth window controller (phase 1 plumbing).
+    // Local-only password manager: main owns the keys, decrypted vault state,
+    // operation queue, rate limiting, auto-lock and clipboard policy. The
+    // renderers only ever receive the shell/auth IPC surfaces.
+    vaultManager = createVaultManager({
+      dir: vaultDirFor(app.getPath('userData')),
+      clipboard: createElectronVaultClipboard(),
+      emit: (channel, payload) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(channel, payload)
+        }
+      },
+      closeAuthWindow: () => vaultAuth?.close(),
+      pickImportPath: async () => {
+        const result = await dialog.showOpenDialog({
+          title: 'Import encrypted vault',
+          properties: ['openFile'],
+          filters: [
+            { name: 'Lenore encrypted vault', extensions: ['lenorevault'] },
+            { name: 'All files', extensions: ['*'] }
+          ]
+        })
+        if (result.canceled || result.filePaths.length === 0) return null
+        return result.filePaths[0] ?? null
+      }
+    })
+    // Dedicated password-manager auth window controller.
     vaultAuth = createVaultAuthController({
       getParentWindow: () => mainWindow,
       preloadPath: join(__dirname, '../preload/vaultAuthPreload.js'),
       authHtmlPath: join(__dirname, '../renderer/vault-auth.html'),
-      devRendererUrl: process.env['ELECTRON_RENDERER_URL']
+      devRendererUrl: process.env['ELECTRON_RENDERER_URL'],
+      getVaultPresence: () =>
+        vaultManager
+          ? vaultManager.getPresence()
+          : Promise.resolve({ hasPrimary: false, hasBackup: false }),
+      onClosed: () => vaultManager?.cancelAuth()
+    })
+    // OS session events lock the vault immediately (not queued).
+    powerMonitor.on('lock-screen', () => {
+      void vaultManager?.lock('lock-screen')
+    })
+    powerMonitor.on('suspend', () => {
+      void vaultManager?.lock('suspend')
+    })
+    powerMonitor.on('shutdown', () => {
+      void vaultManager?.lock('shutdown')
     })
     registerIpc(engine)
     // Closing the main window ends the browser: quit explicitly rather than
     // relying only on `window-all-closed`, so no helper window or background
     // page can keep the process tree alive after the user closed the browser.
     mainWindow.on('closed', () => {
+      // Lock first: wipes the key/decrypted state, closes the auth window and
+      // clears our clipboard secret if it is still there.
+      void vaultManager?.lock('window-closed')
       // The auth window is modal to the main window; close it explicitly so no
       // vault-auth WebContents can outlive the shell it belongs to.
       vaultAuth?.close()
@@ -255,6 +304,10 @@ function bootstrapApp(): void {
   })
 
   let forgetFlushed = false
+  const lockVaultOnQuit = (): Promise<void> => {
+    if (!vaultManager || vaultManager.isLocked()) return Promise.resolve()
+    return vaultManager.lock('quit')
+  }
   app.on('before-quit', (event) => {
     quitting = true
     // Capture the final geometry before the store is written so quitting
@@ -266,15 +319,21 @@ function bootstrapApp(): void {
       event.preventDefault()
       forgetFlushed = true
       const finish = (): void => {
-        persistMainWindowState()
-        storeManager.saveImmediate()
-        engine?.destroy()
-        app.quit()
+        // Clearing our clipboard secret is synchronous on Windows; the race
+        // only guards against a stuck clipboard read.
+        const lockTimeout = new Promise<void>((resolve) => setTimeout(resolve, 300))
+        void Promise.race([lockVaultOnQuit(), lockTimeout]).then(() => {
+          persistMainWindowState()
+          storeManager.saveImmediate()
+          engine?.destroy()
+          app.quit()
+        })
       }
       const timeout = new Promise<void>((resolve) => setTimeout(resolve, 1200))
       void Promise.race([engine.flushForgetOnClose(), timeout]).then(finish, finish)
       return
     }
+    void lockVaultOnQuit()
     storeManager.saveImmediate()
     engine?.destroy()
   })
@@ -990,58 +1049,117 @@ function registerIpc(eng: BrowserEngine): void {
     eng.closeTabGroupMenu(true, typeof seq === 'number' ? seq : undefined)
   })
 
-  // --- Password manager (v1, local only) — phase 1 plumbing ----------------
-  // Only the auth-window lifecycle and non-secret status exist so far. No
-  // password storage or crypto is implemented yet: every vault data channel
-  // fails closed with a typed error and the auth channels that would accept a
-  // master password return `not-implemented`. Policies in ipcPolicies.ts keep
-  // `vault:*` (shell only) and `vault-auth:*` (auth window only) disjoint.
+  // --- Password manager (v1, local only) ------------------------------------
+  // Policies in ipcPolicies.ts keep `vault:*` (shell only) and `vault-auth:*`
+  // (auth window only) disjoint. Main holds a master password only for the
+  // duration of one auth request (never logged, never echoed); decrypted vault
+  // state and the key live only inside VaultManager. `vault:export`,
+  // `vault:matches-tab` and `vault:autofill` are deferred to phases 5/6 and
+  // fail closed.
+  const asObject = (payload: unknown): Record<string, unknown> =>
+    payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : {}
+
   handle('vault:open-auth', (_e, payload: unknown) => {
     const mode =
       payload && typeof payload === 'object' ? (payload as { mode?: unknown }).mode : undefined
     if (!vaultAuth) return { ok: false, error: 'unavailable' }
     return vaultAuth.open(mode)
   })
-  handle('vault:status', () => ({
-    exists: false,
-    hasBackup: false,
-    locked: true,
-    autoLockMs: VAULT_DEFAULT_AUTO_LOCK_MS,
-    clipboardClearMs: VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
-    clipboardWarning: false
-  }))
-  for (const channel of [
-    'vault:list',
-    'vault:get-for-edit',
-    'vault:save',
-    'vault:delete',
-    'vault:generate',
-    'vault:copy',
-    'vault:export',
-    'vault:matches-tab',
-    'vault:autofill'
-  ]) {
-    handle(channel, () => ({ ok: false, error: 'locked' }))
+  handle('vault:status', () => {
+    if (!vaultManager) {
+      return {
+        exists: false,
+        hasBackup: false,
+        locked: true,
+        autoLockMs: VAULT_DEFAULT_AUTO_LOCK_MS,
+        clipboardClearMs: VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
+        clipboardWarning: false
+      }
+    }
+    return vaultManager.status()
+  })
+  handle('vault:list', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.list(asObject(payload).query)
+  })
+  handle('vault:get-for-edit', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.getForEdit(asObject(payload).id)
+  })
+  handle('vault:save', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.save(payload)
+  })
+  handle('vault:delete', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.remove(asObject(payload).id)
+  })
+  handle('vault:generate', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.generate(payload)
+  })
+  handle('vault:copy', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const p = asObject(payload)
+    return vaultManager.copy(p.id, p.field)
+  })
+  for (const channel of ['vault:export', 'vault:matches-tab', 'vault:autofill']) {
+    handle(channel, () => ({ ok: false, error: 'not-implemented' }))
   }
-  handle('vault:lock', () => ({ ok: true }))
+  handle('vault:lock', async () => {
+    if (vaultManager) await vaultManager.lock('manual')
+    return { ok: true }
+  })
 
-  handle('vault-auth:status', (): VaultAuthStatus => {
+  handle('vault-auth:status', (): VaultAuthStatus | Promise<VaultAuthStatus> => {
     if (!vaultAuth) {
       return { mode: 'unlock', hasPrimary: false, hasBackup: false, backupRestorableHint: false }
     }
     return vaultAuth.getStatus()
   })
-  for (const channel of [
-    'vault-auth:create',
-    'vault-auth:unlock',
-    'vault-auth:change-master',
-    'vault-auth:restore-backup',
-    'vault-auth:pick-import-file',
-    'vault-auth:import-file'
-  ]) {
-    handle(channel, () => ({ ok: false, error: 'not-implemented' }))
-  }
+  handle('vault-auth:create', async (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const result = await vaultManager.create(asObject(payload).password)
+    if (result.ok) vaultAuth?.close()
+    return result
+  })
+  handle('vault-auth:unlock', async (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const result = await vaultManager.unlock(asObject(payload).password)
+    if (result.ok) vaultAuth?.close()
+    return result
+  })
+  handle('vault-auth:change-master', async (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const p = asObject(payload)
+    const result = await vaultManager.changeMaster(p.current, p.next)
+    if (result.ok) vaultAuth?.close()
+    return result
+  })
+  handle('vault-auth:restore-backup', async (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const result = await vaultManager.restoreBackup(asObject(payload).password)
+    if (result.ok) vaultAuth?.close()
+    return result
+  })
+  handle('vault-auth:pick-import-file', () => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.pickImportFile()
+  })
+  handle('vault-auth:import-file', async (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const p = asObject(payload)
+    const result = await vaultManager.importFile(p.password, {
+      confirmReplace: p.confirmReplace === true,
+      allowDamagedCurrent: p.allowDamagedCurrent === true
+    })
+    if (result.ok) vaultAuth?.close()
+    return result
+  })
   handle('vault-auth:cancel', () => {
+    vaultManager?.cancelAuth()
     vaultAuth?.close()
   })
 }

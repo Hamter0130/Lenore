@@ -1,0 +1,1005 @@
+// Vault manager: serialized operation queue, unlock/lock lifecycle, rate
+// limiting, inactivity auto-lock, shell operations, auth operations and
+// clipboard auto-clear policy. Electron-free by design (dependencies are
+// injected) so the whole lifecycle can be unit-tested in Node.
+
+import { randomBytes, randomUUID } from 'node:crypto'
+import { basename } from 'node:path'
+import { VaultError, isVaultError } from './errors.ts'
+import {
+  createVault,
+  changeMasterPassword,
+  getVaultState,
+  importVault,
+  nodeVaultFs,
+  openPrimary,
+  reconcileBackupAfterUnlock,
+  restoreFromBackup,
+  saveVault,
+  type VaultFs
+} from './store.ts'
+import { createDefaultArgon2idSpec } from './kdf.ts'
+import { openEnvelopeWithKey } from './crypto.ts'
+import {
+  MAX_ENVELOPE_BYTES,
+  MAX_ID_CHARS,
+  MAX_NOTES_CHARS,
+  MAX_PASSWORD_FIELD_CHARS,
+  MAX_TITLE_CHARS,
+  MAX_URL_CHARS,
+  MAX_USERNAME_CHARS,
+  parseEnvelope,
+  type KdfSpec,
+  type VaultEntry,
+  type VaultPayload
+} from './limits.ts'
+import { GeneratorInputError, generatePassword } from './generator.ts'
+import { writeProtectedClipboard, type VaultClipboardPort } from './clipboard.ts'
+import {
+  VAULT_DEFAULT_AUTO_LOCK_MS,
+  VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
+  type VaultAuthErrorCode,
+  type VaultAuthResult,
+  type VaultImportPickResult,
+  type VaultStatus
+} from '../../shared/vaultAuth.ts'
+import type {
+  VaultChangedEvent,
+  VaultCopyResult,
+  VaultDeleteResult,
+  VaultGenerateResult,
+  VaultGetForEditResult,
+  VaultListResult,
+  VaultLockReason,
+  VaultLockedEvent,
+  VaultSaveResult
+} from '../../shared/vault.ts'
+
+export const RATE_LIMIT_MAX_ATTEMPTS = 5
+export const RATE_LIMIT_BASE_THROTTLE_MS = 30_000
+export const RATE_LIMIT_MAX_THROTTLE_MS = 5 * 60_000
+export const MAX_QUERY_CHARS = 256
+
+type TimerHandle = ReturnType<typeof setTimeout>
+
+export interface VaultPresence {
+  hasPrimary: boolean
+  hasBackup: boolean
+}
+
+export interface VaultManagerOptions {
+  dir: string
+  clipboard: VaultClipboardPort
+  fs?: VaultFs
+  now?: () => number
+  setTimer?: (fn: () => void, ms: number) => TimerHandle
+  clearTimer?: (handle: TimerHandle) => void
+  randomUUID?: () => string
+  randomBytes?: (size: number) => Uint8Array
+  kdfFactory?: () => KdfSpec
+  autoLockMs?: number
+  clipboardClearMs?: number
+  rateLimit?: { maxAttempts?: number; baseThrottleMs?: number; maxThrottleMs?: number }
+  emit?: (channel: 'vault:locked' | 'vault:changed', payload: unknown) => void
+  closeAuthWindow?: () => void
+  pickImportPath?: () => Promise<string | null>
+}
+
+interface UnlockedState {
+  key: Buffer
+  kdf: KdfSpec
+  payload: VaultPayload
+}
+
+interface PendingClipboard {
+  text: string
+}
+
+interface PendingImport {
+  fileName: string
+  bytes: Buffer
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function countChars(value: string): number {
+  let count = 0
+  for (const _ of value) count++
+  return count
+}
+
+function readId(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length === 0) return null
+  if (countChars(value) > MAX_ID_CHARS) return null
+  return value
+}
+
+function normalizeQuery(value: unknown): string | null {
+  if (value === undefined || value === null) return ''
+  if (typeof value !== 'string') return null
+  if (countChars(value) > MAX_QUERY_CHARS) return null
+  return value.trim()
+}
+
+function prepareSave(
+  payload: VaultPayload,
+  input: unknown,
+  nowIso: string,
+  makeId: () => string
+):
+  | { ok: true; payload: VaultPayload; id: string }
+  | { ok: false; error: 'invalid-input' | 'not-found' } {
+  if (!isRecord(input)) return { ok: false, error: 'invalid-input' }
+
+  const rawId = input.id
+  let editId: string | null = null
+  if (rawId !== undefined && rawId !== null && rawId !== '') {
+    if (typeof rawId !== 'string' || countChars(rawId) > MAX_ID_CHARS) {
+      return { ok: false, error: 'invalid-input' }
+    }
+    editId = rawId
+  }
+
+  if (typeof input.title !== 'string' || countChars(input.title) > MAX_TITLE_CHARS) {
+    return { ok: false, error: 'invalid-input' }
+  }
+  const title = input.title
+
+  if (
+    typeof input.url !== 'string' ||
+    input.url.length === 0 ||
+    countChars(input.url) > MAX_URL_CHARS ||
+    input.url.trim() !== input.url
+  ) {
+    return { ok: false, error: 'invalid-input' }
+  }
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(input.url)
+  } catch {
+    return { ok: false, error: 'invalid-input' }
+  }
+  if (
+    parsedUrl.protocol !== 'https:' ||
+    parsedUrl.username !== '' ||
+    parsedUrl.password !== ''
+  ) {
+    return { ok: false, error: 'invalid-input' }
+  }
+  const url = input.url
+  const origin = parsedUrl.origin
+
+  if (typeof input.username !== 'string' || countChars(input.username) > MAX_USERNAME_CHARS) {
+    return { ok: false, error: 'invalid-input' }
+  }
+  const username = input.username
+
+  let notes = ''
+  if (input.notes !== undefined && input.notes !== null) {
+    if (typeof input.notes !== 'string' || countChars(input.notes) > MAX_NOTES_CHARS) {
+      return { ok: false, error: 'invalid-input' }
+    }
+    notes = input.notes
+  }
+
+  let password: string | null = null
+  if (input.password !== undefined && input.password !== null) {
+    if (
+      typeof input.password !== 'string' ||
+      countChars(input.password) > MAX_PASSWORD_FIELD_CHARS
+    ) {
+      return { ok: false, error: 'invalid-input' }
+    }
+    password = input.password
+  }
+
+  if (editId !== null) {
+    const index = payload.entries.findIndex((entry) => entry.id === editId)
+    if (index < 0) return { ok: false, error: 'not-found' }
+    const existing = payload.entries[index]
+    // Blank/omitted password keeps the stored one (write-only edit form).
+    const nextPassword = password !== null && password.length > 0 ? password : existing.password
+    const updated: VaultEntry = {
+      ...existing,
+      title,
+      url,
+      origin,
+      username,
+      password: nextPassword,
+      notes,
+      updatedAt: nowIso
+    }
+    const entries = payload.entries.slice()
+    entries[index] = updated
+    return { ok: true, payload: { entries }, id: editId }
+  }
+
+  const id = makeId()
+  if (countChars(id) > MAX_ID_CHARS || payload.entries.some((entry) => entry.id === id)) {
+    return { ok: false, error: 'invalid-input' }
+  }
+  const created: VaultEntry = {
+    id,
+    title,
+    url,
+    origin,
+    username,
+    password: password ?? '',
+    notes,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  }
+  return { ok: true, payload: { entries: [...payload.entries, created] }, id }
+}
+
+export class VaultManager {
+  private readonly dir: string
+  private readonly fs: VaultFs
+  private readonly clipboard: VaultClipboardPort
+  private readonly now: () => number
+  private readonly setTimer: (fn: () => void, ms: number) => TimerHandle
+  private readonly clearTimer: (handle: TimerHandle) => void
+  private readonly makeId: () => string
+  private readonly random: (size: number) => Uint8Array
+  private readonly kdfFactory: () => KdfSpec
+  private readonly autoLockMs: number
+  private readonly clipboardClearMs: number
+  private readonly rateMaxAttempts: number
+  private readonly rateBaseThrottleMs: number
+  private readonly rateMaxThrottleMs: number
+  private readonly emitEvent: (channel: 'vault:locked' | 'vault:changed', payload: unknown) => void
+  private readonly closeAuthWindow?: () => void
+  private readonly pickImportPath?: () => Promise<string | null>
+
+  private unlocked: UnlockedState | null = null
+  private lockGeneration = 0
+  private queueTail: Promise<void> = Promise.resolve()
+  private autoLockTimer: TimerHandle | null = null
+  private clipboardTimer: TimerHandle | null = null
+  private pendingClipboard: PendingClipboard | null = null
+  private clipboardWarning = false
+  private activeAuthAbort: AbortController | null = null
+  private pendingImport: PendingImport | null = null
+  private failedAuthAttempts = 0
+  private throttleUntil = 0
+  private entriesRevision = 0
+
+  constructor(options: VaultManagerOptions) {
+    this.dir = options.dir
+    this.fs = options.fs ?? nodeVaultFs
+    this.clipboard = options.clipboard
+    this.now = options.now ?? (() => Date.now())
+    this.setTimer =
+      options.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
+    this.clearTimer =
+      options.clearTimer ?? ((handle) => clearTimeout(handle))
+    this.makeId = options.randomUUID ?? randomUUID
+    this.random = options.randomBytes ?? randomBytes
+    this.kdfFactory = options.kdfFactory ?? (() => createDefaultArgon2idSpec())
+    this.autoLockMs = options.autoLockMs ?? VAULT_DEFAULT_AUTO_LOCK_MS
+    this.clipboardClearMs = options.clipboardClearMs ?? VAULT_DEFAULT_CLIPBOARD_CLEAR_MS
+    this.rateMaxAttempts = options.rateLimit?.maxAttempts ?? RATE_LIMIT_MAX_ATTEMPTS
+    this.rateBaseThrottleMs = options.rateLimit?.baseThrottleMs ?? RATE_LIMIT_BASE_THROTTLE_MS
+    this.rateMaxThrottleMs = options.rateLimit?.maxThrottleMs ?? RATE_LIMIT_MAX_THROTTLE_MS
+    this.emitEvent = options.emit ?? (() => {})
+    this.closeAuthWindow = options.closeAuthWindow
+    this.pickImportPath = options.pickImportPath
+  }
+
+  // --- lifecycle -----------------------------------------------------------
+
+  isLocked(): boolean {
+    return this.unlocked === null
+  }
+
+  private nowDate(): Date {
+    return new Date(this.now())
+  }
+
+  private nowIso(): string {
+    return new Date(this.now()).toISOString()
+  }
+
+  private emit(channel: 'vault:locked' | 'vault:changed', payload: unknown): void {
+    try {
+      this.emitEvent(channel, payload)
+    } catch {
+      // A broken event sink must never keep the vault unlocked or block lock.
+    }
+  }
+
+  private emitChanged(): void {
+    const event: VaultChangedEvent = {
+      locked: this.unlocked === null,
+      entriesRevision: this.entriesRevision
+    }
+    this.emit('vault:changed', event)
+  }
+
+  private emitLocked(reason: VaultLockReason): void {
+    const event: VaultLockedEvent = { reason }
+    this.emit('vault:locked', event)
+  }
+
+  private clearUnlocked(): void {
+    if (this.autoLockTimer !== null) {
+      this.clearTimer(this.autoLockTimer)
+      this.autoLockTimer = null
+    }
+    const current = this.unlocked
+    this.unlocked = null
+    if (current) {
+      current.key.fill(0)
+      current.payload.entries.length = 0
+    }
+  }
+
+  private cancelActiveAuth(): void {
+    const controller = this.activeAuthAbort
+    this.activeAuthAbort = null
+    controller?.abort()
+  }
+
+  /** Cancel the in-flight auth operation and any picked import file. */
+  cancelAuth(): void {
+    this.cancelActiveAuth()
+    this.pendingImport = null
+  }
+
+  /**
+   * Lock immediately. This is deliberately NOT queued: it aborts an in-flight
+   * key derivation, invalidates in-flight results via the lock generation,
+   * zeroes the key, drops decrypted state, closes the auth window and clears
+   * the clipboard only if it still holds the secret we copied.
+   */
+  async lock(reason: VaultLockReason = 'manual'): Promise<void> {
+    this.lockGeneration += 1
+    this.clearUnlocked()
+    this.cancelActiveAuth()
+    this.pendingImport = null
+    this.clipboardWarning = false
+    this.emitLocked(reason)
+    try {
+      this.closeAuthWindow?.()
+    } catch {
+      // The auth window may already be gone.
+    }
+    await this.clearClipboardIfOurs()
+  }
+
+  private touchActivity(): void {
+    if (!this.unlocked) return
+    if (this.autoLockTimer !== null) {
+      this.clearTimer(this.autoLockTimer)
+      this.autoLockTimer = null
+    }
+    this.autoLockTimer = this.setTimer(() => {
+      this.autoLockTimer = null
+      void this.lock('inactivity')
+    }, this.autoLockMs)
+  }
+
+  private adoptUnlocked(key: Buffer, kdf: KdfSpec, payload: VaultPayload): void {
+    // A fresh unlock/create result supersedes any pending clipboard secret
+    // from an earlier session: never let an old timer/user secret linger.
+    if (this.pendingClipboard !== null || this.clipboardTimer !== null) {
+      void this.clearClipboardIfOurs()
+    }
+    if (this.unlocked) {
+      this.unlocked.key.fill(0)
+      this.unlocked.payload.entries.length = 0
+    }
+    this.unlocked = { key, kdf, payload }
+    this.entriesRevision += 1
+    this.touchActivity()
+  }
+
+  // --- queue ---------------------------------------------------------------
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queueTail.then(task, task)
+    this.queueTail = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
+
+  private beginAuthAbort(): AbortController {
+    const controller = new AbortController()
+    this.activeAuthAbort = controller
+    return controller
+  }
+
+  private endAuthAbort(controller: AbortController): void {
+    if (this.activeAuthAbort === controller) this.activeAuthAbort = null
+  }
+
+  // --- clipboard -----------------------------------------------------------
+
+  private async clearClipboardTextIfMatches(text: string): Promise<void> {
+    try {
+      if ((await this.clipboard.readText()) === text) await this.clipboard.clear()
+    } catch {
+      // Never clobber the user's clipboard when the contents cannot be read.
+    }
+  }
+
+  private scheduleClipboardClear(text: string): void {
+    if (this.clipboardTimer !== null) {
+      this.clearTimer(this.clipboardTimer)
+      this.clipboardTimer = null
+    }
+    const pending: PendingClipboard = { text }
+    this.pendingClipboard = pending
+    this.clipboardTimer = this.setTimer(() => {
+      this.clipboardTimer = null
+      void this.expireClipboard(pending)
+    }, this.clipboardClearMs)
+  }
+
+  private async expireClipboard(pending: PendingClipboard): Promise<void> {
+    if (this.pendingClipboard !== pending) return
+    this.pendingClipboard = null
+    await this.clearClipboardTextIfMatches(pending.text)
+  }
+
+  private async clearClipboardIfOurs(): Promise<void> {
+    if (this.clipboardTimer !== null) {
+      this.clearTimer(this.clipboardTimer)
+      this.clipboardTimer = null
+    }
+    const pending = this.pendingClipboard
+    this.pendingClipboard = null
+    if (!pending) return
+    await this.clearClipboardTextIfMatches(pending.text)
+  }
+
+  // --- rate limiting -------------------------------------------------------
+
+  private isThrottled(): boolean {
+    return this.now() < this.throttleUntil
+  }
+
+  private registerAuthFailure(): void {
+    this.failedAuthAttempts += 1
+    if (this.failedAuthAttempts < this.rateMaxAttempts) return
+    const exponent = Math.min(this.failedAuthAttempts - this.rateMaxAttempts, 16)
+    const delay = Math.min(this.rateMaxThrottleMs, this.rateBaseThrottleMs * 2 ** exponent)
+    this.throttleUntil = this.now() + delay
+  }
+
+  private resetAuthRateLimit(): void {
+    this.failedAuthAttempts = 0
+    this.throttleUntil = 0
+  }
+
+  private mapAuthError(error: unknown, generation: number): VaultAuthErrorCode {
+    if (generation !== this.lockGeneration) return 'locked'
+    if (!isVaultError(error)) return 'io-error'
+    switch (error.code) {
+      case 'invalid-password':
+      case 'password-too-short':
+      case 'password-too-long':
+        return 'invalid'
+      case 'vault-present':
+        return 'vault-present'
+      case 'vault-missing':
+      case 'backup-missing':
+      case 'envelope-too-large':
+      case 'envelope-invalid':
+      case 'kdf-params-invalid':
+      case 'kdf-failed':
+      case 'payload-invalid':
+      case 'current-key-required':
+        return 'unavailable'
+      case 'confirmation-required':
+        return 'confirmation-required'
+      case 'current-vault-damaged':
+        return 'current-vault-damaged'
+      case 'cancelled':
+        return generation !== this.lockGeneration ? 'locked' : 'cancelled'
+      case 'io-error':
+        return 'io-error'
+      default:
+        return 'io-error'
+    }
+  }
+
+  private failAuth(error: unknown, generation: number): VaultAuthErrorCode {
+    if (
+      generation === this.lockGeneration &&
+      isVaultError(error) &&
+      error.code === 'invalid-password'
+    ) {
+      this.registerAuthFailure()
+    }
+    return this.mapAuthError(error, generation)
+  }
+
+  private failShell(error: unknown): 'io-error' | 'confirmation-required' | 'current-vault-damaged' {
+    if (isVaultError(error)) {
+      if (error.code === 'confirmation-required') return 'confirmation-required'
+      if (error.code === 'current-vault-damaged') return 'current-vault-damaged'
+    }
+    return 'io-error'
+  }
+
+  // --- status --------------------------------------------------------------
+
+  async getPresence(): Promise<VaultPresence> {
+    try {
+      const state = await getVaultState(this.dir, { fs: this.fs })
+      return { hasPrimary: state.hasPrimary, hasBackup: state.hasBackup }
+    } catch {
+      return { hasPrimary: false, hasBackup: false }
+    }
+  }
+
+  async status(): Promise<VaultStatus> {
+    const presence = await this.getPresence()
+    return {
+      exists: presence.hasPrimary,
+      hasBackup: presence.hasBackup,
+      locked: this.unlocked === null,
+      autoLockMs: this.autoLockMs,
+      clipboardClearMs: this.clipboardClearMs,
+      clipboardWarning: this.clipboardWarning
+    }
+  }
+
+  // --- shell operations ----------------------------------------------------
+
+  list(queryInput?: unknown): Promise<VaultListResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultListResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const query = normalizeQuery(queryInput)
+      if (query === null) return { ok: false, error: 'invalid-input' }
+      const needle = query.toLowerCase()
+      const entries = state.payload.entries
+        .filter((entry) => {
+          if (needle.length === 0) return true
+          return (
+            entry.title.toLowerCase().includes(needle) ||
+            entry.username.toLowerCase().includes(needle) ||
+            entry.origin.toLowerCase().includes(needle)
+          )
+        })
+        .map((entry) => ({
+          id: entry.id,
+          title: entry.title,
+          username: entry.username,
+          origin: entry.origin,
+          updatedAt: entry.updatedAt
+        }))
+        .sort(
+          (a, b) =>
+            b.updatedAt.localeCompare(a.updatedAt) || a.title.localeCompare(b.title)
+        )
+      this.touchActivity()
+      return { ok: true, entries }
+    })
+  }
+
+  getForEdit(idInput: unknown): Promise<VaultGetForEditResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultGetForEditResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const id = readId(idInput)
+      if (id === null) return { ok: false, error: 'invalid-input' }
+      const entry = state.payload.entries.find((candidate) => candidate.id === id)
+      if (!entry) return { ok: false, error: 'not-found' }
+      this.touchActivity()
+      return {
+        ok: true,
+        entry: {
+          id: entry.id,
+          title: entry.title,
+          url: entry.url,
+          username: entry.username,
+          notes: entry.notes,
+          hasPassword: entry.password.length > 0
+        }
+      }
+    })
+  }
+
+  save(input: unknown): Promise<VaultSaveResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultSaveResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const prepared = prepareSave(state.payload, input, this.nowIso(), this.makeId)
+      if (!prepared.ok) return prepared
+      this.touchActivity()
+      try {
+        await saveVault({
+          dir: this.dir,
+          key: state.key,
+          kdf: state.kdf,
+          payload: prepared.payload,
+          fs: this.fs,
+          now: this.nowDate()
+        })
+      } catch (error) {
+        if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+        return { ok: false, error: this.failShell(error) }
+      }
+      // A lock during the write zeroes the key and drops the decrypted state;
+      // the write itself already completed atomically, but the caller is told
+      // the operation did not succeed in the now-locked session.
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+      state.payload = prepared.payload
+      this.entriesRevision += 1
+      this.touchActivity()
+      this.emitChanged()
+      return { ok: true, id: prepared.id }
+    })
+  }
+
+  remove(idInput: unknown): Promise<VaultDeleteResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultDeleteResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const id = readId(idInput)
+      if (id === null) return { ok: false, error: 'invalid-input' }
+      if (!state.payload.entries.some((entry) => entry.id === id)) {
+        return { ok: false, error: 'not-found' }
+      }
+      const nextPayload: VaultPayload = {
+        entries: state.payload.entries.filter((entry) => entry.id !== id)
+      }
+      this.touchActivity()
+      try {
+        await saveVault({
+          dir: this.dir,
+          key: state.key,
+          kdf: state.kdf,
+          payload: nextPayload,
+          fs: this.fs,
+          now: this.nowDate()
+        })
+      } catch (error) {
+        if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+        return { ok: false, error: this.failShell(error) }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+      state.payload = nextPayload
+      this.entriesRevision += 1
+      this.touchActivity()
+      this.emitChanged()
+      return { ok: true }
+    })
+  }
+
+  generate(input: unknown): Promise<VaultGenerateResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultGenerateResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      let password: string
+      try {
+        password = generatePassword(input, this.random)
+      } catch (error) {
+        if (error instanceof GeneratorInputError) return { ok: false, error: 'invalid-input' }
+        return { ok: false, error: 'invalid-input' }
+      }
+      this.touchActivity()
+      return { ok: true, password }
+    })
+  }
+
+  copy(idInput: unknown, fieldInput: unknown): Promise<VaultCopyResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultCopyResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const id = readId(idInput)
+      if (id === null) return { ok: false, error: 'invalid-input' }
+      if (fieldInput !== 'password' && fieldInput !== 'username') {
+        return { ok: false, error: 'invalid-input' }
+      }
+      const entry = state.payload.entries.find((candidate) => candidate.id === id)
+      if (!entry) return { ok: false, error: 'not-found' }
+      const secret = fieldInput === 'password' ? entry.password : entry.username
+      if (secret.length === 0) return { ok: false, error: 'invalid-input' }
+      this.touchActivity()
+      let verified: { historyExcluded: boolean; textMatches: boolean }
+      try {
+        verified = await writeProtectedClipboard(this.clipboard, secret)
+      } catch {
+        return { ok: false, error: 'io-error' }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        // Locked while the clipboard write was in flight: clear it if it is
+        // still our secret and keep no timer/pending state.
+        await this.clearClipboardTextIfMatches(secret)
+        return { ok: false, error: 'locked' }
+      }
+      this.scheduleClipboardClear(secret)
+      this.clipboardWarning = !verified.historyExcluded
+      return {
+        ok: true,
+        clearedInMs: this.clipboardClearMs,
+        historyExcluded: verified.historyExcluded
+      }
+    })
+  }
+
+  // --- auth operations -----------------------------------------------------
+
+  create(passwordInput: unknown): Promise<VaultAuthResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultAuthResult> => {
+      if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+      const controller = this.beginAuthAbort()
+      try {
+        const kdf = this.kdfFactory()
+        const created = await createVault({
+          dir: this.dir,
+          password: passwordInput as string,
+          payload: { entries: [] },
+          kdf,
+          fs: this.fs,
+          now: this.nowDate(),
+          signal: controller.signal
+        })
+        if (generation !== this.lockGeneration) {
+          created.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
+        this.pendingImport = null
+        this.adoptUnlocked(created.key, kdf, { entries: [] })
+        this.resetAuthRateLimit()
+        this.emitChanged()
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: this.failAuth(error, generation) }
+      } finally {
+        this.endAuthAbort(controller)
+      }
+    })
+  }
+
+  unlock(passwordInput: unknown): Promise<VaultAuthResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultAuthResult> => {
+      if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+      if (this.isThrottled()) return { ok: false, error: 'throttled' }
+      const controller = this.beginAuthAbort()
+      try {
+        const opened = await openPrimary({
+          dir: this.dir,
+          password: passwordInput as string,
+          fs: this.fs,
+          signal: controller.signal
+        })
+        if (generation !== this.lockGeneration) {
+          opened.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
+        try {
+          await reconcileBackupAfterUnlock({
+            dir: this.dir,
+            key: opened.key,
+            kdf: opened.kdf,
+            payload: opened.payload,
+            fs: this.fs,
+            now: this.nowDate()
+          })
+        } catch (error) {
+          opened.key.fill(0)
+          return { ok: false, error: this.failAuth(error, generation) }
+        }
+        if (generation !== this.lockGeneration) {
+          opened.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
+        this.pendingImport = null
+        this.adoptUnlocked(opened.key, opened.kdf, opened.payload)
+        this.resetAuthRateLimit()
+        this.emitChanged()
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: this.failAuth(error, generation) }
+      } finally {
+        this.endAuthAbort(controller)
+      }
+    })
+  }
+
+  changeMaster(currentInput: unknown, nextInput: unknown): Promise<VaultAuthResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultAuthResult> => {
+      if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+      if (this.isThrottled()) return { ok: false, error: 'throttled' }
+      const controller = this.beginAuthAbort()
+      try {
+        const kdf = this.kdfFactory()
+        const changed = await changeMasterPassword({
+          dir: this.dir,
+          currentPassword: currentInput as string,
+          nextPassword: nextInput as string,
+          kdf,
+          fs: this.fs,
+          now: this.nowDate(),
+          signal: controller.signal
+        })
+        if (generation !== this.lockGeneration) {
+          changed.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
+        let payload: VaultPayload
+        let effectiveKdf: KdfSpec
+        try {
+          const opened = openEnvelopeWithKey(changed.envelopeBytes, changed.key)
+          payload = opened.payload
+          effectiveKdf = opened.kdf
+        } catch (error) {
+          changed.key.fill(0)
+          return { ok: false, error: this.failAuth(error, generation) }
+        }
+        this.pendingImport = null
+        this.adoptUnlocked(changed.key, effectiveKdf, payload)
+        this.resetAuthRateLimit()
+        this.emitChanged()
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: this.failAuth(error, generation) }
+      } finally {
+        this.endAuthAbort(controller)
+      }
+    })
+  }
+
+  restoreBackup(passwordInput: unknown): Promise<VaultAuthResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultAuthResult> => {
+      if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+      if (this.isThrottled()) return { ok: false, error: 'throttled' }
+      const controller = this.beginAuthAbort()
+      try {
+        const restored = await restoreFromBackup({
+          dir: this.dir,
+          password: passwordInput as string,
+          fs: this.fs,
+          signal: controller.signal
+        })
+        if (generation !== this.lockGeneration) {
+          restored.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
+        let kdf: KdfSpec
+        try {
+          kdf = parseEnvelope(restored.envelopeBytes).kdf
+        } catch (error) {
+          restored.key.fill(0)
+          return { ok: false, error: this.failAuth(error, generation) }
+        }
+        this.pendingImport = null
+        this.adoptUnlocked(restored.key, kdf, restored.payload)
+        this.resetAuthRateLimit()
+        this.emitChanged()
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: this.failAuth(error, generation) }
+      } finally {
+        this.endAuthAbort(controller)
+      }
+    })
+  }
+
+  async pickImportFile(): Promise<VaultImportPickResult> {
+    this.pendingImport = null
+    if (!this.pickImportPath) return { ok: false, error: 'unavailable' }
+    let chosen: string | null
+    try {
+      chosen = await this.pickImportPath()
+    } catch {
+      return { ok: false, error: 'unavailable' }
+    }
+    if (!chosen) return { ok: true, picked: false }
+    let read: Awaited<ReturnType<VaultFs['readFileBounded']>>
+    try {
+      read = await this.fs.readFileBounded(chosen, MAX_ENVELOPE_BYTES)
+    } catch {
+      return { ok: false, error: 'io-error' }
+    }
+    if (!read.exists || !read.bytes || read.tooLarge || read.bytes.byteLength === 0) {
+      return { ok: false, error: 'unavailable' }
+    }
+    const fileName = basename(chosen)
+    this.pendingImport = { fileName, bytes: read.bytes }
+    return { ok: true, picked: true, fileName }
+  }
+
+  importFile(
+    passwordInput: unknown,
+    options: { confirmReplace?: unknown; allowDamagedCurrent?: unknown } = {}
+  ): Promise<VaultAuthResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultAuthResult> => {
+      if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+      const pending = this.pendingImport
+      if (!pending) return { ok: false, error: 'unavailable' }
+      if (this.isThrottled()) return { ok: false, error: 'throttled' }
+      const controller = this.beginAuthAbort()
+      try {
+        let presence: VaultPresence
+        try {
+          const state = await getVaultState(this.dir, { fs: this.fs })
+          presence = { hasPrimary: state.hasPrimary, hasBackup: state.hasBackup }
+        } catch (error) {
+          return { ok: false, error: this.mapAuthError(error, generation) }
+        }
+        if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+
+        let replace:
+          | { confirmed: boolean; currentKey?: Buffer; allowDamagedCurrent?: boolean }
+          | undefined
+        if (presence.hasPrimary || presence.hasBackup) {
+          // Importing over an existing vault requires the current vault to be
+          // unlocked/authenticated with its own key plus explicit confirmation.
+          const current = this.unlocked
+          if (generation !== this.lockGeneration || !current) {
+            return { ok: false, error: 'locked' }
+          }
+          if (options.confirmReplace !== true) {
+            return { ok: false, error: 'confirmation-required' }
+          }
+          replace = {
+            confirmed: true,
+            currentKey: current.key,
+            allowDamagedCurrent: options.allowDamagedCurrent === true
+          }
+        }
+
+        const imported = await importVault({
+          dir: this.dir,
+          importedBytes: pending.bytes,
+          password: passwordInput as string,
+          replace,
+          fs: this.fs,
+          now: this.nowDate(),
+          signal: controller.signal
+        })
+        if (generation !== this.lockGeneration) {
+          imported.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
+        let kdf: KdfSpec
+        try {
+          kdf = parseEnvelope(imported.envelopeBytes).kdf
+        } catch (error) {
+          imported.key.fill(0)
+          return { ok: false, error: this.failAuth(error, generation) }
+        }
+        this.pendingImport = null
+        this.adoptUnlocked(imported.key, kdf, imported.payload)
+        this.resetAuthRateLimit()
+        this.emitChanged()
+        return { ok: true }
+      } catch (error) {
+        return { ok: false, error: this.failAuth(error, generation) }
+      } finally {
+        this.endAuthAbort(controller)
+      }
+    })
+  }
+}
+
+export function createVaultManager(options: VaultManagerOptions): VaultManager {
+  return new VaultManager(options)
+}

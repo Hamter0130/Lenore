@@ -1,0 +1,83 @@
+// Shared shell-side contract for the password manager (phase 3). Pure types
+// only so main, preload and unit tests can import them without Electron.
+
+export type VaultShellErrorCode =
+  | 'locked'
+  | 'invalid-input'
+  | 'not-found'
+  | 'io-error'
+  | 'unavailable'
+  | 'not-implemented'
+  | 'confirmation-required'
+  | 'current-vault-damaged'
+
+export type VaultShellResult<T extends object = Record<never, never>> =
+  | ({ ok: true } & T)
+  | { ok: false; error: VaultShellErrorCode }
+
+/** Metadata returned by `vault:list` (never passwords or notes). */
+export interface VaultEntryMetadata {
+  id: string
+  title: string
+  username: string
+  origin: string
+  updatedAt: string
+}
+
+/** Edit-form payload returned by `vault:get-for-edit` (never the password). */
+export interface VaultEditData {
+  id: string
+  title: string
+  url: string
+  username: string
+  notes: string
+  hasPassword: boolean
+}
+
+export interface VaultSaveInput {
+  id?: string
+  title: string
+  url: string
+  username: string
+  /** Omitted or empty keeps the existing password when editing. */
+  password?: string
+  notes?: string
+}
+
+export interface VaultGenerateInput {
+  length: number
+  upper: boolean
+  lower: boolean
+  digits: boolean
+  symbols: boolean
+}
+
+export type VaultCopyField = 'password' | 'username'
+
+export type VaultListResult = VaultShellResult<{ entries: VaultEntryMetadata[] }>
+export type VaultGetForEditResult = VaultShellResult<{ entry: VaultEditData }>
+export type VaultSaveResult = VaultShellResult<{ id: string }>
+export type VaultDeleteResult = VaultShellResult
+export type VaultGenerateResult = VaultShellResult<{ password: string }>
+export type VaultCopyResult = VaultShellResult<{
+  clearedInMs: number
+  historyExcluded: boolean
+}>
+
+export type VaultLockReason =
+  | 'manual'
+  | 'inactivity'
+  | 'lock-screen'
+  | 'suspend'
+  | 'shutdown'
+  | 'quit'
+  | 'window-closed'
+
+export interface VaultLockedEvent {
+  reason: VaultLockReason
+}
+
+export interface VaultChangedEvent {
+  locked: boolean
+  entriesRevision: number
+}

@@ -33,9 +33,20 @@ export const vaultAuthApi = {
   /** Choose an encrypted vault file to import; returns only its display name. */
   pickImportFile: (): Promise<VaultImportPickResult> =>
     ipcRenderer.invoke('vault-auth:pick-import-file'),
-  /** Import the chosen encrypted vault (password unlocks the imported file). */
-  importFile: (password: string): Promise<VaultAuthResult> =>
-    ipcRenderer.invoke('vault-auth:import-file', { password }),
+  /**
+   * Import the chosen encrypted vault (password unlocks the imported file).
+   * Replacing an existing unlocked vault requires confirmReplace (and, for a
+   * current vault that cannot be authenticated, allowDamagedCurrent).
+   */
+  importFile: (
+    password: string,
+    options?: { confirmReplace?: boolean; allowDamagedCurrent?: boolean }
+  ): Promise<VaultAuthResult> =>
+    ipcRenderer.invoke('vault-auth:import-file', {
+      password,
+      confirmReplace: options?.confirmReplace === true,
+      allowDamagedCurrent: options?.allowDamagedCurrent === true
+    }),
   /** Cancel and close the auth window. */
   cancel: (): Promise<void> => ipcRenderer.invoke('vault-auth:cancel')
 }
