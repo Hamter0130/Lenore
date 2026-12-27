@@ -1,0 +1,214 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import {
+  VAULT_AUTH_ERROR_MESSAGES,
+  VAULT_SHELL_ERROR_MESSAGES,
+  messageForVaultAuthError,
+  messageForVaultShellError
+} from '../src/renderer/src/vaultErrors.ts'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const read = (rel) => readFileSync(join(here, rel), 'utf8')
+
+const AUTH_CODES = [
+  'not-implemented',
+  'locked',
+  'vault-present',
+  'invalid',
+  'invalid-mode',
+  'unavailable',
+  'throttled',
+  'io-error',
+  'cancelled',
+  'confirmation-required',
+  'current-vault-damaged'
+]
+
+const SHELL_CODES = [
+  'locked',
+  'invalid-input',
+  'not-found',
+  'io-error',
+  'unavailable',
+  'not-implemented',
+  'confirmation-required',
+  'current-vault-damaged'
+]
+
+test('every auth and shell vault error code has a non-empty user-facing message', () => {
+  assert.deepEqual(Object.keys(VAULT_AUTH_ERROR_MESSAGES).sort(), [...AUTH_CODES].sort())
+  assert.deepEqual(Object.keys(VAULT_SHELL_ERROR_MESSAGES).sort(), [...SHELL_CODES].sort())
+  for (const code of AUTH_CODES) {
+    const message = messageForVaultAuthError(code)
+    assert.equal(typeof message, 'string')
+    assert.ok(message.length > 8, code)
+    assert.notEqual(message, messageForVaultAuthError('__unknown__'))
+  }
+  for (const code of SHELL_CODES) {
+    const message = messageForVaultShellError(code)
+    assert.equal(typeof message, 'string')
+    assert.ok(message.length > 8, code)
+    assert.notEqual(message, messageForVaultShellError('__unknown__'))
+  }
+  assert.equal(messageForVaultAuthError('__unknown__'), 'Something went wrong. Nothing was changed.')
+  assert.equal(messageForVaultShellError('__unknown__'), 'Something went wrong. Nothing was changed.')
+})
+
+test('auth renderer uses the shared exhaustive error copy', () => {
+  const src = read('../src/renderer/src/vaultAuth.ts')
+  assert.ok(src.includes("from './vaultErrors'"))
+  assert.ok(src.includes('messageForVaultAuthError('))
+  assert.doesNotMatch(src, /function messageForError/)
+  // Change-master notice about older exports keeping the old password.
+  assert.ok(
+    src.includes('Older exported vault files still use the password they were exported with.')
+  )
+  // All five modes remain present in the auth window.
+  for (const mode of ['create', 'unlock', 'change', 'restore', 'import']) {
+    assert.ok(src.includes('  ' + mode + ': {'), mode)
+  }
+})
+
+test('Passwords sheet stays write-only, silent and free of persistence/reveal calls', () => {
+  const src = read('../src/renderer/src/components/PasswordsSheet.tsx')
+  assert.doesNotMatch(src, /innerHTML|outerHTML|dangerouslySetInnerHTML|document\.write/)
+  assert.doesNotMatch(src, /console\./)
+  assert.doesNotMatch(src, /localStorage|sessionStorage|indexedDB|document\.cookie/)
+  assert.doesNotMatch(src, /eval\(|new Function/)
+  assert.doesNotMatch(src, /vault:reveal|vaultReveal|revealPassword/i)
+  assert.doesNotMatch(src, /vaultExport|vaultAutofill|vaultMatchesTab|Export encrypted vault|Autofill/i)
+  assert.doesNotMatch(src, /window\.vaultAuth/)
+  // Password field is masked and never autofilled by the browser.
+  assert.ok(src.includes('type="password"'))
+  assert.ok(src.includes('autoComplete="off"'))
+  // Every bridge call the sheet makes is a write-only shell method.
+  const bridgeCalls = [...src.matchAll(/window\.lenore\.([A-Za-z0-9_]+)/g)].map((m) => m[1])
+  const allowed = new Set([
+    'openVaultAuth',
+    'vaultStatus',
+    'vaultList',
+    'vaultGetForEdit',
+    'vaultSave',
+    'vaultDelete',
+    'vaultGenerate',
+    'vaultCopy',
+    'vaultLock',
+    'onVaultChanged',
+    'onVaultLocked'
+  ])
+  assert.ok(bridgeCalls.length > 0)
+  for (const call of bridgeCalls) assert.ok(allowed.has(call), call)
+  // Error copy comes from the exhaustive shared map.
+  assert.ok(src.includes('messageForVaultShellError'))
+  assert.ok(src.includes('messageForVaultAuthError'))
+  // Clipboard warning wording (exact design copy) + verified toast wording.
+  assert.ok(
+    src.includes(
+      'Copied. Lenore could not exclude this from Windows clipboard history or cloud sync - clear it from Win+V after pasting.'
+    )
+  )
+  assert.ok(src.includes('Copied - excluded from Windows clipboard history/cloud sync; clears in'))
+})
+
+test('Passwords sheet covers locked/unlocked/add/edit/delete/search/generator/copy/lock/timeouts', () => {
+  const src = read('../src/renderer/src/components/PasswordsSheet.tsx')
+  for (const text of [
+    'Unlock vault',
+    'Create vault',
+    'Restore from backup',
+    'Import encrypted vault',
+    'Change master password',
+    'Lock now',
+    'Add entry',
+    'Edit entry',
+    'New entry',
+    'Delete entry',
+    'Search vault',
+    'Generate',
+    'Copy password',
+    'Copy username',
+    'Auto-locks after',
+    'Clipboard clears after',
+    'write-only' // write-only hint for edits
+  ]) {
+    assert.ok(src.includes(text), text)
+  }
+  // Stored password is dropped when the form closes or the vault locks.
+  assert.ok(src.includes('setForm(null)'))
+  assert.ok(src.includes('onVaultLocked'))
+  assert.ok(src.includes('onVaultChanged'))
+  assert.ok(src.includes('data-passwords-sheet'))
+})
+
+test('Passwords entry points are wired in both skins and every sidebar surface', () => {
+  const app = read('../src/renderer/src/App.tsx')
+  assert.ok(app.includes("import { PasswordsSheet } from './components/PasswordsSheet'"))
+  assert.ok(app.includes('const [passwordsOpen, setPasswordsOpen] = useState(false)'))
+  assert.match(app, /passwordsOpen \|\|/)
+  assert.ok(
+    app.includes(
+      '<PasswordsSheet onClose={() => setPasswordsOpen(false)} onToast={showToast} />'
+    )
+  )
+  assert.ok(
+    (app.match(/onOpenPasswords=\{\(\) => setPasswordsOpen\(true\)\}/g) || []).length >= 3
+  )
+  assert.ok(app.includes("data.action === 'passwords'"))
+
+  const sidebar = read('../src/renderer/src/components/Sidebar.tsx')
+  assert.match(sidebar, /onOpenPasswords: \(\) => void/)
+  assert.ok(sidebar.includes('data-passwords-open'))
+  assert.ok(sidebar.includes('onClick={onOpenPasswords}'))
+
+  const futuristic = read('../src/renderer/src/components/FuturisticSidebar.tsx')
+  assert.match(futuristic, /onOpenPasswords: \(\) => void/)
+  assert.match(futuristic, /onOpenPasswords\s*\n\s*\}/)
+
+  const popover = read('../src/renderer/src/components/FtSpacePopover.tsx')
+  assert.match(popover, /onOpenPasswords: \(\) => void/)
+  assert.ok(popover.includes('data-ft-pop-passwords'))
+  assert.ok(popover.includes('onOpenPasswords()'))
+
+  const flyout = read('../src/renderer/src/components/SidebarFlyoutView.tsx')
+  assert.ok(flyout.includes('onOpenPasswords={() => {'))
+  assert.ok(flyout.includes("send('passwords')"))
+
+  const floating = read('../src/renderer/src/components/FloatingSidebarView.tsx')
+  assert.equal(
+    (floating.match(/onOpenPasswords=\{\(\) => send\('passwords'\)\}/g) || []).length,
+    2
+  )
+
+  const commandBar = read('../src/renderer/src/components/CommandBar.tsx')
+  assert.match(commandBar, /onOpenPasswords: \(\) => void/)
+  assert.ok(commandBar.includes("id: 'act-passwords'"))
+  assert.ok(commandBar.includes('onOpenPasswords()'))
+  assert.match(commandBar, /onOpenPasswords,/)
+})
+
+test('Passwords sheet has default and Journal skin styles', () => {
+  const css = read('../src/renderer/src/index.css')
+  for (const cls of [
+    '.pw-body',
+    '.pw-message',
+    '.pw-banner',
+    '.pw-row',
+    '.pw-confirm',
+    '.pw-generator',
+    '.pw-danger'
+  ]) {
+    assert.ok(css.includes(cls), cls)
+  }
+  for (const cls of ['.pw-body', '.pw-banner', '.pw-confirm', '.pw-row', '.pw-generator']) {
+    assert.ok(css.includes("[data-ui-skin='journal'] " + cls), cls)
+  }
+  // Journal overrides appear after the base sheet rules.
+  assert.ok(
+    css.lastIndexOf("[data-ui-skin='journal'] .pw-body") > css.indexOf('.pw-body')
+  )
+  const authCss = read('../src/renderer/src/vaultAuth.css')
+  assert.match(authCss, /\.auth-confirm\b/)
+})

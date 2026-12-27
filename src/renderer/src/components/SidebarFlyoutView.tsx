@@ -143,6 +143,10 @@ export const SidebarFlyoutView: React.FC = () => {
             dismiss('popover')
             send('create-space')
           }}
+          onOpenPasswords={() => {
+            dismiss('popover')
+            send('passwords')
+          }}
         />
       </div>
     )

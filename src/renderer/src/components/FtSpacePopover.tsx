@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Check, Keyboard, Moon, Pencil, Plus, Settings, Sparkles, Sun } from 'lucide-react'
+import { Check, KeyRound, Keyboard, Moon, Pencil, Plus, Settings, Sparkles, Sun } from 'lucide-react'
 import type { AppSnapshot, SettingsTab, Space } from '../../../shared/types'
 import { FUTURISTIC_SIDEBAR_WIDTH, SIDEBAR_COLLAPSED_WIDTH } from '../../../shared/sidebarStyle'
 import { parseThemeColor } from '../themeAccent'
@@ -28,6 +28,7 @@ interface FtSpacePopoverProps {
   onOpenSettings: (tab?: SettingsTab) => void
   onOpenThemeStudio: () => void
   onCreateSpace: () => void
+  onOpenPasswords: () => void
 }
 
 function hexToRgba(color: string, alpha: number): string {
@@ -54,7 +55,8 @@ export const FtSpacePopover: React.FC<FtSpacePopoverProps> = ({
   onClose,
   onOpenSettings,
   onOpenThemeStudio,
-  onCreateSpace
+  onCreateSpace,
+  onOpenPasswords
 }) => {
   const positionStyle: React.CSSProperties =
     placement === 'fill'
@@ -228,6 +230,19 @@ export const FtSpacePopover: React.FC<FtSpacePopoverProps> = ({
         </span>
       </div>
 
+      <button
+        type="button"
+        role="menuitem"
+        data-ft-pop-passwords
+        onClick={() => {
+          onClose()
+          onOpenPasswords()
+        }}
+        className="ft-popover-item flex w-full items-center gap-2 rounded-[9px] px-2 py-[6px] text-left text-[12px] transition-colors"
+      >
+        <KeyRound className="h-3.5 w-3.5 shrink-0 opacity-80" />
+        <span className="flex-1">Passwords</span>
+      </button>
       <button
         type="button"
         role="menuitem"

@@ -7,6 +7,7 @@ import {
   Eye,
   Globe,
   History,
+  KeyRound,
   Layers,
   Moon,
   Palette,
@@ -34,6 +35,7 @@ interface CommandBarProps {
   onOpenThemeStudio: () => void
   onOpenBoosts: () => void
   onOpenAtc: () => void
+  onOpenPasswords: () => void
   onOpenSettings: (tab?: SettingsTab) => void
 }
 
@@ -55,6 +57,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   onOpenThemeStudio,
   onOpenBoosts,
   onOpenAtc,
+  onOpenPasswords,
   onOpenSettings
 }) => {
   const [query, setQuery] = useState(initialQuery)
@@ -290,6 +293,18 @@ export const CommandBar: React.FC<CommandBarProps> = ({
           ]
         : []),
       {
+        id: 'act-passwords',
+        kind: 'action',
+        title: 'Passwords',
+        subtitle: 'Open the local password vault (locked or unlocked)',
+        badge: 'Vault',
+        icon: <KeyRound className="w-4 h-4 text-violet-300" />,
+        run: () => {
+          onClose()
+          onOpenPasswords()
+        }
+      },
+      {
         id: 'act-atc',
         kind: 'action',
         title: 'Air Traffic Control Rules',
@@ -446,7 +461,16 @@ export const CommandBar: React.FC<CommandBarProps> = ({
     }
 
     return list.slice(0, 24)
-  }, [query, snapshot, onClose, onOpenThemeStudio, onOpenBoosts, onOpenAtc, onOpenSettings])
+  }, [
+    query,
+    snapshot,
+    onClose,
+    onOpenThemeStudio,
+    onOpenBoosts,
+    onOpenAtc,
+    onOpenPasswords,
+    onOpenSettings
+  ])
 
   useEffect(() => {
     setSelectedIndex(0)

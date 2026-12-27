@@ -156,6 +156,7 @@ import { FloatingSidebarView } from './components/FloatingSidebarView'
 import { SidebarFlyoutView } from './components/SidebarFlyoutView'
 import { HomePage } from './components/HomePage'
 import { LenoreMiniView } from './components/LenoreMiniView'
+import { PasswordsSheet } from './components/PasswordsSheet'
 import { PeekFrame } from './components/PeekFrame'
 import { PrivacyPanel } from './components/PrivacyPanel'
 import { SettingsModal } from './components/SettingsModal'
@@ -246,6 +247,7 @@ const MainBrowserShell: React.FC = () => {
   const [boostsOpen, setBoostsOpen] = useState(false)
   const [atcOpen, setAtcOpen] = useState(false)
   const [privacyOpen, setPrivacyOpen] = useState(false)
+  const [passwordsOpen, setPasswordsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null)
   const [toast, setToast] = useState<{ text: string; kind: 'ok' | 'error' } | null>(null)
   const [installingExt, setInstallingExt] = useState(false)
@@ -349,6 +351,7 @@ const MainBrowserShell: React.FC = () => {
         setBoostsOpen(false)
         setAtcOpen(false)
         setPrivacyOpen(false)
+        setPasswordsOpen(false)
         setSettingsTab(null)
         setCreateSpaceOpen(false)
         window.lenore.closePeek()
@@ -384,6 +387,7 @@ const MainBrowserShell: React.FC = () => {
         setSettingsTab((data.tab as SettingsTab) || 'general')
       } else if (data.action === 'atc') setAtcOpen(true)
       else if (data.action === 'privacy') setPrivacyOpen(true)
+      else if (data.action === 'passwords') setPasswordsOpen(true)
       else if (data.action === 'create-space') setCreateSpaceOpen(true)
     })
     // Short notices from the Extensions host (action could not open, not loaded
@@ -422,6 +426,7 @@ const MainBrowserShell: React.FC = () => {
     boostsOpen ||
     atcOpen ||
     privacyOpen ||
+    passwordsOpen ||
     settingsTab !== null ||
     createSpaceOpen
 
@@ -1033,6 +1038,7 @@ const MainBrowserShell: React.FC = () => {
                   onOpenAtc={() => setAtcOpen(true)}
                   onCreateSpace={() => setCreateSpaceOpen(true)}
                   onOpenPrivacy={() => setPrivacyOpen(true)}
+                  onOpenPasswords={() => setPasswordsOpen(true)}
                 />
               </div>
               <span
@@ -1081,6 +1087,7 @@ const MainBrowserShell: React.FC = () => {
                 onOpenAtc={() => setAtcOpen(true)}
                 onCreateSpace={() => setCreateSpaceOpen(true)}
                 onOpenPrivacy={() => setPrivacyOpen(true)}
+                onOpenPasswords={() => setPasswordsOpen(true)}
               />
             </div>
           )}
@@ -1594,6 +1601,7 @@ const MainBrowserShell: React.FC = () => {
           onOpenThemeStudio={() => setThemeStudioOpen(true)}
           onOpenBoosts={() => setBoostsOpen(true)}
           onOpenAtc={() => setAtcOpen(true)}
+          onOpenPasswords={() => setPasswordsOpen(true)}
           onOpenSettings={(t = 'general') => setSettingsTab(t)}
         />
       )}
@@ -1641,6 +1649,10 @@ const MainBrowserShell: React.FC = () => {
 
       {privacyOpen && (
         <PrivacyPanel accent={activeTheme.accent} onClose={() => setPrivacyOpen(false)} />
+      )}
+
+      {passwordsOpen && (
+        <PasswordsSheet onClose={() => setPasswordsOpen(false)} onToast={showToast} />
       )}
 
       {settingsTab && (

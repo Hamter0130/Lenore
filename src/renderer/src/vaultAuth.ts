@@ -1,10 +1,10 @@
 import './vaultAuth.css'
 import type {
-  VaultAuthErrorCode,
   VaultAuthMode,
   VaultAuthResult,
   VaultAuthStatus
 } from '@shared/vaultAuth'
+import { messageForVaultAuthError } from './vaultErrors'
 
 /**
  * Renderer for the dedicated password-manager auth window (phase 1 skeleton).
@@ -76,35 +76,6 @@ function passwordField(labelText: string, placeholder: string): { wrap: HTMLElem
   return { wrap, input }
 }
 
-function messageForError(code: VaultAuthErrorCode): string {
-  switch (code) {
-    case 'not-implemented':
-      return 'Password storage is not available yet in this build.'
-    case 'vault-present':
-      return 'A vault or backup already exists. Restore it or import an encrypted vault instead.'
-    case 'invalid':
-      return 'That password could not unlock the vault.'
-    case 'throttled':
-      return 'Too many attempts. Wait a moment and try again.'
-    case 'locked':
-      return 'The vault is locked.'
-    case 'unavailable':
-      return 'The vault is not available right now.'
-    case 'io-error':
-      return 'The vault files could not be read or written.'
-    case 'invalid-mode':
-      return 'The password window was opened with an unknown mode. Close it and try again.'
-    case 'cancelled':
-      return 'Cancelled. Nothing was changed.'
-    case 'confirmation-required':
-      return 'Confirm that you want to replace the current vault.'
-    case 'current-vault-damaged':
-      return 'The current vault is locked or damaged and could not be authenticated.'
-    default:
-      return 'Something went wrong. Nothing was changed.'
-  }
-}
-
 function readAndClear(...inputs: HTMLInputElement[]): string[] {
   const values = inputs.map((input) => input.value)
   for (const input of inputs) input.value = ''
@@ -152,6 +123,13 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
     fields.unlock = only.input
     form.append(only.wrap)
   } else if (mode === 'change') {
+    body.appendChild(
+      el(
+        'p',
+        'auth-note',
+        'The encrypted backup is re-created under your new password. Older exported vault files still use the password they were exported with.'
+      )
+    )
     const current = passwordField('Current master password', 'Current password')
     const next = passwordField('New master password', 'At least 12 characters')
     const confirm = passwordField('Confirm new master password', 'Type it again')
@@ -163,7 +141,15 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
     const only = passwordField('Backup master password', 'Password for the encrypted backup')
     fields.unlock = only.input
     form.append(only.wrap)
-    if (hasBackup) body.appendChild(el('p', 'auth-note', 'An encrypted backup was found on this device.'))
+    body.appendChild(
+      el(
+        'p',
+        'auth-note',
+        hasBackup
+          ? 'An encrypted backup was found on this device. Restoring replaces the active vault with that backup.'
+          : 'No encrypted backup was found on this device.'
+      )
+    )
   } else if (mode === 'import') {
     const pickRow = el('div', 'pick-row')
     const pickBtn = el('button', 'btn-secondary', 'Choose encrypted file…')
@@ -177,7 +163,7 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
           if (picked.ok) {
             fileName.textContent = picked.picked && picked.fileName ? picked.fileName : 'No file chosen'
           } else {
-            showMessage(messageForError(picked.error), true)
+            showMessage(messageForVaultAuthError(picked.error), true)
           }
         } catch {
           showMessage('Could not open the file picker.', true)
@@ -190,6 +176,13 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
     const only = passwordField('File master password', 'Password for the encrypted file')
     fields.importPassword = only.input
     form.append(pickRow, only.wrap)
+    body.appendChild(
+      el(
+        'p',
+        'auth-note',
+        'If a vault already exists you will be asked to confirm. Lenore keeps timestamped copies of the current vault and its backup and never deletes either before replacing the active vault.'
+      )
+    )
   }
 
   const submitBtn = el('button', 'btn-primary', copy.submit)
@@ -312,7 +305,7 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
           }
           importSecret = ''
         }
-        if (result && !result.ok) showMessage(messageForError(result.error), true)
+        if (result && !result.ok) showMessage(messageForVaultAuthError(result.error), true)
         else if (result && result.ok) showMessage('Done.', false)
       } catch {
         importSecret = ''

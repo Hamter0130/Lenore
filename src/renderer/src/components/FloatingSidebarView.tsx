@@ -310,6 +310,7 @@ export const FloatingSidebarView: React.FC = () => {
               onOpenAtc={() => send('atc')}
               onCreateSpace={() => send('create-space')}
               onOpenPrivacy={() => send('privacy')}
+              onOpenPasswords={() => send('passwords')}
             />
           </div>
           {/* Specular overlay above the content (Liquid Glass): purely
@@ -385,6 +386,7 @@ export const FloatingSidebarView: React.FC = () => {
           onOpenAtc={() => send('atc')}
           onCreateSpace={() => send('create-space')}
           onOpenPrivacy={() => send('privacy')}
+          onOpenPasswords={() => send('passwords')}
         />
         {/* Specular overlay above the content (Liquid Glass): purely
             decorative and click-through so every control stays usable. */}

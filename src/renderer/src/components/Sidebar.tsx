@@ -10,6 +10,7 @@ import {
   FolderPlus,
   Globe,
   History,
+  KeyRound,
   Layers,
   Moon,
   Palette,
@@ -69,6 +70,7 @@ interface SidebarProps {
   onOpenAtc: () => void
   onCreateSpace: () => void
   onOpenPrivacy: () => void
+  onOpenPasswords: () => void
 }
 
 type DragPayload =
@@ -105,7 +107,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenSettings,
   onOpenAtc,
   onCreateSpace,
-  onOpenPrivacy
+  onOpenPrivacy,
+  onOpenPasswords
 }) => {
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
@@ -989,6 +992,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-label="Privacy"
           >
             <ShieldCheck className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={onOpenPasswords}
+            data-passwords-open
+            className="p-1.5 rounded-lg lnr-side-btn transition"
+            title="Passwords — local vault"
+            aria-label="Passwords"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={() => onOpenSettings('general')}

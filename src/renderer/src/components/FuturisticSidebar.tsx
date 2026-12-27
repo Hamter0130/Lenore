@@ -50,6 +50,7 @@ interface FuturisticSidebarProps {
   onOpenAtc: () => void
   onCreateSpace: () => void
   onOpenPrivacy: () => void
+  onOpenPasswords: () => void
 }
 
 interface TooltipState {
@@ -103,7 +104,8 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
   onOpenThemeStudio,
   onOpenSettings,
   onCreateSpace,
-  onOpenPrivacy
+  onOpenPrivacy,
+  onOpenPasswords
 }) => {
   const [popoverOpen, setPopoverOpen] = useState(false)
   // Folder (tab group) context menu: the same menu the horizontal bars and the
@@ -736,7 +738,8 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
     onClose: () => setPopoverOpen(false),
     onOpenSettings,
     onOpenThemeStudio,
-    onCreateSpace
+    onCreateSpace,
+    onOpenPasswords
   }
 
   const expandedPanel = (
