@@ -12,6 +12,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ChevronRight,
+  ChevronDown,
   Check,
   Copy,
   Pipette,
@@ -745,6 +746,8 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
     setView(next)
     setVisitedViews((prev) => (prev[next] ? prev : { ...prev, [next]: true }))
   }, [])
+  // Advanced Color Picker starts collapsed; collapsing never touches picker state.
+  const [advancedPickerOpen, setAdvancedPickerOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<'all' | 'vivid' | 'calm'>('all')
 
@@ -2522,10 +2525,15 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                     type="button"
                     className="ts-link-btn"
                     onClick={() => {
-                      const dial = document.querySelector('[data-advanced-dial]')
-                      if (dial && typeof dial.scrollIntoView === 'function') {
-                        dial.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                      }
+                      // Expand first (state-only), then scroll once it has mounted at
+                      // its expanded height. Runs even when already open.
+                      setAdvancedPickerOpen(true)
+                      requestAnimationFrame(() => {
+                        const dial = document.querySelector('[data-advanced-dial]')
+                        if (dial && typeof dial.scrollIntoView === 'function') {
+                          dial.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                        }
+                      })
                     }}
                   >
                     Open Color Picker
@@ -2811,20 +2819,34 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                 aria-label="Advanced Color Picker"
               >
                 <div className="ts-adv-head">
-                  <div className="ts-panel-heading">
-                    <span className="lenore-label">Advanced Color Picker</span>
-                    <p className="ts-panel-sub">
-                      Drag the color nodes across the chromatic field, add stops to blend a glass
-                      tint, or jump straight to a color extracted from your wallpaper.
-                    </p>
-                  </div>
+                  <button
+                    type="button"
+                    className="ts-adv-toggle"
+                    onClick={() => setAdvancedPickerOpen((open) => !open)}
+                    aria-expanded={advancedPickerOpen}
+                    aria-controls="ts-advanced-picker-body"
+                  >
+                    <ChevronDown
+                      className="ts-adv-toggle-chevron"
+                      data-open={advancedPickerOpen ? 'true' : 'false'}
+                      aria-hidden="true"
+                    />
+                    <span className="ts-panel-heading">
+                      <span className="lenore-label">Advanced Color Picker</span>
+                      <span className="ts-panel-sub">
+                        Drag the color nodes across the chromatic field, add stops to blend a glass
+                        tint, or jump straight to a color extracted from your wallpaper.
+                      </span>
+                    </span>
+                  </button>
                   <span className="ts-adv-count" title="Selected color or extracted stop">
                     <span ref={countRef} data-dial-count>
                       {matchedStop >= 0 ? `${matchedStop + 1}/${stopCount}` : pickerHexUpper}
                     </span>
                   </span>
                 </div>
-                <div className="ts-adv-layout">
+                {advancedPickerOpen ? (
+                <div className="ts-adv-layout" id="ts-advanced-picker-body">
                   <div
                     ref={pickerRootRef}
                     className="ts-picker"
@@ -3258,6 +3280,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({
                     )}
                   </div>
                 </div>
+                ) : null}
               </section>
                 </FreezeWhenInactive>
               )}
