@@ -377,11 +377,14 @@ test('vault IPC handlers are wired to the manager; deferred channels fail closed
   const vaultIpc = main.slice(start)
   assert.match(vaultIpc, /handle\('vault:open-auth'/)
   assert.match(vaultIpc, /handle\('vault:status'/)
-  // Phase 5/6 channels are explicitly deferred and fail closed.
+  // Encrypted export is wired to the manager in phase 5; phase 6 channels
+  // remain explicitly deferred and fail closed.
+  assert.match(vaultIpc, /handle\('vault:export', \(\) => \{[\s\S]*?vaultManager\.exportVault\(\)/)
   assert.match(
     vaultIpc,
-    /for \(const channel of \['vault:export', 'vault:matches-tab', 'vault:autofill'\]\) \{\s*handle\(channel, \(\) => \(\{ ok: false, error: 'not-implemented' \}\)\)/
+    /for \(const channel of \['vault:matches-tab', 'vault:autofill'\]\) \{\s*handle\(channel, \(\) => \(\{ ok: false, error: 'not-implemented' \}\)\)/
   )
+  assert.doesNotMatch(vaultIpc, /for \(const channel of \[[^\]]*'vault:export'/)
   // No Phase 3 channel returns a blanket not-implemented from main itself;
   // real work is delegated to the manager.
   for (const call of [
@@ -398,6 +401,7 @@ test('vault IPC handlers are wired to the manager; deferred channels fail closed
     'vaultManager.restoreBackup(',
     'vaultManager.pickImportFile()',
     'vaultManager.importFile(',
+    'vaultManager.exportVault()',
     "vaultManager.lock('manual')",
     'cancelAuth()'
   ]) {
@@ -410,6 +414,11 @@ test('vault IPC handlers are wired to the manager; deferred channels fail closed
   assert.match(main, /createElectronVaultClipboard\(\)/)
   assert.match(main, /clipboard: createElectronVaultClipboard\(\)/)
   assert.match(main, /closeAuthWindow: \(\) => vaultAuth\?\.close\(\)/)
+  assert.match(main, /pickExportPath: async \(suggestedName\) =>/)
+  assert.match(
+    main,
+    /pickExportPath: async \(suggestedName\) => \{[\s\S]*?extensions: \['lenorevault'\][\s\S]*?dialog\.showSaveDialog/
+  )
   assert.match(main, /onClosed: \(\) => vaultManager\?\.cancelAuth\(\)/)
   assert.match(main, /powerMonitor\.on\('lock-screen'/)
   assert.match(main, /powerMonitor\.on\('suspend'/)

@@ -218,7 +218,8 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
         ? 'The current vault is locked or damaged and could not be authenticated. Lenore will keep timestamped copies of the current vault and its backup before replacing anything, and will never delete either. Replace the active vault with the imported file?'
         : 'An existing vault was found. A timestamped copy of the current vault will be kept and the existing backup will not be changed or deleted. Replace the active vault with the imported file?'
     confirmBox.hidden = false
-    confirmReplace.focus()
+    // Focus the safe choice so a stray Enter does not replace the vault.
+    confirmKeep.focus()
     return new Promise<boolean>((resolve) => {
       resolveConfirm = resolve
     })

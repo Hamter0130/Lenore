@@ -4,11 +4,13 @@
 // folders and an injected fast/fake KDF where possible; no Electron needed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import {
   createVaultManager,
+  EXPORT_EXTENSION,
+  exportDefaultName,
   RATE_LIMIT_BASE_THROTTLE_MS,
   RATE_LIMIT_MAX_ATTEMPTS,
   RATE_LIMIT_MAX_THROTTLE_MS,
@@ -214,6 +216,7 @@ function makeSetup(dir, options = {}) {
       closeCalls++
     },
     pickImportPath: options.pickImportPath,
+    pickExportPath: options.pickExportPath,
     autoLockMs: options.autoLockMs,
     clipboardClearMs: options.clipboardClearMs,
     rateLimit: options.rateLimit
@@ -1574,6 +1577,253 @@ test('manager results and events never contain stored secrets', withTempDir(asyn
   }
   // Timers must be cleaned up (no dangling auto-lock timer after final lock).
   assert.equal(setup.timers.pendingCount(), 0)
+}))
+
+// --- phase 5: encrypted export ---------------------------------------------
+
+test('exportVault requires unlocked state and a save picker; cancel and bad targets write nothing', withTempDir(async (dir) => {
+  assert.equal(EXPORT_EXTENSION, '.lenorevault')
+  assert.equal(
+    exportDefaultName(Date.UTC(2026, 11, 27, 12, 34, 56)),
+    'lenore-vault-2026-12-27.lenorevault'
+  )
+
+  // Locked vault: never opens the picker.
+  let pickerCalls = 0
+  const locked = makeSetup(join(dir, 'locked'), {
+    pickExportPath: async () => {
+      pickerCalls++
+      return join(dir, 'never')
+    }
+  })
+  assert.deepEqual(await locked.manager.exportVault(), { ok: false, error: 'locked' })
+  assert.equal(pickerCalls, 0)
+
+  // Unlocked without a picker: unavailable.
+  const noPicker = makeSetup(join(dir, 'no-picker'))
+  await createUnlocked(noPicker)
+  await addEntry(noPicker.manager)
+  assert.deepEqual(await noPicker.manager.exportVault(), { ok: false, error: 'unavailable' })
+  await noPicker.manager.lock('manual')
+
+  // Picker failure maps to unavailable and writes nothing.
+  const throwing = makeSetup(join(dir, 'throwing'), {
+    pickExportPath: async () => {
+      throw new Error('dialog failed')
+    }
+  })
+  await createUnlocked(throwing)
+  await addEntry(throwing.manager)
+  assert.deepEqual(await throwing.manager.exportVault(), { ok: false, error: 'unavailable' })
+  assert.equal(existsSync(join(dir, 'throwing.lenorevault')), false)
+  assert.deepEqual(Object.keys(readDirFiles(join(dir, 'throwing'))).sort(), [
+    'vault.bak.json',
+    'vault.json'
+  ])
+}))
+
+test('exportVault writes an atomic ciphertext-only copy that imports into a second profile', withTempDir(async (dir) => {
+  const sourceDir = join(dir, 'source')
+  const exportDir = join(dir, 'exports')
+  mkdirSync(exportDir, { recursive: true })
+  let nextTarget = null
+  let suggested = null
+  const setup = makeSetup(sourceDir, {
+    now: () => Date.UTC(2026, 11, 27, 12, 0, 0),
+    autoLockMs: 60_000,
+    pickExportPath: async (name) => {
+      suggested = name
+      return nextTarget
+    }
+  })
+  const source = setup.manager
+  await createUnlocked(setup)
+  const entryId = await addEntry(source, PASSWORD_A, {
+    title: 'FAKE-EXPORT-TITLE',
+    username: 'FAKE-EXPORT-USER',
+    notes: 'FAKE-EXPORT-NOTE'
+  })
+  assert.ok(entryId)
+  const primaryBefore = readFileSync(vaultPaths(sourceDir).primary)
+  const backupBefore = readFileSync(vaultPaths(sourceDir).backup)
+  const vaultFilesBefore = readDirFiles(sourceDir)
+
+  // Save dialog cancel: no file, vault stays unlocked.
+  nextTarget = null
+  assert.deepEqual(await source.exportVault(), { ok: true, exported: false })
+  assert.equal(suggested, 'lenore-vault-2026-12-27.lenorevault')
+  assert.deepEqual(Object.keys(readDirFiles(exportDir)), [])
+  assert.equal(source.isLocked(), false)
+
+  // Empty target is rejected.
+  nextTarget = '   '
+  assert.deepEqual(await source.exportVault(), { ok: false, error: 'invalid-input' })
+
+  // Missing extension is appended; the export is the exact encrypted primary bytes.
+  const target = join(exportDir, 'my-vault')
+  nextTarget = target
+  assert.deepEqual(await source.exportVault(), {
+    ok: true,
+    exported: true,
+    fileName: 'my-vault.lenorevault'
+  })
+  assert.equal(suggested, 'lenore-vault-2026-12-27.lenorevault')
+  const exportedPath = target + EXPORT_EXTENSION
+  const exportedBytes = readFileSync(exportedPath)
+  assert.deepEqual(exportedBytes, primaryBefore)
+  assert.deepEqual(Object.keys(readDirFiles(exportDir)), ['my-vault.lenorevault'])
+  const exportedText = exportedBytes.toString('utf8')
+  for (const secret of ['FAKE-EXPORT-TITLE', 'FAKE-EXPORT-USER', 'FAKE-EXPORT-NOTE', PASSWORD_A]) {
+    assert.equal(exportedText.includes(secret), false, secret)
+  }
+  // Vault files are untouched and no temp files remain in the vault directory.
+  assert.deepEqual(readDirFiles(sourceDir), vaultFilesBefore)
+  assert.deepEqual(readFileSync(vaultPaths(sourceDir).primary), primaryBefore)
+  assert.deepEqual(readFileSync(vaultPaths(sourceDir).backup), backupBefore)
+  assert.equal(source.isLocked(), false)
+  assert.equal((await source.list()).entries.length, 1)
+
+  // An existing extension is kept as-is (not doubled).
+  nextTarget = join(exportDir, 'with-ext.lenorevault')
+  assert.deepEqual(await source.exportVault(), {
+    ok: true,
+    exported: true,
+    fileName: 'with-ext.lenorevault'
+  })
+  assert.deepEqual(readFileSync(nextTarget), primaryBefore)
+
+  // Targets inside the vault directory are refused before any write.
+  for (const inside of [
+    join(sourceDir, 'vault.json'),
+    join(sourceDir, 'nested', 'copy'),
+    join(sourceDir, '..', 'source', 'copy')
+  ]) {
+    nextTarget = inside
+    assert.deepEqual(await source.exportVault(), { ok: false, error: 'invalid-input' })
+  }
+  assert.deepEqual(readDirFiles(sourceDir), vaultFilesBefore)
+
+  // A sibling path outside the vault directory is allowed (proves the guard
+  // does not simply reject anything sharing a prefix).
+  nextTarget = join(dir, 'source-sibling')
+  assert.deepEqual(await source.exportVault(), {
+    ok: true,
+    exported: true,
+    fileName: 'source-sibling.lenorevault'
+  })
+  assert.deepEqual(readFileSync(nextTarget + EXPORT_EXTENSION), primaryBefore)
+  await source.lock('manual')
+
+  // Import that exported file into a second temp profile with its master password.
+  const secondDir = join(dir, 'second')
+  const second = makeSetup(secondDir, {
+    pickImportPath: async () => exportedPath,
+    autoLockMs: 60_000
+  })
+  assert.deepEqual(await second.manager.pickImportFile(), {
+    ok: true,
+    picked: true,
+    fileName: 'my-vault.lenorevault'
+  })
+  assert.deepEqual(await second.manager.importFile('wrong-password-123456'), {
+    ok: false,
+    error: 'invalid'
+  })
+  assert.equal(second.manager.isLocked(), true)
+  assert.equal(existsSync(secondDir), false)
+  assert.deepEqual(await second.manager.importFile(OLD_PASSWORD), { ok: true })
+  assert.equal(second.manager.isLocked(), false)
+  const importedList = await second.manager.list()
+  assert.equal(importedList.entries.length, 1)
+  assert.equal(importedList.entries[0].title, 'FAKE-EXPORT-TITLE')
+  assert.equal(importedList.entries[0].username, 'FAKE-EXPORT-USER')
+  assert.equal(importedList.entries[0].origin, 'https://alpha.example.test')
+  assert.deepEqual(readFileSync(vaultPaths(secondDir).primary), exportedBytes)
+  assert.equal(existsSync(vaultPaths(secondDir).backup), false)
+  assertNoPlaintextInDir(secondDir, [
+    'FAKE-EXPORT-TITLE',
+    'FAKE-EXPORT-USER',
+    'FAKE-EXPORT-NOTE',
+    PASSWORD_A
+  ])
+  await second.manager.lock('manual')
+}))
+
+test('exportVault cleans up temp files on write failures and aborts on lock during picker or write', withTempDir(async (dir) => {
+  const exportDir = join(dir, 'exports')
+  mkdirSync(exportDir, { recursive: true })
+  let failOn = null
+  const hooks = makeHookedFs({
+    before: async (name) => {
+      if (failOn !== null && name === failOn) throw new Error('injected export failure')
+    }
+  })
+  const failingDir = join(dir, 'failing')
+  const setup = makeSetup(failingDir, {
+    fs: hooks.fs,
+    autoLockMs: 60_000,
+    pickExportPath: async () => join(exportDir, 'broken')
+  })
+  await createUnlocked(setup)
+  await addEntry(setup.manager)
+  const vaultFiles = readDirFiles(failingDir)
+  for (const stage of ['writeFile', 'fsyncFile', 'rename']) {
+    failOn = stage
+    assert.deepEqual(await setup.manager.exportVault(), { ok: false, error: 'io-error' }, stage)
+    assert.deepEqual(Object.keys(readDirFiles(exportDir)), [], stage + ' left files behind')
+    assert.deepEqual(readDirFiles(failingDir), vaultFiles, stage + ' changed vault files')
+    assert.equal(setup.manager.isLocked(), false)
+  }
+  failOn = null
+
+  // Lock while the save dialog is open: the chosen path is never written.
+  const pickerGate = deferred()
+  let pickerEntered = false
+  const pickerDir = join(dir, 'picker-lock')
+  const pickerSetup = makeSetup(pickerDir, {
+    autoLockMs: 60_000,
+    pickExportPath: async () => {
+      pickerEntered = true
+      return pickerGate.promise
+    }
+  })
+  await createUnlocked(pickerSetup)
+  await addEntry(pickerSetup.manager)
+  const pickerExport = pickerSetup.manager.exportVault()
+  await waitFor(() => pickerEntered)
+  await pickerSetup.manager.lock('manual')
+  pickerGate.resolve(join(exportDir, 'locked-during-picker'))
+  assert.deepEqual(await pickerExport, { ok: false, error: 'locked' })
+  assert.equal(existsSync(join(exportDir, 'locked-during-picker.lenorevault')), false)
+  assert.deepEqual(Object.keys(readDirFiles(exportDir)), [])
+
+  // Lock during the write: the temp file is removed and the target never appears.
+  let lockDuringWrite = false
+  let writeDir = null
+  let writeManager = null
+  const writeHooks = makeHookedFs({
+    before: async (name) => {
+      if (lockDuringWrite && name === 'fsyncFile' && writeManager) {
+        lockDuringWrite = false
+        await writeManager.lock('manual')
+      }
+    }
+  })
+  writeDir = join(dir, 'write-lock')
+  const writeSetup = makeSetup(writeDir, {
+    fs: writeHooks.fs,
+    autoLockMs: 60_000,
+    pickExportPath: async () => join(exportDir, 'locked-during-write')
+  })
+  writeManager = writeSetup.manager
+  await createUnlocked(writeSetup)
+  await addEntry(writeManager)
+  lockDuringWrite = true
+  assert.deepEqual(await writeManager.exportVault(), { ok: false, error: 'locked' })
+  assert.equal(writeManager.isLocked(), true)
+  assert.equal(existsSync(join(exportDir, 'locked-during-write.lenorevault')), false)
+  assert.deepEqual(Object.keys(readDirFiles(exportDir)), [])
+  assert.deepEqual(Object.keys(readDirFiles(writeDir)).sort(), ['vault.bak.json', 'vault.json'])
 }))
 
 test('vault modules stay Electron-free, network-free and silent (except the adapter)', () => {

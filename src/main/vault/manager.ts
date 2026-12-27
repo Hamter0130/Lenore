@@ -4,7 +4,7 @@
 // injected) so the whole lifecycle can be unit-tested in Node.
 
 import { randomBytes, randomUUID } from 'node:crypto'
-import { basename } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { VaultError, isVaultError } from './errors.ts'
 import {
   createVault,
@@ -13,6 +13,7 @@ import {
   importVault,
   nodeVaultFs,
   openPrimary,
+  readPrimaryBytes,
   reconcileBackupAfterUnlock,
   restoreFromBackup,
   saveVault,
@@ -47,6 +48,7 @@ import type {
   VaultChangedEvent,
   VaultCopyResult,
   VaultDeleteResult,
+  VaultExportResult,
   VaultGenerateResult,
   VaultGetForEditResult,
   VaultListResult,
@@ -83,6 +85,8 @@ export interface VaultManagerOptions {
   emit?: (channel: 'vault:locked' | 'vault:changed', payload: unknown) => void
   closeAuthWindow?: () => void
   pickImportPath?: () => Promise<string | null>
+  /** Save dialog for encrypted export; receives the suggested file name. */
+  pickExportPath?: (suggestedName: string) => Promise<string | null>
 }
 
 interface UnlockedState {
@@ -123,6 +127,24 @@ function normalizeQuery(value: unknown): string | null {
   if (typeof value !== 'string') return null
   if (countChars(value) > MAX_QUERY_CHARS) return null
   return value.trim()
+}
+
+export const EXPORT_EXTENSION = '.lenorevault'
+
+/** Suggested encrypted-export file name (date only; no vault data). */
+export function exportDefaultName(nowMs: number): string {
+  const day = new Date(nowMs).toISOString().slice(0, 10)
+  return `lenore-vault-${day}${EXPORT_EXTENSION}`
+}
+
+/** True when target is the vault directory itself or anything inside it. */
+function pathInsideDir(target: string, dir: string): boolean {
+  const normalize = (value: string): string => {
+    const resolved = resolve(value)
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+  const rel = relative(normalize(dir), normalize(target))
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
 function prepareSave(
@@ -254,6 +276,7 @@ export class VaultManager {
   private readonly emitEvent: (channel: 'vault:locked' | 'vault:changed', payload: unknown) => void
   private readonly closeAuthWindow?: () => void
   private readonly pickImportPath?: () => Promise<string | null>
+  private readonly pickExportPath?: (suggestedName: string) => Promise<string | null>
 
   private unlocked: UnlockedState | null = null
   private lockGeneration = 0
@@ -288,6 +311,7 @@ export class VaultManager {
     this.emitEvent = options.emit ?? (() => {})
     this.closeAuthWindow = options.closeAuthWindow
     this.pickImportPath = options.pickImportPath
+    this.pickExportPath = options.pickExportPath
   }
 
   // --- lifecycle -----------------------------------------------------------
@@ -735,6 +759,81 @@ export class VaultManager {
         clearedInMs: this.clipboardClearMs,
         historyExcluded: verified.historyExcluded
       }
+    })
+  }
+
+  /**
+   * Encrypted export (§4.5): unlocked only. Asks for a save path, then writes
+   * a copy of the current encrypted primary envelope (ciphertext only, never
+   * decrypted) atomically with the `.lenorevault` extension. Refuses targets
+   * inside the vault directory so an export can never overwrite vault files.
+   */
+  exportVault(): Promise<VaultExportResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultExportResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      if (!this.pickExportPath) return { ok: false, error: 'unavailable' }
+      this.touchActivity()
+      let chosen: string | null
+      try {
+        chosen = await this.pickExportPath(exportDefaultName(this.now()))
+      } catch {
+        return { ok: false, error: 'unavailable' }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+      if (chosen === null) return { ok: true, exported: false }
+      if (typeof chosen !== 'string' || chosen.trim().length === 0) {
+        return { ok: false, error: 'invalid-input' }
+      }
+      const target = chosen.toLowerCase().endsWith(EXPORT_EXTENSION)
+        ? chosen
+        : `${chosen}${EXPORT_EXTENSION}`
+      if (pathInsideDir(target, this.dir)) return { ok: false, error: 'invalid-input' }
+
+      let bytes: Buffer
+      try {
+        bytes = await readPrimaryBytes(this.dir, { fs: this.fs })
+      } catch {
+        return { ok: false, error: 'unavailable' }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+
+      let tmpPath: string
+      try {
+        const suffix = Buffer.from(this.random(6)).toString('hex')
+        tmpPath = `${target}.${suffix}.tmp`
+      } catch {
+        return { ok: false, error: 'io-error' }
+      }
+      try {
+        await this.fs.writeFile(tmpPath, bytes)
+        await this.fs.fsyncFile(tmpPath)
+        // A lock during the write aborts before the export becomes visible.
+        if (generation !== this.lockGeneration || this.unlocked !== state) {
+          try {
+            await this.fs.unlink(tmpPath)
+          } catch {
+            // best effort
+          }
+          return { ok: false, error: 'locked' }
+        }
+        await this.fs.rename(tmpPath, target)
+        await this.fs.fsyncDir(dirname(target))
+      } catch {
+        try {
+          await this.fs.unlink(tmpPath)
+        } catch {
+          // best effort
+        }
+        return { ok: false, error: 'io-error' }
+      }
+      if (generation === this.lockGeneration && this.unlocked === state) this.touchActivity()
+      return { ok: true, exported: true, fileName: basename(target) }
     })
   }
 

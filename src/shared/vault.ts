@@ -64,6 +64,12 @@ export type VaultCopyResult = VaultShellResult<{
   historyExcluded: boolean
 }>
 
+/** Encrypted export: main writes a ciphertext-only copy chosen via save dialog. */
+export type VaultExportResult =
+  | { ok: true; exported: false }
+  | { ok: true; exported: true; fileName: string }
+  | { ok: false; error: VaultShellErrorCode }
+
 export type VaultLockReason =
   | 'manual'
   | 'inactivity'

@@ -257,6 +257,24 @@ function bootstrapApp(): void {
         })
         if (result.canceled || result.filePaths.length === 0) return null
         return result.filePaths[0] ?? null
+      },
+      pickExportPath: async (suggestedName) => {
+        const options: Electron.SaveDialogOptions = {
+          title: 'Export encrypted vault',
+          defaultPath: join(app.getPath('documents'), suggestedName),
+          filters: [
+            { name: 'Lenore encrypted vault', extensions: ['lenorevault'] },
+            { name: 'All files', extensions: ['*'] }
+          ],
+          properties: ['createDirectory', 'showOverwriteConfirmation']
+        }
+        const parent = mainWindow
+        const result =
+          parent && !parent.isDestroyed()
+            ? await dialog.showSaveDialog(parent, options)
+            : await dialog.showSaveDialog(options)
+        if (result.canceled || !result.filePath) return null
+        return result.filePath
       }
     })
     // Dedicated password-manager auth window controller.
@@ -1053,9 +1071,9 @@ function registerIpc(eng: BrowserEngine): void {
   // Policies in ipcPolicies.ts keep `vault:*` (shell only) and `vault-auth:*`
   // (auth window only) disjoint. Main holds a master password only for the
   // duration of one auth request (never logged, never echoed); decrypted vault
-  // state and the key live only inside VaultManager. `vault:export`,
-  // `vault:matches-tab` and `vault:autofill` are deferred to phases 5/6 and
-  // fail closed.
+  // state and the key live only inside VaultManager. `vault:export` is wired
+  // to the manager in phase 5; `vault:matches-tab` and `vault:autofill` are
+  // deferred to phase 6 and fail closed.
   const asObject = (payload: unknown): Record<string, unknown> =>
     payload && typeof payload === 'object' && !Array.isArray(payload)
       ? (payload as Record<string, unknown>)
@@ -1105,7 +1123,11 @@ function registerIpc(eng: BrowserEngine): void {
     const p = asObject(payload)
     return vaultManager.copy(p.id, p.field)
   })
-  for (const channel of ['vault:export', 'vault:matches-tab', 'vault:autofill']) {
+  handle('vault:export', () => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.exportVault()
+  })
+  for (const channel of ['vault:matches-tab', 'vault:autofill']) {
     handle(channel, () => ({ ok: false, error: 'not-implemented' }))
   }
   handle('vault:lock', async () => {

@@ -79,7 +79,12 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
   assert.doesNotMatch(src, /localStorage|sessionStorage|indexedDB|document\.cookie/)
   assert.doesNotMatch(src, /eval\(|new Function/)
   assert.doesNotMatch(src, /vault:reveal|vaultReveal|revealPassword/i)
-  assert.doesNotMatch(src, /vaultExport|vaultAutofill|vaultMatchesTab|Export encrypted vault|Autofill/i)
+  // Phase 5 encrypted export is allowed; phase 6 autofill is still absent.
+  assert.doesNotMatch(src, /vaultAutofill|vaultMatchesTab|Autofill/i)
+  assert.ok(src.includes('window.lenore.vaultExport()'))
+  assert.ok(src.includes('Export encrypted vault'))
+  assert.ok(src.includes('Export cancelled.'))
+  assert.ok(src.includes('still needs this vault'))
   assert.doesNotMatch(src, /window\.vaultAuth/)
   // Password field is masked and never autofilled by the browser.
   assert.ok(src.includes('type="password"'))
@@ -95,6 +100,7 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
     'vaultDelete',
     'vaultGenerate',
     'vaultCopy',
+    'vaultExport',
     'vaultLock',
     'onVaultChanged',
     'onVaultLocked'
@@ -121,6 +127,7 @@ test('Passwords sheet covers locked/unlocked/add/edit/delete/search/generator/co
     'Restore from backup',
     'Import encrypted vault',
     'Change master password',
+    'Export encrypted vault',
     'Lock now',
     'Add entry',
     'Edit entry',

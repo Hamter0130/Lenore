@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Copy,
+  Download,
   KeyRound,
   Lock,
   Pencil,
@@ -395,6 +396,32 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
     }
   }
 
+  const handleExport = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setMessage(null)
+    try {
+      const res = await window.lenore.vaultExport()
+      if (res.ok) {
+        if (res.exported) {
+          note(
+            `Encrypted copy saved as ${res.fileName}. It contains no readable passwords and still needs this vault's master password.`,
+            'ok',
+            true
+          )
+        } else {
+          note('Export cancelled.')
+        }
+      } else {
+        handleShellError(res.error)
+      }
+    } catch {
+      note('The vault could not be exported. Nothing was written.', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleLock = async (): Promise<void> => {
     clearSensitive()
     setClipboardWarning(false)
@@ -710,6 +737,14 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
               disabled={busy}
             >
               Change master password
+            </button>
+            <button
+              type="button"
+              className="lenore-btn lenore-btn--sm"
+              onClick={() => void handleExport()}
+              disabled={busy}
+            >
+              <Download className="h-3 w-3" /> Export encrypted vault…
             </button>
             <button
               type="button"

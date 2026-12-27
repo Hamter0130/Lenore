@@ -45,6 +45,7 @@ import type {
   VaultCopyField,
   VaultCopyResult,
   VaultDeleteResult,
+  VaultExportResult,
   VaultGenerateInput,
   VaultGenerateResult,
   VaultGetForEditResult,
@@ -290,8 +291,8 @@ export const shellBridge = {
     ipcRenderer.invoke('vault:generate', input),
   vaultCopy: (id: string, field: VaultCopyField): Promise<VaultCopyResult> =>
     ipcRenderer.invoke('vault:copy', { id, field }),
-  /** Deferred to phase 5 (encrypted export): fails closed with not-implemented. */
-  vaultExport: (): Promise<VaultShellResult> => ipcRenderer.invoke('vault:export'),
+  /** Encrypted export (phase 5): main asks for a save path and writes ciphertext only. */
+  vaultExport: (): Promise<VaultExportResult> => ipcRenderer.invoke('vault:export'),
   /** Deferred to phase 6 (autofill): fails closed with not-implemented. */
   vaultMatchesTab: (tabId: string): Promise<VaultShellResult> =>
     ipcRenderer.invoke('vault:matches-tab', { tabId }),
