@@ -195,6 +195,8 @@ interface NoticeState {
   text: string
   origin?: string
   host?: string
+  /** Field whose unlock produced this notice; a same-field refocus keeps it. */
+  fieldToken?: string
   durationMs: number
   expiresAt: number
 }
@@ -687,8 +689,17 @@ export function createAutofillController(
     ) {
       deferredUnlock = null
     }
+    // Closing the modal auth window returns focus to the main window, and
+    // Chromium fires focusin again on the still-focused field. That refocus
+    // is not the user moving to another field, so keep the no-login notice
+    // that the unlock completion just raised for this same field.
+    const keepUnlockNotice =
+      notice !== null &&
+      notice.fieldToken === fieldToken &&
+      notice.tabId === tabId &&
+      notice.origin === origin
     endSession()
-    clearNotice()
+    if (!keepUnlockNotice) clearNotice()
     if (tryResolveDeferredUnlock()) return
     refreshOverlay()
     void resolveFieldSession(field, seq)
@@ -802,11 +813,11 @@ export function createAutofillController(
     const field = focusedField
     if (!field) return false
     if (!pendingFieldMatches(pending, field)) return false
+    if (field.suppressUntilBlur) return false
     return pendingTabValid(pending)
   }
 
   const resolveUnlockedPending = async (pending: PendingUnlock): Promise<void> => {
-    const startSeq = focusSeq
     resolvingUnlock = pending
     let result: AutofillMatchesResult
     try {
@@ -816,14 +827,14 @@ export function createAutofillController(
       return
     }
     if (resolvingUnlock === pending) resolvingUnlock = null
-    if (destroyed || focusSeq !== startSeq) return
+    if (destroyed) return
     if (!pendingFieldValid(pending) || vault.isLocked() || !result.ok) {
       if (deferredUnlock === pending) deferredUnlock = null
       return
     }
     if (deferredUnlock === pending) deferredUnlock = null
     if (result.matches.length === 0) {
-      showNotice(pending.tabId, UNLOCK_NO_MATCH_NOTICE, pending.origin)
+      showNotice(pending.tabId, UNLOCK_NO_MATCH_NOTICE, pending.origin, pending.fieldToken)
       return
     }
     if (session) return
@@ -862,11 +873,17 @@ export function createAutofillController(
     }
     const state = engine.getTabState(pending.tabId)
     if (!state || !canShowOverlay(state)) return false
+    if (resolvingUnlock === pending) return true
     void resolveUnlockedPending(pending)
     return true
   }
 
-  const showNotice = (tabId: string, text: string, origin?: string): void => {
+  const showNotice = (
+    tabId: string,
+    text: string,
+    origin?: string,
+    fieldToken?: string
+  ): void => {
     clearNotice()
     const durationMs = VAULT_NOTICE_MS
     const entry: NoticeState = {
@@ -879,6 +896,7 @@ export function createAutofillController(
       entry.origin = origin
       entry.host = hostFromOrigin(origin)
     }
+    if (fieldToken) entry.fieldToken = fieldToken
     notice = entry
     noticeTimer = setTimer(() => {
       noticeTimer = null

@@ -1378,6 +1378,105 @@ test('controller keeps a pending unlock offer across the auth-window blur/focuso
   assert.equal(h4.overlay.visible, false)
 })
 
+
+test('controller keeps the no-login notice when the page field refocuses after the auth window closes', async () => {
+  // Real ordering: closing the modal auth window returns focus to the main
+  // window and Chromium fires focusin again on the still-focused page field.
+  // That refocus must not clear the unlock no-login notice just shown.
+  const h = makeHarness()
+  h.vault.locked = true
+  await h.focus()
+  h.passGuard()
+  h.controller.handleOverlayUnlock({ sessionId: h.state().sessionId })
+  h.vault.locked = false
+  h.vault.matches = []
+  h.controller.onAuthWindowClosed()
+  await flush()
+  assert.equal(h.state()?.mode, 'notice')
+  const before = h.state()
+  await h.focus()
+  assert.equal(h.overlay.visible, true)
+  assert.equal(h.state()?.mode, 'notice')
+  assert.equal(h.state().text, 'No saved login for this site')
+  assert.equal(h.state().host, 'example.com')
+  assert.equal(h.state().durationMs, before.durationMs)
+  // Same for the deferred path (notice appears on window focus, then the
+  // queued page focusin arrives).
+  const h2 = makeHarness()
+  h2.vault.locked = true
+  await h2.focus()
+  h2.passGuard()
+  h2.controller.handleOverlayUnlock({ sessionId: h2.state().sessionId })
+  h2.vault.locked = false
+  h2.vault.matches = []
+  h2.controller.notifyMainWindowBlur()
+  h2.tabs.get('tab1').windowFocused = false
+  await h2.blur()
+  h2.controller.onAuthWindowClosed()
+  await flush()
+  assert.equal(h2.overlay.visible, false)
+  h2.tabs.get('tab1').windowFocused = true
+  h2.controller.notifyMainWindowFocus()
+  await flush()
+  assert.equal(h2.state()?.mode, 'notice')
+  await h2.focus()
+  assert.equal(h2.state()?.mode, 'notice')
+  assert.equal(h2.state().text, 'No saved login for this site')
+  // And when the refocus arrives while the post-unlock match lookup is in
+  // flight: completion must still show and keep the notice.
+  const h3 = makeHarness()
+  h3.vault.locked = true
+  await h3.focus()
+  h3.passGuard()
+  h3.controller.handleOverlayUnlock({ sessionId: h3.state().sessionId })
+  h3.vault.locked = false
+  h3.vault.matches = []
+  let release
+  h3.vault.matchesGate = new Promise((resolve) => {
+    release = resolve
+  })
+  h3.controller.onAuthWindowClosed()
+  await h3.focus()
+  release()
+  h3.vault.matchesGate = null
+  await flush()
+  assert.equal(h3.state()?.mode, 'notice')
+  assert.equal(h3.state().text, 'No saved login for this site')
+  h3.clock.advance(VAULT_NOTICE_MS)
+  await flush()
+  assert.equal(h3.overlay.visible, false)
+
+  // A refocus on a different field still clears the notice.
+  const h4 = makeHarness()
+  h4.vault.locked = true
+  await h4.focus()
+  h4.passGuard()
+  h4.controller.handleOverlayUnlock({ sessionId: h4.state().sessionId })
+  h4.vault.locked = false
+  h4.vault.matches = []
+  h4.controller.onAuthWindowClosed()
+  await flush()
+  assert.equal(h4.state()?.mode, 'notice')
+  await h4.focus('ft-2', 'password')
+  assert.equal(h4.overlay.visible, false)
+
+  // The notice still auto-hides after its full duration once kept.
+  const h5 = makeHarness()
+  h5.vault.locked = true
+  await h5.focus()
+  h5.passGuard()
+  h5.controller.handleOverlayUnlock({ sessionId: h5.state().sessionId })
+  h5.vault.locked = false
+  h5.vault.matches = []
+  h5.controller.onAuthWindowClosed()
+  await flush()
+  await h5.focus()
+  assert.equal(h5.state()?.mode, 'notice')
+  h5.clock.advance(VAULT_NOTICE_MS)
+  await flush()
+  assert.equal(h5.overlay.visible, false)
+})
+
 test('controller hides suggestions on blur, Escape, scroll dismiss, tab switch and layout updates', async () => {
   const h = makeHarness()
   await h.focus()
