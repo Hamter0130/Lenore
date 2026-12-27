@@ -41,6 +41,9 @@ const SHELL_PAGE: Policy = ['shell', 'page']
 /** Dedicated password-manager auth window only (own preload, own role). */
 const VAULT_AUTH_ONLY: Policy = ['vault-auth']
 
+/** Dedicated password-manager autofill overlay window only. */
+const VAULT_OVERLAY_ONLY: Policy = ['vault-overlay']
+
 // --- Channel allowlist ------------------------------------------------------
 
 export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
@@ -275,8 +278,7 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'vault:generate': SHELL,
   'vault:copy': SHELL,
   'vault:export': SHELL,
-  'vault:matches-tab': SHELL,
-  'vault:autofill': SHELL,
+  'vault:remove-never-origin': SHELL,
   'vault:lock': SHELL,
 
   'vault-auth:status': VAULT_AUTH_ONLY,
@@ -286,5 +288,18 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'vault-auth:restore-backup': VAULT_AUTH_ONLY,
   'vault-auth:pick-import-file': VAULT_AUTH_ONLY,
   'vault-auth:import-file': VAULT_AUTH_ONLY,
-  'vault-auth:cancel': VAULT_AUTH_ONLY
+  'vault-auth:cancel': VAULT_AUTH_ONLY,
+
+  // Password-manager autofill (phase 6). Page → main and overlay → main are
+  // one-way `ipcMain.on` channels with no reply value. Pages can only report
+  // field/capture hints for their own top frame; the overlay can only send
+  // user intents. Neither role can reach vault:* or vault-auth:*.
+  'lenore-page:field': PAGE_ONLY,
+  'lenore-page:login-capture': PAGE_ONLY,
+  'lenore-page:login-state': PAGE_ONLY,
+  'lenore-page:suggest-dismiss': PAGE_ONLY,
+  'vault-overlay:choose': VAULT_OVERLAY_ONLY,
+  'vault-overlay:unlock': VAULT_OVERLAY_ONLY,
+  'vault-overlay:prompt-response': VAULT_OVERLAY_ONLY,
+  'vault-overlay:dismiss': VAULT_OVERLAY_ONLY
 }

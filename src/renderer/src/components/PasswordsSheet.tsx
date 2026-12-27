@@ -396,6 +396,52 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
     }
   }
 
+  const handleRemoveNeverOrigin = async (origin: string): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const res = await window.lenore.vaultRemoveNeverOrigin(origin)
+      if (res.ok) {
+        setStatus((prev) => (prev ? { ...prev, neverSaveOrigins: res.origins } : prev))
+        note('Site removed from the never-save list.')
+        bump()
+      } else {
+        handleShellError(res.error)
+      }
+    } catch {
+      note("Couldn't update the never-save list. Nothing was changed.", 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const renderNeverOrigins = (): React.ReactNode => {
+    const origins = status?.neverSaveOrigins ?? []
+    if (origins.length === 0) return null
+    return (
+      <div className="pw-never" data-pw-never-list>
+        <span className="lenore-label">Sites never offered for password saving</span>
+        <ul className="pw-never-list" aria-label="Sites never offered for password saving">
+          {origins.map((origin) => (
+            <li key={origin} className="pw-never-row" data-pw-never-origin={origin}>
+              <span className="pw-never-origin">{origin}</span>
+              <button
+                type="button"
+                className="lenore-icon-btn"
+                title="Remove from never-save list"
+                aria-label={`Remove ${origin} from never-save list`}
+                onClick={() => void handleRemoveNeverOrigin(origin)}
+                disabled={busy}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    )
+  }
+
   const handleExport = async (): Promise<void> => {
     if (busy) return
     setBusy(true)
@@ -890,6 +936,7 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
             {message.text}
           </p>
         )}
+        {status !== null && renderNeverOrigins()}
         {status === null ? (
           statusError ? (
             <div className="pw-locked">

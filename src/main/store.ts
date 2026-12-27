@@ -42,6 +42,12 @@ import {
 import { createStarterCaseHub } from '../shared/caseFiles'
 import { normalizeEdgeToEdge } from '../shared/edgeToEdge'
 import {
+  VAULT_NEVER_SAVE_MAX,
+  addNeverSaveOrigin,
+  normalizeNeverSaveOrigins,
+  removeNeverSaveOrigin
+} from '../shared/vaultAutofill'
+import {
   DEFAULT_LINK_MODIFIERS,
   normalizeLinkModifier,
   normalizeShortcutOverrides,
@@ -159,7 +165,8 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   disabledExtensions: [],
   pinnedExtensions: [],
   homeWallpaper: null,
-  savedWallpapers: []
+  savedWallpapers: [],
+  vaultNeverSaveOrigins: []
 }
 
 /**
@@ -949,7 +956,11 @@ class StoreManager {
             // with the defaults so older profiles keep the reference look.
             liquidGlass: normalizeLiquidGlassTuning(rawSettings.liquidGlass),
             homeWallpaper: normalizedWallpaper,
-            savedWallpapers: normalizedSaved
+            savedWallpapers: normalizedSaved,
+            // Never-save origins: corrupt/malformed input becomes an empty list.
+            vaultNeverSaveOrigins: normalizeNeverSaveOrigins(
+              rawSettings.vaultNeverSaveOrigins
+            )
           }
         }
         return this.data
@@ -982,6 +993,44 @@ class StoreManager {
     if (!data) return
     if (data.history.length > MAX_HISTORY_ENTRIES) data.history.length = MAX_HISTORY_ENTRIES
     if (data.downloads.length > MAX_DOWNLOAD_ENTRIES) data.downloads.length = MAX_DOWNLOAD_ENTRIES
+    const never = data.settings.vaultNeverSaveOrigins
+    if (!Array.isArray(never)) {
+      data.settings.vaultNeverSaveOrigins = []
+    } else {
+      const normalized = normalizeNeverSaveOrigins(never)
+      if (normalized.length > VAULT_NEVER_SAVE_MAX) normalized.splice(0, normalized.length - VAULT_NEVER_SAVE_MAX)
+      if (
+        normalized.length !== never.length ||
+        normalized.some((value, index) => value !== never[index])
+      ) {
+        data.settings.vaultNeverSaveOrigins = normalized
+      }
+    }
+  }
+
+  // --- Never-save origins (plaintext local metadata, atomic writes) ---------
+
+  getVaultNeverSaveOrigins(): string[] {
+    const list = this.load().settings.vaultNeverSaveOrigins
+    return normalizeNeverSaveOrigins(list)
+  }
+
+  addVaultNeverSaveOrigin(originInput: unknown): string[] {
+    const settings = this.load().settings
+    const next = addNeverSaveOrigin(settings.vaultNeverSaveOrigins, originInput)
+    settings.vaultNeverSaveOrigins = next
+    this.saveImmediate()
+    return next.slice()
+  }
+
+  removeVaultNeverSaveOrigin(originInput: unknown): string[] {
+    const settings = this.load().settings
+    const next = removeNeverSaveOrigin(settings.vaultNeverSaveOrigins, originInput)
+    if (next.length !== normalizeNeverSaveOrigins(settings.vaultNeverSaveOrigins).length) {
+      settings.vaultNeverSaveOrigins = next
+      this.saveImmediate()
+    }
+    return next.slice()
   }
 
   /**

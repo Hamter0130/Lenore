@@ -35,8 +35,7 @@ const SHELL_VAULT_CHANNELS = [
   'vault:generate',
   'vault:copy',
   'vault:export',
-  'vault:matches-tab',
-  'vault:autofill',
+  'vault:remove-never-origin',
   'vault:lock'
 ]
 
@@ -323,12 +322,29 @@ test('shell/overlay/popup/page preloads never reach vault-auth channels', () => 
     assert.doesNotMatch(src, /vault:reveal/, rel)
   }
   const pagePreload = read('../src/preload/webViewPreload.ts')
-  assert.doesNotMatch(pagePreload, /\bvault\b/i)
+  // The page preload participates in phase 6 autofill through its own one-way
+  // `lenore-page:*` / `lenore:page-fill` channels, but it exposes no globals
+  // and can never reach shell, auth or overlay vault channels.
+  assert.doesNotMatch(pagePreload, /exposeInMainWorld|contextBridge\.expose/)
+  assert.doesNotMatch(pagePreload, /'vault:/)
+  assert.doesNotMatch(pagePreload, /'vault-overlay:/)
+  assert.doesNotMatch(pagePreload, /vault:reveal/)
+  const pagePreloadChannels = [
+    ...pagePreload.matchAll(/ipcRenderer\.(?:invoke|send|on)\(\s*'([^']+)'/g)
+  ].map((m) => m[1])
+  for (const channel of [
+    'lenore-page:field',
+    'lenore-page:login-capture',
+    'lenore-page:login-state',
+    'lenore-page:suggest-dismiss',
+    'lenore:page-fill'
+  ]) {
+    assert.ok(pagePreloadChannels.includes(channel), channel)
+  }
 
   const shellBridge = read('../src/preload/bridge/shell.ts')
   const vaultChannels = [...shellBridge.matchAll(/'((?:vault|vault-auth):[^']+)'/g)].map((m) => m[1])
   assert.deepEqual([...new Set(vaultChannels)].sort(), [
-    'vault:autofill',
     'vault:changed',
     'vault:copy',
     'vault:delete',
@@ -338,11 +354,12 @@ test('shell/overlay/popup/page preloads never reach vault-auth channels', () => 
     'vault:list',
     'vault:lock',
     'vault:locked',
-    'vault:matches-tab',
     'vault:open-auth',
+    'vault:remove-never-origin',
     'vault:save',
     'vault:status'
   ])
+  assert.doesNotMatch(shellBridge, /vaultMatchesTab|vaultAutofill|vault:matches-tab|vault:autofill/)
 })
 
 test('main window and vault auth window are explicitly sandboxed', () => {
@@ -370,20 +387,19 @@ test('main window and vault auth window are explicitly sandboxed', () => {
   assert.match(authWindow, /hardenVaultAuthWebContents/)
 })
 
-test('vault IPC handlers are wired to the manager; deferred channels fail closed', () => {
+test('vault IPC handlers are wired to the manager; phase 6 uses one-way controllers', () => {
   const main = read('../src/main/index.ts')
   const start = main.indexOf('// --- Password manager')
   assert.ok(start > 0)
   const vaultIpc = main.slice(start)
   assert.match(vaultIpc, /handle\('vault:open-auth'/)
   assert.match(vaultIpc, /handle\('vault:status'/)
-  // Encrypted export is wired to the manager in phase 5; phase 6 channels
-  // remain explicitly deferred and fail closed.
+  // Encrypted export is wired to the manager in phase 5. Phase 6 removed the
+  // old shell matches/autofill channels and drives the autofill controller
+  // through one-way page/overlay channels instead (never invoke/handle).
   assert.match(vaultIpc, /handle\('vault:export', \(\) => \{[\s\S]*?vaultManager\.exportVault\(\)/)
-  assert.match(
-    vaultIpc,
-    /for \(const channel of \['vault:matches-tab', 'vault:autofill'\]\) \{\s*handle\(channel, \(\) => \(\{ ok: false, error: 'not-implemented' \}\)\)/
-  )
+  assert.doesNotMatch(vaultIpc, /'vault:matches-tab'|'vault:autofill'/)
+  assert.match(vaultIpc, /handle\('vault:remove-never-origin'/)
   assert.doesNotMatch(vaultIpc, /for \(const channel of \[[^\]]*'vault:export'/)
   // No Phase 3 channel returns a blanket not-implemented from main itself;
   // real work is delegated to the manager.
@@ -419,7 +435,10 @@ test('vault IPC handlers are wired to the manager; deferred channels fail closed
     main,
     /pickExportPath: async \(suggestedName\) => \{[\s\S]*?extensions: \['lenorevault'\][\s\S]*?dialog\.showSaveDialog/
   )
-  assert.match(main, /onClosed: \(\) => vaultManager\?\.cancelAuth\(\)/)
+  assert.match(
+    main,
+    /onClosed: \(\) => \{\s*vaultManager\?\.cancelAuth\(\)\s*autofillController\?\.onAuthWindowClosed\(\)\s*\}/
+  )
   assert.match(main, /powerMonitor\.on\('lock-screen'/)
   assert.match(main, /powerMonitor\.on\('suspend'/)
   assert.match(main, /powerMonitor\.on\('shutdown'/)

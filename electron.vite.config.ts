@@ -3,6 +3,7 @@ import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { vaultAuthCsp } from './src/shared/vaultAuthCsp'
+import { vaultOverlayCsp } from './src/shared/vaultOverlayCsp'
 
 // Phase-7 real-app tests need hooks and fake-HTTPS certificate handling. They
 // are a separate module selected HERE, at build time: a normal build resolves
@@ -48,6 +49,8 @@ export default defineConfig({
           extensionPopupPreload: resolve(__dirname, 'src/preload/extensionPopupPreload.ts'),
           // Dedicated minimal bridge for the password-manager auth window only.
           vaultAuthPreload: resolve(__dirname, 'src/preload/vaultAuthPreload.ts'),
+          // Isolated, expose-nothing preload for the autofill overlay window.
+          vaultOverlayPreload: resolve(__dirname, 'src/preload/vaultOverlayPreload.ts'),
           // MV3 service-worker shim (registered per session via
           // registerPreloadScript type:'service-worker'); never a webContents preload.
           extensionServiceWorkerPreload: resolve(
@@ -70,7 +73,8 @@ export default defineConfig({
         input: {
           // Main shell document + the separate password-manager auth window.
           index: resolve(__dirname, 'src/renderer/index.html'),
-          vaultAuth: resolve(__dirname, 'src/renderer/vault-auth.html')
+          vaultAuth: resolve(__dirname, 'src/renderer/vault-auth.html'),
+          vaultOverlay: resolve(__dirname, 'src/renderer/vault-overlay.html')
         }
       }
     },
@@ -89,6 +93,7 @@ export default defineConfig({
             return html
               .replace('__LENORE_CONNECT_SRC__', connect)
               .replace('__LENORE_VAULT_AUTH_CSP__', vaultAuthCsp(Boolean(ctx.server)))
+              .replace('__LENORE_VAULT_OVERLAY_CSP__', vaultOverlayCsp(Boolean(ctx.server)))
           }
         }
       }

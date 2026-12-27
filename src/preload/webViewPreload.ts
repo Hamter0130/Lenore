@@ -486,6 +486,711 @@ ipcRenderer.on('lenore:media-command', (_event, payload: unknown) => {
   }
 })
 
+// ---------------------------------------------------------------------------
+// Password-manager autofill (phase 6): trusted field hints, login capture and
+// the fill receiver. Top frame only (inside this process.isMainFrame block).
+// Exposes ZERO globals; per-document tokens live only in this isolated world.
+// ---------------------------------------------------------------------------
+const VAULT_MAX_USERNAME_CHARS = 512
+const VAULT_MAX_PASSWORD_CHARS = 4096
+const VAULT_ACTIVATION_FALLBACK_MS = 5000
+const VAULT_SUBMIT_GESTURE_MS = 1000
+const VAULT_CAPTURE_COALESCE_MS = 150
+const VAULT_FORM_GONE_MS = 500
+const VAULT_FORM_GONE_POLL_MS = 100
+const VAULT_FORM_GONE_WATCH_MAX_MS = 15000
+
+function vaultRandomToken(): string {
+  const bytes = new Uint8Array(16)
+  try {
+    crypto.getRandomValues(bytes)
+  } catch {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  let out = ''
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
+  return out
+}
+
+const vaultFieldTokens = new Map<string, HTMLInputElement>()
+const vaultFieldMeta = new WeakMap<HTMLInputElement, { fieldToken: string; scopeToken: string }>()
+const vaultScopeTokens = new WeakMap<Element, string>()
+const vaultHandledFillIds: string[] = []
+
+function vaultTopHttps(): boolean {
+  try {
+    return window.top === window && location.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+function vaultInClosedShadow(el: Element): boolean {
+  try {
+    let node: Node | null = el
+    while (node) {
+      if (node instanceof ShadowRoot) return node.mode === 'closed'
+      node = node.parentNode
+    }
+  } catch {
+    return true
+  }
+  return false
+}
+
+function vaultKindOf(el: Element): 'username' | 'password' | null {
+  if (!(el instanceof HTMLInputElement)) return null
+  const type = el.type
+  if (type === 'password') return 'password'
+  if (type === 'text' || type === 'email' || type === 'tel') return 'username'
+  return null
+}
+
+function vaultIsVisible(el: HTMLInputElement): boolean {
+  if (!el.isConnected) return false
+  if (el.type === 'hidden') return false
+  try {
+    const rects = el.getClientRects()
+    let any = false
+    for (const rect of rects) {
+      if (rect.width > 0 && rect.height > 0) {
+        any = true
+        break
+      }
+    }
+    if (!any) return false
+    const style = window.getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      return false
+    }
+    if (style.opacity !== '' && Number(style.opacity) === 0) return false
+  } catch {
+    return false
+  }
+  return true
+}
+
+function vaultAutocompleteHas(el: HTMLInputElement, token: string): boolean {
+  const raw = el.getAttribute('autocomplete')
+  if (!raw) return false
+  return raw.toLowerCase().split(/\s+/).includes(token)
+}
+
+function vaultPasswordFieldsIn(scope: Element): HTMLInputElement[] {
+  const out: HTMLInputElement[] = []
+  const nodes = scope.querySelectorAll('input')
+  for (const node of nodes) {
+    if (node instanceof HTMLInputElement && node.type === 'password') out.push(node)
+  }
+  return out
+}
+
+function vaultScopeOf(el: Element): Element {
+  if (el instanceof HTMLInputElement || el instanceof HTMLButtonElement) {
+    const form = el.form
+    if (form) return form
+  }
+  let node: Element | null = el.parentElement
+  while (node && node !== document.body && node !== document.documentElement) {
+    const inputs = node.querySelectorAll('input').length
+    const passwords = node.querySelectorAll('input[type="password"]').length
+    if (passwords > 1) return node
+    if (passwords > 0 && inputs >= 2) return node
+    node = node.parentElement
+  }
+  return document.body ?? document.documentElement
+}
+
+function vaultScopeTokenFor(scope: Element): string {
+  let token = vaultScopeTokens.get(scope)
+  if (!token) {
+    token = vaultRandomToken()
+    vaultScopeTokens.set(scope, token)
+  }
+  return token
+}
+
+function vaultMetaFor(el: HTMLInputElement): { fieldToken: string; scopeToken: string } {
+  let meta = vaultFieldMeta.get(el)
+  if (!meta) {
+    meta = {
+      fieldToken: vaultRandomToken(),
+      scopeToken: vaultScopeTokenFor(vaultScopeOf(el))
+    }
+    vaultFieldMeta.set(el, meta)
+    vaultFieldTokens.set(meta.fieldToken, el)
+    if (vaultFieldTokens.size > 256) {
+      for (const [token, node] of vaultFieldTokens) {
+        if (!node.isConnected) vaultFieldTokens.delete(token)
+      }
+    }
+  }
+  return meta
+}
+
+function vaultHintEligible(el: HTMLInputElement): 'username' | 'password' | null {
+  const kind = vaultKindOf(el)
+  if (!kind) return null
+  if (el.disabled || el.readOnly) return null
+  if (!vaultIsVisible(el)) return null
+  if (vaultInClosedShadow(el)) return null
+  const scope = vaultScopeOf(el)
+  const passwords = vaultPasswordFieldsIn(scope)
+  if (passwords.length >= 2) return null
+  if (vaultAutocompleteHas(el, 'new-password')) return null
+  for (const pw of passwords) {
+    if (vaultAutocompleteHas(pw, 'new-password')) return null
+  }
+  return kind
+}
+
+let vaultFocused: { el: HTMLInputElement; token: string; kind: 'username' | 'password' } | null = null
+let vaultSuggestionDismissed = false
+let vaultLastTrustedInput = 0
+
+function vaultHasRecentActivation(): boolean {
+  // Chromium hands a fresh top-level document transient user activation, so
+  // the page's transient-activation flag is already set right after load (and
+  // stays set for ~5 s) with no user interaction at all. Trusting it would let
+  // page-load autofocus and scripted element.focus() open the overlay, so the
+  // gate is the timestamp of a trusted pointer/key event in this document.
+  return Date.now() - vaultLastTrustedInput <= VAULT_ACTIVATION_FALLBACK_MS
+}
+
+for (const type of ['pointerdown', 'mousedown', 'keydown', 'touchstart'] as const) {
+  window.addEventListener(
+    type,
+    (event) => {
+      if (event.isTrusted) vaultLastTrustedInput = Date.now()
+    },
+    true
+  )
+}
+
+function vaultSendRect(el: HTMLInputElement, kind: 'username' | 'password', token: string): void {
+  try {
+    const rect = el.getBoundingClientRect()
+    if (
+      !Number.isFinite(rect.x) ||
+      !Number.isFinite(rect.y) ||
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height)
+    ) {
+      return
+    }
+    ipcRenderer.send('lenore-page:field', {
+      action: 'rect',
+      kind,
+      fieldToken: token,
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    })
+  } catch {
+    // ignore
+  }
+}
+
+window.addEventListener(
+  'focusin',
+  (event) => {
+    if (!event.isTrusted) return
+    if (!vaultTopHttps()) return
+    const target = event.target
+    if (!(target instanceof HTMLInputElement)) return
+    const kind = vaultHintEligible(target)
+    if (!kind) return
+    if (!vaultHasRecentActivation()) return
+    if (vaultFocused && vaultFocused.el !== target) {
+      ipcRenderer.send('lenore-page:field', {
+        action: 'blur',
+        kind: vaultFocused.kind,
+        fieldToken: vaultFocused.token
+      })
+    }
+    const meta = vaultMetaFor(target)
+    vaultFocused = { el: target, token: meta.fieldToken, kind }
+    vaultSuggestionDismissed = false
+    ipcRenderer.send('lenore-page:field', {
+      action: 'focus',
+      kind,
+      fieldToken: meta.fieldToken
+    })
+    vaultSendRect(target, kind, meta.fieldToken)
+  },
+  true
+)
+
+window.addEventListener(
+  'focusout',
+  (event) => {
+    if (!event.isTrusted) return
+    const target = event.target
+    if (!(target instanceof HTMLInputElement)) return
+    if (!vaultFocused || vaultFocused.el !== target) return
+    const { token, kind } = vaultFocused
+    vaultFocused = null
+    vaultSuggestionDismissed = false
+    ipcRenderer.send('lenore-page:field', { action: 'blur', kind, fieldToken: token })
+  },
+  true
+)
+
+window.addEventListener(
+  'keydown',
+  (event) => {
+    if (!event.isTrusted) return
+    if (event.key !== 'Escape') return
+    if (!vaultFocused) return
+    if (event.target !== vaultFocused.el) return
+    if (vaultSuggestionDismissed) return
+    vaultSuggestionDismissed = true
+    ipcRenderer.send('lenore-page:field', {
+      action: 'dismiss',
+      kind: vaultFocused.kind,
+      fieldToken: vaultFocused.token
+    })
+  },
+  true
+)
+
+function vaultDismissSuggestion(reason: 'scroll' | 'resize' | 'blur'): void {
+  if (!vaultFocused) return
+  if (vaultSuggestionDismissed) return
+  vaultSuggestionDismissed = true
+  ipcRenderer.send('lenore-page:suggest-dismiss', { reason })
+}
+
+window.addEventListener('scroll', () => vaultDismissSuggestion('scroll'), true)
+window.addEventListener('resize', () => vaultDismissSuggestion('resize'))
+window.addEventListener('blur', () => vaultDismissSuggestion('blur'))
+
+// --- login capture ---------------------------------------------------------
+
+type VaultLoginSnapshot = {
+  username: string
+  password: string
+  fieldToken: string
+  formToken: string
+  passwordEl: HTMLInputElement
+}
+
+type VaultPendingCapture = {
+  timer: number
+  snapshot: VaultLoginSnapshot
+}
+
+const vaultPendingCaptures = new Map<Element, VaultPendingCapture>()
+// Chromium marks the submit event fired by a scripted form requestSubmit or
+// button click as trusted, so a trusted submit alone is not proof of a user
+// action. Only accept a submit that follows a trusted click on a submit
+// control or a trusted Enter keydown in the same scope, within a short window.
+const vaultSubmitGestures = new Map<Element, number>()
+let vaultFormGoneTimer: number | null = null
+
+function vaultNoteSubmitGesture(scope: Element): void {
+  const now = Date.now()
+  vaultSubmitGestures.set(scope, now)
+  if (vaultSubmitGestures.size > 32) {
+    for (const [entryScope, at] of vaultSubmitGestures) {
+      if (now - at > VAULT_SUBMIT_GESTURE_MS) vaultSubmitGestures.delete(entryScope)
+    }
+  }
+}
+
+function vaultConsumeSubmitGesture(scope: Element): boolean {
+  const at = vaultSubmitGestures.get(scope)
+  if (at === undefined) return false
+  vaultSubmitGestures.delete(scope)
+  return Date.now() - at <= VAULT_SUBMIT_GESTURE_MS
+}
+
+function vaultInputCanImplicitlySubmit(el: HTMLInputElement): boolean {
+  switch (el.type) {
+    case 'button':
+    case 'submit':
+    case 'reset':
+    case 'image':
+    case 'checkbox':
+    case 'radio':
+    case 'file':
+    case 'hidden':
+    case 'color':
+    case 'range':
+      return false
+    default:
+      return true
+  }
+}
+
+function vaultFindUsername(scope: Element, passwordEl: HTMLInputElement): string {
+  const inputs: HTMLInputElement[] = []
+  for (const node of scope.querySelectorAll('input')) {
+    if (node instanceof HTMLInputElement) inputs.push(node)
+  }
+  const pwIndex = inputs.indexOf(passwordEl)
+  const visibleUsers = inputs.filter(
+    (input) =>
+      input !== passwordEl &&
+      vaultKindOf(input) === 'username' &&
+      vaultIsVisible(input) &&
+      !input.disabled
+  )
+  const named = visibleUsers.find((input) => vaultAutocompleteHas(input, 'username'))
+  const before = visibleUsers.filter(
+    (input) => pwIndex < 0 || inputs.indexOf(input) < pwIndex
+  )
+  const chosen = named ?? (before.length > 0 ? before[before.length - 1] : null)
+  if (chosen && chosen.value !== '') return chosen.value
+  const hidden = inputs.find((input) => {
+    if (input === passwordEl || input.type !== 'hidden') return false
+    if (vaultAutocompleteHas(input, 'username')) return true
+    const marker = (input.name + ' ' + input.id).toLowerCase()
+    return /user|email|login|account/.test(marker)
+  })
+  if (hidden) return hidden.value
+  return chosen ? chosen.value : ''
+}
+
+function vaultSnapshotLogin(scope: Element): VaultLoginSnapshot | null {
+  if (!vaultTopHttps()) return null
+  if (vaultInClosedShadow(scope)) return null
+  const passwords = vaultPasswordFieldsIn(scope)
+  if (passwords.length !== 1) return null
+  const passwordEl = passwords[0]
+  if (!passwordEl || !passwordEl.isConnected) return null
+  if (passwordEl.disabled || passwordEl.readOnly) return null
+  if (vaultAutocompleteHas(passwordEl, 'new-password')) return null
+  const password = passwordEl.value
+  if (typeof password !== 'string' || password.length === 0) return null
+  let passwordChars = 0
+  for (const _ of password) {
+    passwordChars += 1
+    if (passwordChars > VAULT_MAX_PASSWORD_CHARS) return null
+  }
+  const username = vaultFindUsername(scope, passwordEl)
+  if (typeof username !== 'string') return null
+  let usernameChars = 0
+  for (const _ of username) {
+    usernameChars += 1
+    if (usernameChars > VAULT_MAX_USERNAME_CHARS) return null
+  }
+  const meta = vaultMetaFor(passwordEl)
+  return {
+    username,
+    password,
+    fieldToken: meta.fieldToken,
+    formToken: meta.scopeToken,
+    passwordEl
+  }
+}
+
+function vaultStopFormGoneWatcher(): void {
+  if (vaultFormGoneTimer !== null) {
+    window.clearInterval(vaultFormGoneTimer)
+    vaultFormGoneTimer = null
+  }
+}
+
+function vaultEligibleForFormGone(pw: HTMLInputElement): boolean {
+  return pw.isConnected && vaultIsVisible(pw) && !pw.disabled
+}
+
+function vaultStartFormGoneWatcher(pw: HTMLInputElement, formToken: string): void {
+  vaultStopFormGoneWatcher()
+  const startedAt = Date.now()
+  let goneSince = 0
+  vaultFormGoneTimer = window.setInterval(() => {
+    if (Date.now() - startedAt > VAULT_FORM_GONE_WATCH_MAX_MS) {
+      vaultStopFormGoneWatcher()
+      return
+    }
+    if (vaultEligibleForFormGone(pw)) {
+      goneSince = 0
+      return
+    }
+    const now = Date.now()
+    if (goneSince === 0) {
+      goneSince = now
+      return
+    }
+    if (now - goneSince >= VAULT_FORM_GONE_MS) {
+      vaultStopFormGoneWatcher()
+      ipcRenderer.send('lenore-page:login-state', { formToken, state: 'form-gone' })
+    }
+  }, VAULT_FORM_GONE_POLL_MS)
+}
+
+function vaultSendCapture(snapshot: VaultLoginSnapshot): void {
+  if (!vaultTopHttps()) return
+  const payload = {
+    username: snapshot.username,
+    password: snapshot.password,
+    fieldToken: snapshot.fieldToken,
+    formToken: snapshot.formToken
+  }
+  const pw = snapshot.passwordEl
+  const formToken = snapshot.formToken
+  snapshot.password = ''
+  snapshot.username = ''
+  ipcRenderer.send('lenore-page:login-capture', payload)
+  vaultStartFormGoneWatcher(pw, formToken)
+}
+
+function vaultClearPendingCaptures(scope?: Element): void {
+  if (scope) {
+    const pending = vaultPendingCaptures.get(scope)
+    if (pending) {
+      window.clearTimeout(pending.timer)
+      pending.snapshot.password = ''
+      pending.snapshot.username = ''
+      vaultPendingCaptures.delete(scope)
+    }
+    return
+  }
+  for (const pending of vaultPendingCaptures.values()) {
+    window.clearTimeout(pending.timer)
+    pending.snapshot.password = ''
+    pending.snapshot.username = ''
+  }
+  vaultPendingCaptures.clear()
+}
+
+function vaultScheduleCapture(scope: Element): void {
+  if (!vaultTopHttps()) return
+  const snapshot = vaultSnapshotLogin(scope)
+  if (!snapshot) return
+  const existing = vaultPendingCaptures.get(scope)
+  if (existing) {
+    window.clearTimeout(existing.timer)
+    existing.snapshot.password = ''
+    existing.snapshot.username = ''
+    vaultPendingCaptures.delete(scope)
+  }
+  const pending: VaultPendingCapture = { timer: 0, snapshot }
+  pending.timer = window.setTimeout(() => {
+    const current = vaultPendingCaptures.get(scope)
+    if (!current || current !== pending) return
+    vaultPendingCaptures.delete(scope)
+    if (!pending.snapshot.passwordEl.isConnected) return
+    vaultSendCapture(pending.snapshot)
+  }, VAULT_CAPTURE_COALESCE_MS)
+  vaultPendingCaptures.set(scope, pending)
+}
+
+window.addEventListener(
+  'submit',
+  (event) => {
+    if (!event.isTrusted) return
+    if (!vaultTopHttps()) return
+    const target = event.target
+    if (!(target instanceof HTMLFormElement)) return
+    if (!vaultConsumeSubmitGesture(target)) return
+    vaultClearPendingCaptures(target)
+    const snapshot = vaultSnapshotLogin(target)
+    if (!snapshot) return
+    vaultSendCapture(snapshot)
+  },
+  true
+)
+
+window.addEventListener(
+  'keydown',
+  (event) => {
+    if (!event.isTrusted) return
+    if (event.key !== 'Enter' || event.repeat) return
+    if (!vaultTopHttps()) return
+    const target = event.target
+    if (!(target instanceof HTMLInputElement)) return
+    if (target.disabled || target.readOnly) return
+    const scope = vaultScopeOf(target)
+    if (vaultInputCanImplicitlySubmit(target)) vaultNoteSubmitGesture(scope)
+    if (target.type !== 'password') return
+    vaultScheduleCapture(scope)
+  },
+  true
+)
+
+function vaultIsSubmitControl(el: Element): boolean {
+  if (el instanceof HTMLButtonElement) {
+    const rawType = (el.getAttribute('type') || '').toLowerCase()
+    if (rawType === '' || rawType === 'submit') return true
+    if (rawType === 'button') {
+      const label = (
+        (el.textContent || '') +
+        ' ' +
+        (el.getAttribute('aria-label') || '') +
+        ' ' +
+        el.name +
+        ' ' +
+        el.id +
+        ' ' +
+        el.className
+      ).toLowerCase()
+      return /log[\s_-]?in|sign[\s_-]?in|submit|continue|next|anmelden|connexion/.test(label)
+    }
+    return false
+  }
+  if (el instanceof HTMLInputElement) {
+    const type = el.type
+    if (type === 'submit' || type === 'image') return true
+    if (type === 'button') {
+      const label = ((el.value || '') + ' ' + el.name + ' ' + el.id + ' ' + el.className).toLowerCase()
+      return /log[\s_-]?in|sign[\s_-]?in|submit|continue|next|anmelden|connexion/.test(label)
+    }
+  }
+  return false
+}
+
+window.addEventListener(
+  'click',
+  (event) => {
+    if (!event.isTrusted) return
+    if (event.button !== 0) return
+    if (!vaultTopHttps()) return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    const control = target.closest('button, input[type="submit"], input[type="image"], input[type="button"]')
+    if (!control) return
+    if (!vaultIsSubmitControl(control)) return
+    if (!vaultIsVisible(control as HTMLInputElement)) return
+    const scope = vaultScopeOf(control)
+    vaultNoteSubmitGesture(scope)
+    vaultScheduleCapture(scope)
+  },
+  true
+)
+
+// --- fill receiver ---------------------------------------------------------
+
+function vaultNativeSetValue(el: HTMLInputElement, value: string): void {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+    if (descriptor && typeof descriptor.set === 'function') descriptor.set.call(el, value)
+    else el.value = value
+  } catch {
+    try {
+      el.value = value
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }))
+    el.dispatchEvent(new Event('change', { bubbles: true }))
+  } catch {
+    // ignore
+  }
+}
+
+function vaultFillTargetEligible(el: HTMLInputElement): boolean {
+  return (
+    el.isConnected &&
+    vaultIsVisible(el) &&
+    !el.disabled &&
+    !el.readOnly &&
+    vaultKindOf(el) !== null
+  )
+}
+
+function vaultFindFillUsername(scope: Element, passwordEl: HTMLInputElement): HTMLInputElement | null {
+  const inputs: HTMLInputElement[] = []
+  for (const node of scope.querySelectorAll('input')) {
+    if (node instanceof HTMLInputElement) inputs.push(node)
+  }
+  const pwIndex = inputs.indexOf(passwordEl)
+  const candidates = inputs.filter(
+    (input) =>
+      input !== passwordEl &&
+      vaultKindOf(input) === 'username' &&
+      vaultFillTargetEligible(input)
+  )
+  const named = candidates.find((input) => vaultAutocompleteHas(input, 'username'))
+  if (named) return named
+  const before = candidates.filter((input) => pwIndex < 0 || inputs.indexOf(input) < pwIndex)
+  if (before.length > 0) return before[before.length - 1]
+  return null
+}
+
+function vaultOriginMatches(origin: string): boolean {
+  try {
+    return window.top === window && location.protocol === 'https:' && new URL(location.href).origin === origin
+  } catch {
+    return false
+  }
+}
+
+ipcRenderer.on('lenore:page-fill', (_event, payload: unknown) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return
+  const data = payload as Record<string, unknown>
+  const origin = data.origin
+  const username = data.username
+  const password = data.password
+  const fillId = data.fillId
+  const fieldToken = data.fieldToken
+  if (
+    typeof origin !== 'string' ||
+    origin.length === 0 ||
+    origin.length > 512 ||
+    typeof username !== 'string' ||
+    username.length > VAULT_MAX_USERNAME_CHARS ||
+    typeof password !== 'string' ||
+    password.length === 0 ||
+    password.length > VAULT_MAX_PASSWORD_CHARS * 4 ||
+    typeof fillId !== 'string' ||
+    fillId.length === 0 ||
+    fillId.length > 128 ||
+    typeof fieldToken !== 'string' ||
+    fieldToken.length === 0 ||
+    fieldToken.length > 128
+  ) {
+    return
+  }
+  if (vaultHandledFillIds.includes(fillId)) return
+  if (!vaultOriginMatches(origin)) return
+
+  const focused = vaultFocused
+  if (!focused || focused.token !== fieldToken) return
+  const field = vaultFieldTokens.get(fieldToken)
+  if (!field || field !== focused.el) return
+  if (document.activeElement !== field) return
+  if (!vaultFillTargetEligible(field)) return
+  const focusedKind = vaultKindOf(field)
+  if (!focusedKind) return
+
+  const scope = vaultScopeOf(field)
+  const passwords = vaultPasswordFieldsIn(scope)
+  if (passwords.length > 1) return
+  const passwordEl = passwords.length === 1 ? passwords[0] : null
+  const passwordTarget =
+    focusedKind === 'password' ? field : passwordEl && vaultFillTargetEligible(passwordEl) ? passwordEl : null
+  if (focusedKind === 'username' && !vaultFillTargetEligible(field)) return
+
+  let usernameTarget: HTMLInputElement | null = null
+  if (focusedKind === 'username') usernameTarget = field
+  else if (passwordTarget && passwordTarget !== field) usernameTarget = null
+  else if (passwordTarget) usernameTarget = vaultFindFillUsername(scope, passwordTarget)
+
+  const recheck = (): boolean =>
+    vaultOriginMatches(origin) &&
+    vaultFocused === focused &&
+    vaultFocused.token === fieldToken &&
+    vaultFieldTokens.get(fieldToken) === field &&
+    document.activeElement === field &&
+    vaultFillTargetEligible(field)
+
+  if (!recheck()) return
+  if (usernameTarget && vaultFillTargetEligible(usernameTarget)) {
+    vaultNativeSetValue(usernameTarget, username)
+  }
+  if (passwordTarget && passwordTarget !== usernameTarget) {
+    if (!recheck()) return
+    if (vaultFillTargetEligible(passwordTarget)) {
+      vaultNativeSetValue(passwordTarget, password)
+    }
+  }
+  vaultHandledFillIds.push(fillId)
+  if (vaultHandledFillIds.length > 64) vaultHandledFillIds.shift()
+})
+
 }
 
 // ---------------------------------------------------------------------------

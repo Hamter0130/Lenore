@@ -51,6 +51,7 @@ import type {
   VaultGetForEditResult,
   VaultListResult,
   VaultLockedEvent,
+  VaultNeverSaveResult,
   VaultSaveInput,
   VaultSaveResult,
   VaultShellResult
@@ -293,11 +294,9 @@ export const shellBridge = {
     ipcRenderer.invoke('vault:copy', { id, field }),
   /** Encrypted export (phase 5): main asks for a save path and writes ciphertext only. */
   vaultExport: (): Promise<VaultExportResult> => ipcRenderer.invoke('vault:export'),
-  /** Deferred to phase 6 (autofill): fails closed with not-implemented. */
-  vaultMatchesTab: (tabId: string): Promise<VaultShellResult> =>
-    ipcRenderer.invoke('vault:matches-tab', { tabId }),
-  vaultAutofill: (tabId: string, entryId: string): Promise<VaultShellResult> =>
-    ipcRenderer.invoke('vault:autofill', { tabId, entryId }),
+  /** Remove one origin from the never-save list (plaintext metadata, phase 6). */
+  vaultRemoveNeverOrigin: (origin: string): Promise<VaultNeverSaveResult> =>
+    ipcRenderer.invoke('vault:remove-never-origin', { origin }),
   vaultLock: (): Promise<VaultShellResult> => ipcRenderer.invoke('vault:lock'),
   onVaultLocked: (cb: (event: VaultLockedEvent) => void): (() => void) => {
     const handler = (_e: Electron.IpcRendererEvent, payload: VaultLockedEvent) => {

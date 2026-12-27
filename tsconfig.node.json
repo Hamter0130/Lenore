@@ -24,6 +24,7 @@
     "src/preload/overlayPreload.ts",
     "src/preload/popupPreload.ts",
     "src/preload/vaultAuthPreload.ts",
+    "src/preload/vaultOverlayPreload.ts",
     "src/shared/**/*"
   ]
 }

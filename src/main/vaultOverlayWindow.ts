@@ -1,0 +1,219 @@
+import { BrowserWindow, type Rectangle, type WebContents } from 'electron'
+import { createVaultOverlayUrlGuard, hardenVaultOverlayWebContents } from './navigationGuard'
+import {
+  VAULT_OVERLAY_PARTITION,
+  VAULT_OVERLAY_STATE_CHANNEL,
+  type VaultOverlayState
+} from '../shared/vaultAutofill'
+
+export interface VaultOverlayWindow {
+  /** Show (non-activating) at screen bounds with the given state. */
+  show(bounds: Rectangle, state: VaultOverlayState): void
+  /** Reposition/re-send state while shown (also re-arms the click guard). */
+  update(bounds: Rectangle, state: VaultOverlayState): void
+  /** Hide and deliver a final state (typically {mode:'hidden'}). */
+  hide(state?: VaultOverlayState): void
+  isVisible(): boolean
+  getWebContents(): WebContents | null
+  isOverlayWebContents(webContents: WebContents | null | undefined): boolean
+  destroy(): void
+}
+
+/**
+ * Owns the separate, lazy, hidden-by-default password-manager autofill overlay
+ * window.
+ *
+ * Security invariants enforced here:
+ *  - frameless, transparent, non-resizable, skipTaskbar, non-activating
+ *    (focusable:false, shown with showInactive) so keyboard focus stays in the
+ *    page and it never floats above other applications;
+ *  - child of the main window, in-memory session partition only;
+ *  - dedicated expose-nothing preload, sandbox, contextIsolation, no node
+ *    integration, no subframes, no devtools, no webview tag;
+ *  - exact-document URL allowlist, navigation/redirect/subframe/window.open
+ *    denied, permission requests denied, role vault-overlay.
+ */
+export function createVaultOverlayWindow(deps: {
+  getParentWindow: () => BrowserWindow | null
+  preloadPath: string
+  overlayHtmlPath: string
+  devRendererUrl?: string
+}): VaultOverlayWindow {
+  let win: BrowserWindow | null = null
+  let loaded = false
+  let pendingBounds: Rectangle | null = null
+  let pendingState: VaultOverlayState | null = null
+  let wantVisible = false
+
+  const sendState = (state: VaultOverlayState): void => {
+    const current = win
+    if (!current || current.isDestroyed()) return
+    if (current.webContents.isDestroyed()) return
+    if (!loaded) {
+      pendingState = state
+      return
+    }
+    pendingState = null
+    try {
+      current.webContents.send(VAULT_OVERLAY_STATE_CHANNEL, state)
+    } catch {
+      // The renderer may be tearing down; main still clears its own state.
+    }
+  }
+
+  const applyPending = (): void => {
+    const current = win
+    if (!current || current.isDestroyed()) return
+    if (pendingBounds) {
+      current.setBounds(pendingBounds)
+      pendingBounds = null
+    }
+    if (pendingState) sendState(pendingState)
+    if (wantVisible) {
+      // showInactive keeps keyboard focus in the page's WebContents.
+      current.showInactive()
+    }
+  }
+
+  const ensureWindow = (): BrowserWindow | null => {
+    if (win && !win.isDestroyed()) return win
+    const parent = deps.getParentWindow()
+    if (!parent || parent.isDestroyed()) return null
+    const created = new BrowserWindow({
+      parent,
+      modal: false,
+      frame: false,
+      transparent: true,
+      backgroundColor: '#00000000',
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      focusable: false,
+      acceptFirstMouse: false,
+      hasShadow: false,
+      show: false,
+      width: 1,
+      height: 1,
+      title: 'Lenore Passwords',
+      webPreferences: {
+        preload: deps.preloadPath,
+        // No `persist:` prefix -> Electron keeps this session in memory only.
+        partition: VAULT_OVERLAY_PARTITION,
+        contextIsolation: true,
+        nodeIntegration: false,
+        nodeIntegrationInSubFrames: false,
+        sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        spellcheck: false,
+        devTools: false,
+        webviewTag: false,
+        backgroundThrottling: false
+      }
+    })
+    win = created
+    loaded = false
+    created.setMenuBarVisibility(false)
+    created.setAlwaysOnTop(false)
+
+    hardenVaultOverlayWebContents(created.webContents, {
+      isAllowedUrl: createVaultOverlayUrlGuard(deps.overlayHtmlPath, deps.devRendererUrl)
+    })
+
+    created.webContents.on('did-finish-load', () => {
+      if (win !== created || created.isDestroyed()) return
+      loaded = true
+      applyPending()
+    })
+    created.webContents.on('render-process-gone', () => {
+      if (win !== created) return
+      loaded = false
+      wantVisible = false
+      pendingBounds = null
+      pendingState = null
+    })
+    created.on('closed', () => {
+      if (win === created) {
+        win = null
+        loaded = false
+        pendingBounds = null
+        pendingState = null
+        wantVisible = false
+      }
+    })
+
+    if (deps.devRendererUrl) {
+      const base = deps.devRendererUrl.replace(/\/+$/, '')
+      void created.loadURL(`${base}/vault-overlay.html`).catch(() => {})
+    } else {
+      void created.loadFile(deps.overlayHtmlPath).catch(() => {})
+    }
+    return created
+  }
+
+  return {
+    show(bounds, state) {
+      const current = ensureWindow()
+      if (!current) return
+      pendingBounds = { ...bounds }
+      pendingState = state
+      wantVisible = true
+      if (loaded) {
+        applyPending()
+      } else {
+        // Keep the window hidden until the document (and CSP) is ready.
+        if (current.isVisible()) current.hide()
+      }
+    },
+    update(bounds, state) {
+      const current = win
+      if (!current || current.isDestroyed()) return
+      pendingBounds = { ...bounds }
+      pendingState = state
+      if (!loaded) return
+      current.setBounds(bounds)
+      pendingBounds = null
+      sendState(state)
+    },
+    hide(state) {
+      wantVisible = false
+      pendingBounds = null
+      const current = win
+      if (!current || current.isDestroyed()) {
+        pendingState = null
+        return
+      }
+      if (current.isVisible()) current.hide()
+      if (loaded) {
+        // Deliver the hidden state so the renderer drops usernames/DOM now.
+        sendState(state ?? { mode: 'hidden' })
+      } else {
+        // Not loaded yet: never let a stale visible state apply on first load.
+        pendingState = state ?? null
+      }
+    },
+    isVisible() {
+      return Boolean(win && !win.isDestroyed() && win.isVisible())
+    },
+    getWebContents() {
+      return win && !win.isDestroyed() ? win.webContents : null
+    },
+    isOverlayWebContents(webContents) {
+      return Boolean(
+        win && !win.isDestroyed() && webContents && win.webContents.id === webContents.id
+      )
+    },
+    destroy() {
+      wantVisible = false
+      pendingBounds = null
+      pendingState = null
+      const current = win
+      win = null
+      loaded = false
+      if (current && !current.isDestroyed()) current.destroy()
+    }
+  }
+}

@@ -57,6 +57,7 @@ export type VaultCopyField = 'password' | 'username'
 export type VaultListResult = VaultShellResult<{ entries: VaultEntryMetadata[] }>
 export type VaultGetForEditResult = VaultShellResult<{ entry: VaultEditData }>
 export type VaultSaveResult = VaultShellResult<{ id: string }>
+export type VaultNeverSaveResult = VaultShellResult<{ origins: string[] }>
 export type VaultDeleteResult = VaultShellResult
 export type VaultGenerateResult = VaultShellResult<{ password: string }>
 export type VaultCopyResult = VaultShellResult<{

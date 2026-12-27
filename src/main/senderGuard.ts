@@ -18,6 +18,7 @@ import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
  * - `extension-popup` extension popup view (uses per-WebContents `wc.ipc`, never ipcMain)
  * - `page`            sandboxed web pages (webViewPreload: tabs, peek, mini page, capture)
  * - `vault-auth`      password-manager auth window (dedicated preload, vault-auth:* only)
+ * - `vault-overlay`   password-manager autofill overlay window (no exposed bridge)
  * - `unknown`         anything not registered; never allowed through a policy check
  */
 export type SenderRole =
@@ -27,6 +28,7 @@ export type SenderRole =
   | 'page'
   | 'extension-popup'
   | 'vault-auth'
+  | 'vault-overlay'
   | 'unknown'
 
 const roleByWebContentsId = new Map<number, SenderRole>()

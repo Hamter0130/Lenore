@@ -79,9 +79,13 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
   assert.doesNotMatch(src, /localStorage|sessionStorage|indexedDB|document\.cookie/)
   assert.doesNotMatch(src, /eval\(|new Function/)
   assert.doesNotMatch(src, /vault:reveal|vaultReveal|revealPassword/i)
-  // Phase 5 encrypted export is allowed; phase 6 autofill is still absent.
-  assert.doesNotMatch(src, /vaultAutofill|vaultMatchesTab|Autofill/i)
+  // Phase 5 encrypted export and phase 6 never-save list management are
+  // allowed; the shell never gets a matches/autofill/reveal API.
+  assert.doesNotMatch(src, /vaultAutofill|vaultMatchesTab|vault:reveal|vaultReveal|revealPassword/i)
   assert.ok(src.includes('window.lenore.vaultExport()'))
+  assert.ok(src.includes('window.lenore.vaultRemoveNeverOrigin('))
+  assert.ok(src.includes('Sites never offered for password saving'))
+  assert.ok(src.includes('data-pw-never-list'))
   assert.ok(src.includes('Export encrypted vault'))
   assert.ok(src.includes('Export cancelled.'))
   assert.ok(src.includes('still needs this vault'))
@@ -101,6 +105,7 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
     'vaultGenerate',
     'vaultCopy',
     'vaultExport',
+    'vaultRemoveNeverOrigin',
     'vaultLock',
     'onVaultChanged',
     'onVaultLocked'

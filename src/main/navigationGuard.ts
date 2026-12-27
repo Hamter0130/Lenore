@@ -20,7 +20,13 @@ import { registerSenderRole, revokeSenderRole } from './senderGuard.ts'
  * Sandboxed page views (`page` role) are intentionally NOT hardened here:
  * they are supposed to navigate anywhere, and their preload exposes no bridge.
  */
-export type PrivilegedRole = 'shell' | 'overlay' | 'popup' | 'extension-popup' | 'vault-auth'
+export type PrivilegedRole =
+  | 'shell'
+  | 'overlay'
+  | 'popup'
+  | 'extension-popup'
+  | 'vault-auth'
+  | 'vault-overlay'
 
 const lastWarnAt = new Map<string, number>()
 const WARN_INTERVAL_MS = 5000
@@ -135,6 +141,42 @@ export function createVaultAuthUrlGuard(
 }
 
 /**
+ * Allowlist predicate for the password-manager autofill overlay window.
+ * Production allows only the exact bundled `vault-overlay.html` file
+ * (query/hash ignored). Development additionally allows the Vite dev server,
+ * but only for that same document path.
+ */
+export function createVaultOverlayUrlGuard(
+  overlayHtmlPath: string,
+  rendererUrl?: string
+): (rawUrl: string) => boolean {
+  const fileGuard = createRendererUrlGuard(overlayHtmlPath, undefined)
+
+  let devOrigin: string | null = null
+  if (rendererUrl) {
+    try {
+      const dev = new URL(rendererUrl)
+      if (dev.protocol === 'http:' || dev.protocol === 'https:') devOrigin = dev.origin
+    } catch {
+      devOrigin = null
+    }
+  }
+
+  return (rawUrl: string): boolean => {
+    let u: URL
+    try {
+      u = new URL(rawUrl)
+    } catch {
+      return false
+    }
+    if (u.protocol === 'file:') return fileGuard(rawUrl)
+    if (!devOrigin || (u.protocol !== 'http:' && u.protocol !== 'https:')) return false
+    if (u.origin !== devOrigin || u.username || u.password) return false
+    return u.pathname.toLowerCase() === '/vault-overlay.html'
+  }
+}
+
+/**
  * Allowlist predicate for an extension popup: only URLs on the same
  * `chrome-extension://<id>` (or `moz-extension://<uuid>`) origin as the popup
  * page the view was created for. Extension popups cannot follow remote
@@ -237,4 +279,59 @@ export function hardenVaultAuthWebContents(
       `[sec] blocked ${details.isMainFrame ? 'main-frame' : 'subframe'} navigation in ${role} view to ${describeUrlForLog(details.url)}; sender role revoked`
     )
   })
+}
+
+/**
+ * Hardening for the password-manager autofill overlay window (role
+ * `vault-overlay`). Same exact-document allowlist, no popups, no redirects,
+ * no subframes, no webviews — plus every permission request/check on its
+ * in-memory session is denied. Any violation revokes the sender role.
+ */
+export function hardenVaultOverlayWebContents(
+  webContents: WebContents,
+  options: { isAllowedUrl: (url: string) => boolean }
+): void {
+  const { isAllowedUrl } = options
+  const role: PrivilegedRole = 'vault-overlay'
+  hardenPrivilegedWebContents(webContents, { role, isAllowedUrl })
+
+  webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
+  webContents.on('will-redirect', (event, url) => {
+    if (isAllowedUrl(url)) return
+    event.preventDefault()
+    revokeSenderRole(webContents)
+    warnRateLimited(
+      `redir|${role}|${webContents.id}`,
+      `[sec] blocked ${role} redirect to ${describeUrlForLog(url)}; sender role revoked`
+    )
+  })
+
+  webContents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame && isAllowedUrl(details.url)) return
+    details.preventDefault()
+    revokeSenderRole(webContents)
+    warnRateLimited(
+      `frame|${role}|${webContents.id}`,
+      `[sec] blocked ${details.isMainFrame ? 'main-frame' : 'subframe'} navigation in ${role} view to ${describeUrlForLog(details.url)}; sender role revoked`
+    )
+  })
+
+  // No permission prompt can ever be granted from the overlay: notifications,
+  // clipboard reads, media, geolocation, etc. are all refused outright.
+  const anyWebContents = webContents as unknown as {
+    session?: {
+      setPermissionCheckHandler?: (handler: () => boolean) => void
+      setPermissionRequestHandler?: (
+        handler: (wc: unknown, permission: string, callback: (allowed: boolean) => void) => void
+      ) => void
+    }
+  }
+  const session = anyWebContents.session
+  if (session && typeof session.setPermissionCheckHandler === 'function') {
+    session.setPermissionCheckHandler(() => false)
+  }
+  if (session && typeof session.setPermissionRequestHandler === 'function') {
+    session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
+  }
 }

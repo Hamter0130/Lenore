@@ -259,6 +259,11 @@ import {
   siteDomainFromUrl
 } from './shields'
 import { resolveAirTrafficRoute } from './airTraffic'
+import {
+  VAULT_PAGE_FILL_CHANNEL,
+  pathAndQueryOf,
+  type VaultPageFillMessage
+} from '../shared/vaultAutofill'
 import { applyBoostsToWebContents, ZAP_MODE_SCRIPT } from './boostEngine'
 import { storeManager, withWallpaperPalette } from './store'
 
@@ -266,6 +271,38 @@ interface LiveViewEntry {
   tabId: string
   partition: string
   view: WebContentsView
+}
+
+/** Plain-data view of a tab used by the password-manager autofill controller. */
+export interface AutofillTabState {
+  tabId: string
+  webContentsId: number
+  isActive: boolean
+  /** Current main-frame URL from the WebContents (empty for sleeping tabs). */
+  topUrl: string
+  hasInterstitial: boolean
+  windowFocused: boolean
+  windowMinimized: boolean
+  windowVisible: boolean
+  /** True when the tab's page pane is actually on screen in the main window layout. */
+  visible: boolean
+  /** Page content rect in screen DIP coordinates (zero-sized when not visible). */
+  contentRect: { x: number; y: number; width: number; height: number }
+  zoomFactor: number
+}
+
+export interface AutofillEngineObserver {
+  onActiveTabChanged?(tabId: string | null): void
+  onTabClosed?(tabId: string): void
+  onNavigationStart?(tabId: string, webContentsId: number, url: string): void
+  onNavigationCommit?(
+    tabId: string,
+    webContentsId: number,
+    url: string,
+    isInPage: boolean,
+    pathOrQueryChanged: boolean
+  ): void
+  onLayoutChanged?(): void
 }
 
 interface LenoreMiniEntry {
@@ -781,6 +818,12 @@ export class BrowserEngine {
   private overlayPreloadPath = join(__dirname, '../preload/overlayPreload.js')
   private popupPreloadPath = join(__dirname, '../preload/popupPreload.js')
   private webViewPreloadPath = join(__dirname, '../preload/webViewPreload.js')
+  /** Phase 6 password-manager hooks (one-way notifications to the controller). */
+  private autofillObserver: AutofillEngineObserver | null = null
+  private lastAutofillActiveTabId: string | null | undefined = undefined
+  private autofillPathQuery = new Map<string, string>()
+  /** Timestamp an interstitial was last shown per page WebContents id. */
+  private interstitialShownAt = new Map<number, number>()
   private extensionPopupPreloadPath = join(__dirname, '../preload/extensionPopupPreload.js')
   /** MV3 service-worker shim preload (registered per session, never a webContents preload). */
   private extServiceWorkerPreloadPath = join(
@@ -1173,6 +1216,9 @@ export class BrowserEngine {
   }
 
   destroy(): void {
+    this.autofillObserver = null
+    this.autofillPathQuery.clear()
+    this.interstitialShownAt.clear()
     if (this.mainWin && !this.mainWin.isDestroyed()) {
       this.mainWin.removeListener('resize', this.handleWindowResize)
       this.mainWin.removeListener('leave-full-screen', this.handleWindowLeaveFullScreen)
@@ -3282,6 +3328,143 @@ export class BrowserEngine {
    * AppSnapshot docs in src/shared/types.ts); this keeps each structural
    * broadcast small and independent of counter churn.
    */
+  // ---------------------------------------------------------------------------
+  // Password-manager autofill engine hooks (phase 6)
+  // ---------------------------------------------------------------------------
+
+  setAutofillObserver(observer: AutofillEngineObserver | null): void {
+    this.autofillObserver = observer
+  }
+
+  private notifyAutofillLayout(): void {
+    try {
+      this.autofillObserver?.onLayoutChanged?.()
+    } catch {
+      // observer errors must never break browser layout
+    }
+  }
+
+  private notifyAutofillActiveTab(activeTabId: string | null): void {
+    try {
+      this.autofillObserver?.onActiveTabChanged?.(activeTabId)
+    } catch {
+      // ignore
+    }
+  }
+
+  private notifyAutofillTabClosed(tabId: string): void {
+    this.autofillPathQuery.delete(tabId)
+    try {
+      this.autofillObserver?.onTabClosed?.(tabId)
+    } catch {
+      // ignore
+    }
+  }
+
+  private isAutofillInterstitialActive(wcId: number): boolean {
+    if (this.certInterstitials.has(wcId)) return true
+    const shownAt = this.interstitialShownAt.get(wcId)
+    return shownAt !== undefined && Date.now() - shownAt < 3000
+  }
+
+  /** Resolve an IPC sender WebContents to the live main-window page tab that owns it. */
+  resolveAutofillTabByWebContents(
+    webContents: WebContents | null | undefined
+  ): { tabId: string; webContentsId: number } | null {
+    if (!webContents || webContents.isDestroyed()) return null
+    for (const [tabId, entry] of this.views.entries()) {
+      const wc = entry.view.webContents
+      if (!wc || wc.isDestroyed() || wc !== webContents) continue
+      if (!storeManager.get().tabs.some((t) => t.id === tabId)) return null
+      return { tabId, webContentsId: wc.id }
+    }
+    return null
+  }
+
+  /** Snapshot of a tab's autofill-relevant state and screen geometry. */
+  getAutofillTabState(tabId: string | null | undefined): AutofillTabState | null {
+    if (!tabId) return null
+    const win = this.mainWin
+    if (!win || win.isDestroyed()) return null
+    const store = storeManager.get()
+    const tab = store.tabs.find((t) => t.id === tabId)
+    if (!tab) return null
+    const entry = this.views.get(tabId)
+    const wc = entry?.view.webContents
+    const alive = Boolean(wc && !wc.isDestroyed())
+    const isActive = store.activeTabId === tabId
+    const contentRect = { x: 0, y: 0, width: 0, height: 0 }
+    let visible = false
+    if (isActive && alive && entry && wc) {
+      let pane: Rectangle | null = null
+      if (this.peekHtmlFullscreen) {
+        pane = null
+      } else if (this.htmlFullscreenTabId) {
+        if (this.htmlFullscreenTabId === tabId) {
+          const [cw, ch] = win.getContentSize()
+          pane = { x: 0, y: 0, width: cw, height: ch }
+        }
+      } else {
+        const hideAll = this.overlayOpen || this.peekState.isOpen || this.shellPopupOpen
+        if (!hideAll) {
+          const splitPair = this.getSplitPair()
+          if (splitPair) {
+            const rects = this.splitRects(this.contentBounds)
+            if (splitPair[0].id === tabId) pane = rects[0]
+            else if (splitPair[1].id === tabId) pane = rects[1]
+          } else if (!tab.easelId && !isHomeUrl(tab.url)) {
+            pane = this.contentBounds
+          }
+        }
+      }
+      if (pane) {
+        visible = true
+        const winContent = win.getContentBounds()
+        contentRect.x = winContent.x + pane.x
+        contentRect.y = winContent.y + pane.y
+        contentRect.width = pane.width
+        contentRect.height = pane.height
+      }
+    }
+    const topUrl = alive && wc ? wc.getURL() : ''
+    let zoomFactor = 1
+    if (alive && wc) {
+      try {
+        zoomFactor = wc.getZoomFactor()
+      } catch {
+        zoomFactor = 1
+      }
+    }
+    return {
+      tabId,
+      webContentsId: alive && wc ? wc.id : -1,
+      isActive,
+      topUrl,
+      hasInterstitial: alive && wc ? this.isAutofillInterstitialActive(wc.id) : false,
+      windowFocused: win.isFocused(),
+      windowMinimized: win.isMinimized(),
+      windowVisible: win.isVisible(),
+      visible,
+      contentRect,
+      zoomFactor
+    }
+  }
+
+  /** Send a one-way fill message to a tab's main frame (main → page only). */
+  sendAutofillFill(tabId: string, message: VaultPageFillMessage): boolean {
+    const entry = this.views.get(tabId)
+    const wc = entry?.view.webContents
+    if (!entry || !wc || wc.isDestroyed()) return false
+    try {
+      const frame = wc.mainFrame
+      if (!frame) return false
+      frame.send(VAULT_PAGE_FILL_CHANNEL, message)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   getSnapshot(): AppSnapshot {
     const store = storeManager.get()
     // Favicon URL rewrites are pure for the duration of one snapshot (they
@@ -3477,6 +3660,14 @@ export class BrowserEngine {
 
   broadcastSnapshot(): void {
     if (!this.mainWin || this.mainWin.isDestroyed()) return
+    const autofillActiveId = storeManager.get().activeTabId
+    if (
+      this.lastAutofillActiveTabId !== undefined &&
+      this.lastAutofillActiveTabId !== autofillActiveId
+    ) {
+      this.notifyAutofillActiveTab(autofillActiveId)
+    }
+    this.lastAutofillActiveTabId = autofillActiveId
     // Publish pending history / downloads deltas first so views holding the
     // incremental state see them before the snapshot that carries the new
     // revisions / counts.
@@ -4209,6 +4400,7 @@ export class BrowserEngine {
       this.syncFullscreenExitOverlay(false)
       this.syncFloatingSidebar()
       this.syncDockedSidebarFlyout()
+      this.notifyAutofillLayout()
       return
     }
 
@@ -4230,6 +4422,7 @@ export class BrowserEngine {
         this.syncFullscreenExitOverlay(true)
         this.syncFloatingSidebar()
         this.syncDockedSidebarFlyout()
+        this.notifyAutofillLayout()
         return
       }
       // The fullscreen tab was closed/hibernated; fall through and restore.
@@ -4322,6 +4515,7 @@ export class BrowserEngine {
     this.syncDockedSidebarFlyout()
     this.raiseExtensionsMenu()
     this.raiseFindBar()
+    this.notifyAutofillLayout()
   }
 
   private handleWindowResize = (): void => {
@@ -4350,12 +4544,14 @@ export class BrowserEngine {
     if (this.dockedFlyoutState) this.layoutDockedSidebarFlyout()
     if (this.tabGroupMenuState) this.layoutTabGroupMenu()
     this.syncMemorySampler()
+    this.notifyAutofillLayout()
   }
 
   /** Restoring from minimized brings the sidebar (and its memory monitor) back. */
   private handleWindowRestore = (): void => {
     this.syncFloatingSidebar()
     this.syncMemorySampler()
+    this.notifyAutofillLayout()
   }
 
   private handleWindowLeaveFullScreen = (): void => {
@@ -4890,6 +5086,11 @@ export class BrowserEngine {
         // verifies it and reloads once if this arrived too late.
         void shieldManager.prepareForNavigation(wc.id, details.url).catch(() => undefined)
         if (this.shieldsPopupState.isOpen) this.scheduleStatsBroadcast()
+        try {
+          this.autofillObserver?.onNavigationStart?.(tab.id, wc.id, details.url)
+        } catch {
+          // observer errors must never break navigation
+        }
       }
     })
     wc.once('destroyed', () => {
@@ -4898,6 +5099,7 @@ export class BrowserEngine {
       this.httpsFallback.delete(wc.id)
       this.certInterstitials.delete(wc.id)
       this.certHistoryCleanup.delete(wc.id)
+      this.interstitialShownAt.delete(wc.id)
       if (this.findBarTabId === tab.id) this.closeFindBar(false)
       shieldManager.noteTabClosed(wc.id)
       shieldManager.unregisterWebContents(wc.id)
@@ -4926,6 +5128,20 @@ export class BrowserEngine {
     })
 
     wc.on('did-navigate', (_e, navUrl) => {
+      // Password-manager autofill: main-frame commit is a navigation/completion
+      // signal. Interstitial documents (data: URLs) are reported too so the
+      // controller can drop pending state; they never count as HTTPS completion.
+      const autofillInterstitialDoc =
+        navUrl.startsWith('data:') || this.certInterstitials.has(wc.id)
+      if (!autofillInterstitialDoc) {
+        this.interstitialShownAt.delete(wc.id)
+        this.autofillPathQuery.set(tab.id, pathAndQueryOf(navUrl) ?? '')
+      }
+      try {
+        this.autofillObserver?.onNavigationCommit?.(tab.id, wc.id, navUrl, false, true)
+      } catch {
+        // observer errors must never break navigation
+      }
       // A new document committed: an activeTab grant is bound to the document
       // the user invoked the extension on, so drop it here.
       this.revokeExtActiveTabGrantsForTab(tab.id)
@@ -4991,6 +5207,22 @@ export class BrowserEngine {
       }
       shieldManager.setTopUrl(wc.id, navUrl)
       shieldManager.noteTabNavigation(wc.id, navUrl, 'update', t?.title || '')
+      const prevPathQuery =
+        this.autofillPathQuery.get(tab.id) ?? pathAndQueryOf(t?.url || '') ?? ''
+      const nextPathQuery = pathAndQueryOf(navUrl)
+      const pathOrQueryChanged = nextPathQuery !== null && nextPathQuery !== prevPathQuery
+      if (nextPathQuery !== null) this.autofillPathQuery.set(tab.id, nextPathQuery)
+      try {
+        this.autofillObserver?.onNavigationCommit?.(
+          tab.id,
+          wc.id,
+          navUrl,
+          true,
+          pathOrQueryChanged
+        )
+      } catch {
+        // observer errors must never break navigation
+      }
       this.bumpShieldPollGrace()
       this.scheduleStatsBroadcast()
     })
@@ -5329,6 +5561,7 @@ export class BrowserEngine {
   hibernateTab(tabId: string): void {
     const entry = this.views.get(tabId)
     if (!entry) return
+    this.notifyAutofillTabClosed(tabId)
     // closeTab runs the page's beforeunload handler first, and an allowed
     // unload already destroys the webContents; `view.webContents` is then
     // undefined, so every use below is guarded.
@@ -5337,6 +5570,8 @@ export class BrowserEngine {
     if (alive) this.dropMediaForWebContents(wc!.id)
     if (alive) this.certInterstitials.delete(wc!.id)
     if (alive) this.certHistoryCleanup.delete(wc!.id)
+    if (alive) this.interstitialShownAt.delete(wc!.id)
+    this.autofillPathQuery.delete(tabId)
     // The view (and any session-only certificate exception / Find bar) dies
     // with the tab's webContents.
     this.certAllowedHosts.delete(tabId)
@@ -7231,6 +7466,7 @@ export class BrowserEngine {
     if (this.findBarTabId === tabId) this.closeFindBar(false)
     this.certAllowedHosts.delete(tabId)
     this.hibernateTab(tabId)
+    this.notifyAutofillTabClosed(tabId)
 
     // Closing a split-view tab ends the split; its partner takes the window.
     let splitPartnerId: string | null = null
@@ -8080,6 +8316,7 @@ export class BrowserEngine {
     for (const tab of store.tabs) {
       if (tab.spaceId === spaceId && tab.tier === 'today') {
         this.hibernateTab(tab.id)
+        this.notifyAutofillTabClosed(tab.id)
         if (store.splitTabs?.includes(tab.id)) droppedSplitMember = true
         // Homepage tabs are disposable, and ephemeral Spaces keep no archive.
         if (!isHomeUrl(tab.url) && !this.isEphemeralSpaceId(tab.spaceId)) {
@@ -9373,6 +9610,7 @@ export class BrowserEngine {
     store.easels.splice(idx, 1)
     const removedTabIds = new Set(store.tabs.filter((t) => t.easelId === easelId).map((t) => t.id))
     store.tabs = store.tabs.filter((t) => t.easelId !== easelId)
+    for (const removedId of removedTabIds) this.notifyAutofillTabClosed(removedId)
 
     // Deleting a hub closes its tabs; a split view involving one of them ends
     // and its surviving partner takes over the window.
@@ -11968,6 +12206,7 @@ export class BrowserEngine {
     const host = this.hostOfUrl(failedUrl) || failedUrl.replace(/^https?:\/\//i, '').split('/')[0] || failedUrl
     const errorCode = (errorDescription || 'ERR_CERT_INVALID').replace(/^net::/i, '')
     const dataUrl = buildCertInterstitialDataUrl({ host, url: failedUrl, errorCode })
+    this.interstitialShownAt.set(wc.id, Date.now())
     this.certInterstitials.set(wc.id, {
       kind: 'cert',
       tabId,
@@ -12004,6 +12243,7 @@ export class BrowserEngine {
     const code = (errorDescription || 'ERR_FAILED').replace(/^net::/i, '')
     const blocked = errorCode === -20 || /^ERR_BLOCKED/i.test(code)
     const dataUrl = buildLoadErrorDataUrl({ host, url: failedUrl, errorCode: code, blocked })
+    this.interstitialShownAt.set(wc.id, Date.now())
     this.certInterstitials.set(wc.id, {
       kind: 'load',
       tabId,

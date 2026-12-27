@@ -24,6 +24,9 @@ import { IPC_ROLE_POLICIES } from './ipcPolicies'
 import { assertSenderRole, requireSenderRole, resolveSenderRole } from './senderGuard'
 import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigationGuard'
 import { createVaultAuthController, type VaultAuthController } from './vaultAuthWindow'
+import { createVaultOverlayWindow, type VaultOverlayWindow } from './vaultOverlayWindow'
+import { createAutofillController, type AutofillController } from './autofillController'
+import { canonicalHttpsOrigin } from '../shared/vaultAutofill'
 import { createVaultManager, type VaultManager } from './vault/manager'
 import { createElectronVaultClipboard } from './vault/electronClipboard'
 import { vaultDirFor } from './vault/store'
@@ -125,6 +128,8 @@ let mainWindow: BrowserWindow | null = null
 let engine: BrowserEngine | null = null
 let vaultAuth: VaultAuthController | null = null
 let vaultManager: VaultManager | null = null
+let vaultOverlay: VaultOverlayWindow | null = null
+let autofillController: AutofillController | null = null
 
 // Test-build-only packaged KDF proof (selected at build time via the alias;
 // the production stub always returns false, so this block is just the normal
@@ -241,6 +246,13 @@ function bootstrapApp(): void {
       dir: vaultDirFor(app.getPath('userData')),
       clipboard: createElectronVaultClipboard(),
       emit: (channel, payload) => {
+        // Autofill overlay reacts to lock/change before the shell re-renders.
+        try {
+          if (channel === 'vault:locked') autofillController?.notifyVaultLocked()
+          else if (channel === 'vault:changed') autofillController?.notifyVaultChanged()
+        } catch {
+          // ignore
+        }
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send(channel, payload)
         }
@@ -287,7 +299,77 @@ function bootstrapApp(): void {
         vaultManager
           ? vaultManager.getPresence()
           : Promise.resolve({ hasPrimary: false, hasBackup: false }),
-      onClosed: () => vaultManager?.cancelAuth()
+      onClosed: () => {
+        vaultManager?.cancelAuth()
+        autofillController?.onAuthWindowClosed()
+      }
+    })
+    // Password-manager autofill overlay (phase 6): a separate, lazy,
+    // non-activating hidden window. Main owns the state machine and computes
+    // all origins from the engine's WebContents snapshot; the page and overlay
+    // only ever exchange one-way messages through the guarded controllers.
+    vaultOverlay = createVaultOverlayWindow({
+      getParentWindow: () => mainWindow,
+      preloadPath: join(__dirname, '../preload/vaultOverlayPreload.js'),
+      overlayHtmlPath: join(__dirname, '../renderer/vault-overlay.html'),
+      devRendererUrl: process.env['ELECTRON_RENDERER_URL']
+    })
+    autofillController = createAutofillController({
+      engine: {
+        getTabState: (tabId) => engine?.getAutofillTabState(tabId) ?? null,
+        sendFill: (tabId, message) => engine?.sendAutofillFill(tabId, message) ?? false
+      },
+      vault: {
+        isLocked: () => vaultManager?.isLocked() ?? true,
+        getPresence: () =>
+          vaultManager
+            ? vaultManager.getPresence()
+            : Promise.resolve({ hasPrimary: false, hasBackup: false }),
+        matchesForOrigin: (origin) =>
+          vaultManager
+            ? vaultManager.matchesForOrigin(origin)
+            : Promise.resolve({ ok: false, error: 'locked' as const }),
+        readForFill: (entryId) =>
+          vaultManager
+            ? vaultManager.readForFill(entryId)
+            : Promise.resolve({ ok: false, error: 'locked' as const }),
+        classifyCapture: (origin, username, password) =>
+          vaultManager
+            ? vaultManager.classifyCapture(origin, username, password)
+            : Promise.resolve({ ok: false, error: 'locked' as const }),
+        commitCapture: (origin, username, password) =>
+          vaultManager
+            ? vaultManager.commitCapture(origin, username, password)
+            : Promise.resolve({ ok: false, error: 'locked' as const }),
+        requestUnlock: () => {
+          void vaultAuth?.open('unlock')
+        },
+        getNeverSaveOrigins: () => storeManager.getVaultNeverSaveOrigins(),
+        addNeverSaveOrigin: (origin) => {
+          storeManager.addVaultNeverSaveOrigin(origin)
+        }
+      },
+      overlay: {
+        show: (bounds, state) => vaultOverlay?.show(bounds, state),
+        update: (bounds, state) => vaultOverlay?.update(bounds, state),
+        hide: (state) => vaultOverlay?.hide(state),
+        isVisible: () => vaultOverlay?.isVisible() ?? false
+      }
+    })
+    engine.setAutofillObserver({
+      onActiveTabChanged: (tabId) => autofillController?.notifyActiveTabChanged(tabId),
+      onTabClosed: (tabId) => autofillController?.notifyTabClosed(tabId),
+      onNavigationStart: (tabId, wcId, url) =>
+        autofillController?.notifyNavigationStart(tabId, wcId, url),
+      onNavigationCommit: (tabId, wcId, url, isInPage, pathOrQueryChanged) =>
+        autofillController?.notifyNavigationCommit(
+          tabId,
+          wcId,
+          url,
+          isInPage,
+          pathOrQueryChanged
+        ),
+      onLayoutChanged: () => autofillController?.notifyLayoutChanged()
     })
     // OS session events lock the vault immediately (not queued).
     powerMonitor.on('lock-screen', () => {
@@ -299,11 +381,31 @@ function bootstrapApp(): void {
     powerMonitor.on('shutdown', () => {
       void vaultManager?.lock('shutdown')
     })
+    mainWindow.on('focus', () => autofillController?.notifyMainWindowFocus())
+    mainWindow.on('blur', () => autofillController?.notifyMainWindowBlur())
+    mainWindow.on('minimize', () => autofillController?.notifyMainWindowMinimized())
+    mainWindow.on('restore', () => autofillController?.notifyMainWindowRestore())
+    const layoutChanged = (): void => autofillController?.notifyLayoutChanged()
+    mainWindow.on('move', layoutChanged)
+    mainWindow.on('resize', layoutChanged)
+    mainWindow.on('maximize', layoutChanged)
+    mainWindow.on('unmaximize', layoutChanged)
+    mainWindow.on('enter-full-screen', layoutChanged)
+    mainWindow.on('leave-full-screen', layoutChanged)
+    mainWindow.on('show', layoutChanged)
     registerIpc(engine)
     // Closing the main window ends the browser: quit explicitly rather than
     // relying only on `window-all-closed`, so no helper window or background
     // page can keep the process tree alive after the user closed the browser.
     mainWindow.on('closed', () => {
+      // Zeroize any captured/queued secret and hide the overlay before the
+      // vault lock and window teardown.
+      try {
+        autofillController?.notifyMainWindowClosed()
+      } catch {
+        // ignore
+      }
+      disposeAutofill()
       // Lock first: wipes the key/decrypted state, closes the auth window and
       // clears our clipboard secret if it is still there.
       void vaultManager?.lock('window-closed')
@@ -343,6 +445,12 @@ function bootstrapApp(): void {
         void Promise.race([lockVaultOnQuit(), lockTimeout]).then(() => {
           persistMainWindowState()
           storeManager.saveImmediate()
+          try {
+            autofillController?.notifyMainWindowClosed()
+          } catch {
+            // ignore
+          }
+          disposeAutofill()
           engine?.destroy()
           app.quit()
         })
@@ -353,6 +461,7 @@ function bootstrapApp(): void {
     }
     void lockVaultOnQuit()
     storeManager.saveImmediate()
+    disposeAutofill()
     engine?.destroy()
   })
 
@@ -361,6 +470,26 @@ function bootstrapApp(): void {
       app.quit()
     }
   })
+}
+
+function disposeAutofill(): void {
+  try {
+    engine?.setAutofillObserver(null)
+  } catch {
+    // ignore
+  }
+  try {
+    autofillController?.destroy()
+  } catch {
+    // ignore
+  }
+  autofillController = null
+  try {
+    vaultOverlay?.destroy()
+  } catch {
+    // ignore
+  }
+  vaultOverlay = null
 }
 
 function extractUrlFromArgv(argv: string[]): string | null {
@@ -988,6 +1117,12 @@ function registerIpc(eng: BrowserEngine): void {
     if (role !== 'shell' && role !== 'overlay' && role !== 'popup') return
     const { patch: scoped, rejected } = scopeSettingsPatch<Partial<BrowserSettings>>(role, patch)
     if (rejected.length > 0) warnSettingsScope(role, rejected)
+    // Never-save origins are main-owned metadata written only by the autofill
+    // controller / explicit shell removal; a settings patch may never inject them.
+    if (scoped && typeof scoped === 'object' && 'vaultNeverSaveOrigins' in scoped) {
+      delete (scoped as Partial<BrowserSettings>).vaultNeverSaveOrigins
+      warnSettingsScope(role, ['vaultNeverSaveOrigins'])
+    }
     if (Object.keys(scoped).length > 0) eng.updateSettings(scoped)
   })
 
@@ -1071,13 +1206,32 @@ function registerIpc(eng: BrowserEngine): void {
   // Policies in ipcPolicies.ts keep `vault:*` (shell only) and `vault-auth:*`
   // (auth window only) disjoint. Main holds a master password only for the
   // duration of one auth request (never logged, never echoed); decrypted vault
-  // state and the key live only inside VaultManager. `vault:export` is wired
-  // to the manager in phase 5; `vault:matches-tab` and `vault:autofill` are
-  // deferred to phase 6 and fail closed.
+  // state and the key live only inside VaultManager. Autofill (phase 6) is
+  // driven by the one-way page/overlay channels below; there is no shell
+  // matches/autofill API and passwords only travel main -> tab main frame.
   const asObject = (payload: unknown): Record<string, unknown> =>
     payload && typeof payload === 'object' && !Array.isArray(payload)
       ? (payload as Record<string, unknown>)
       : {}
+  const isSenderMainFrame = (event: Electron.IpcMainEvent): boolean => {
+    try {
+      const frame = event.senderFrame
+      const main = event.sender.mainFrame
+      if (!frame || !main) return false
+      return (
+        frame === main ||
+        (frame.processId === main.processId && frame.routingId === main.routingId)
+      )
+    } catch {
+      return false
+    }
+  }
+  const resolvePageTab = (
+    event: Electron.IpcMainEvent
+  ): { tabId: string; webContentsId: number } | null => {
+    if (!isSenderMainFrame(event)) return null
+    return eng.resolveAutofillTabByWebContents(event.sender)
+  }
 
   handle('vault:open-auth', (_e, payload: unknown) => {
     const mode =
@@ -1085,7 +1239,8 @@ function registerIpc(eng: BrowserEngine): void {
     if (!vaultAuth) return { ok: false, error: 'unavailable' }
     return vaultAuth.open(mode)
   })
-  handle('vault:status', () => {
+  handle('vault:status', async () => {
+    const neverSaveOrigins = storeManager.getVaultNeverSaveOrigins()
     if (!vaultManager) {
       return {
         exists: false,
@@ -1093,10 +1248,12 @@ function registerIpc(eng: BrowserEngine): void {
         locked: true,
         autoLockMs: VAULT_DEFAULT_AUTO_LOCK_MS,
         clipboardClearMs: VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
-        clipboardWarning: false
+        clipboardWarning: false,
+        neverSaveOrigins
       }
     }
-    return vaultManager.status()
+    const status = await vaultManager.status()
+    return { ...status, neverSaveOrigins }
   })
   handle('vault:list', (_e, payload: unknown) => {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
@@ -1106,9 +1263,32 @@ function registerIpc(eng: BrowserEngine): void {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
     return vaultManager.getForEdit(asObject(payload).id)
   })
-  handle('vault:save', (_e, payload: unknown) => {
+  handle('vault:save', async (_e, payload: unknown) => {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
-    return vaultManager.save(payload)
+    const result = await vaultManager.save(payload)
+    // A manual save (including re-adding a password for a never-saved origin)
+    // clears that origin from the never-save list.
+    if (result.ok) {
+      const origin = canonicalHttpsOrigin(asObject(payload).url)
+      if (origin) {
+        try {
+          storeManager.removeVaultNeverSaveOrigin(origin)
+        } catch {
+          // ignore metadata cleanup failure
+        }
+      }
+    }
+    return result
+  })
+  handle('vault:remove-never-origin', (_e, payload: unknown) => {
+    const origin = canonicalHttpsOrigin(asObject(payload).origin)
+    if (!origin) return { ok: false, error: 'invalid-input' }
+    try {
+      const origins = storeManager.removeVaultNeverSaveOrigin(origin)
+      return { ok: true, origins }
+    } catch {
+      return { ok: false, error: 'io-error' }
+    }
   })
   handle('vault:delete', (_e, payload: unknown) => {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
@@ -1127,9 +1307,51 @@ function registerIpc(eng: BrowserEngine): void {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
     return vaultManager.exportVault()
   })
-  for (const channel of ['vault:matches-tab', 'vault:autofill']) {
-    handle(channel, () => ({ ok: false, error: 'not-implemented' }))
-  }
+  // Phase 6 autofill: one-way page and overlay channels (ipcMain.on, no
+  // reply). Page senders are re-bound to the live tab by WebContents in main
+  // and must be the main frame; overlay senders must be the dedicated overlay
+  // window. Main derives origin and tab identity itself, never from payloads.
+  on('lenore-page:field', (event, payload) => {
+    const info = resolvePageTab(event)
+    if (!info) return
+    autofillController?.handlePageField(info.tabId, info.webContentsId, payload)
+  })
+  on('lenore-page:suggest-dismiss', (event, payload) => {
+    const info = resolvePageTab(event)
+    if (!info) return
+    autofillController?.handlePageSuggestDismiss(info.tabId, info.webContentsId, payload)
+  })
+  on('lenore-page:login-capture', (event, payload) => {
+    const info = resolvePageTab(event)
+    if (!info) return
+    autofillController?.handlePageLoginCapture(info.tabId, info.webContentsId, payload)
+  })
+  on('lenore-page:login-state', (event, payload) => {
+    const info = resolvePageTab(event)
+    if (!info) return
+    autofillController?.handlePageLoginState(info.tabId, info.webContentsId, payload)
+  })
+  on('vault-overlay:choose', (event, payload) => {
+    if (!isSenderMainFrame(event)) return
+    if (!vaultOverlay?.isOverlayWebContents(event.sender)) return
+    autofillController?.handleOverlayChoose(payload)
+  })
+  on('vault-overlay:unlock', (event, payload) => {
+    if (!isSenderMainFrame(event)) return
+    if (!vaultOverlay?.isOverlayWebContents(event.sender)) return
+    autofillController?.handleOverlayUnlock(payload)
+  })
+  on('vault-overlay:prompt-response', (event, payload) => {
+    if (!isSenderMainFrame(event)) return
+    if (!vaultOverlay?.isOverlayWebContents(event.sender)) return
+    autofillController?.handleOverlayPromptResponse(payload)
+  })
+  on('vault-overlay:dismiss', (event, payload) => {
+    if (!isSenderMainFrame(event)) return
+    if (!vaultOverlay?.isOverlayWebContents(event.sender)) return
+    autofillController?.handleOverlayDismiss(payload)
+  })
+
   handle('vault:lock', async () => {
     if (vaultManager) await vaultManager.lock('manual')
     return { ok: true }

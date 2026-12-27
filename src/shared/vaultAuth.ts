@@ -61,4 +61,6 @@ export interface VaultStatus {
   autoLockMs: number
   clipboardClearMs: number
   clipboardWarning: boolean
+  /** Canonical origins where the user declined to save (plaintext local metadata). */
+  neverSaveOrigins?: string[]
 }

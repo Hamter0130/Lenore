@@ -44,6 +44,10 @@ import {
   type VaultImportPickResult,
   type VaultStatus
 } from '../../shared/vaultAuth.ts'
+import {
+  canonicalHttpsOrigin,
+  hostFromOrigin
+} from '../../shared/vaultAutofill.ts'
 import type {
   VaultChangedEvent,
   VaultCopyResult,
@@ -130,6 +134,69 @@ function normalizeQuery(value: unknown): string | null {
 }
 
 export const EXPORT_EXTENSION = '.lenorevault'
+
+// --- Main-only autofill helpers (phase 6) ----------------------------------
+
+export interface VaultOriginMatch {
+  entryId: string
+  username: string
+}
+
+export type VaultOriginMatchesResult =
+  | { ok: true; matches: VaultOriginMatch[] }
+  | { ok: false; error: 'locked' | 'invalid-input' }
+
+export type VaultFillSecretResult =
+  | { ok: true; username: string; password: Buffer }
+  | { ok: false; error: 'locked' | 'invalid-input' | 'not-found' }
+
+export type VaultCaptureClassifyResult =
+  | { ok: true; decision: 'save' | 'update' | 'identical'; entryId?: string }
+  | { ok: false; error: 'locked' | 'invalid-input' }
+
+export type VaultCaptureCommitResult =
+  | { ok: true; action: 'saved' | 'updated' }
+  | { ok: false; error: 'locked' | 'invalid-input' | 'io-error' }
+
+interface ParsedCaptureFields {
+  origin: string
+  username: string
+  password: string
+}
+
+/**
+ * Validate a capture's origin/username/password against the same field
+ * limits as the vault payload. Accepts the password as a Buffer (main-owned)
+ * or string; returns null when anything is malformed or oversized.
+ */
+function parseCaptureFields(
+  originInput: unknown,
+  usernameInput: unknown,
+  passwordInput: unknown
+): ParsedCaptureFields | null {
+  const origin = canonicalHttpsOrigin(originInput)
+  if (!origin || origin !== originInput) return null
+  if (typeof usernameInput !== 'string' || countChars(usernameInput) > MAX_USERNAME_CHARS) {
+    return null
+  }
+  let password: string
+  if (Buffer.isBuffer(passwordInput)) {
+    if (passwordInput.length === 0 || passwordInput.length > MAX_PASSWORD_FIELD_CHARS * 4) {
+      return null
+    }
+    try {
+      password = passwordInput.toString('utf8')
+    } catch {
+      return null
+    }
+  } else if (typeof passwordInput === 'string') {
+    password = passwordInput
+  } else {
+    return null
+  }
+  if (password.length === 0 || countChars(password) > MAX_PASSWORD_FIELD_CHARS) return null
+  return { origin, username: usernameInput, password }
+}
 
 /** Suggested encrypted-export file name (date only; no vault data). */
 export function exportDefaultName(nowMs: number): string {
@@ -608,6 +675,160 @@ export class VaultManager {
         )
       this.touchActivity()
       return { ok: true, entries }
+    })
+  }
+
+  // --- main-only autofill helpers (phase 6) --------------------------------
+
+  /**
+   * Exact canonical-origin lookup for the suggestion overlay. Returns only
+   * opaque-in-main entry ids + usernames; never titles, URLs, notes or
+   * passwords. Locked vaults return no matches.
+   */
+  matchesForOrigin(originInput: unknown): Promise<VaultOriginMatchesResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultOriginMatchesResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const origin = canonicalHttpsOrigin(originInput)
+      if (!origin || origin !== originInput) return { ok: false, error: 'invalid-input' }
+      const matches = state.payload.entries
+        .filter((entry) => entry.origin === origin)
+        .sort(
+          (a, b) =>
+            b.updatedAt.localeCompare(a.updatedAt) || a.username.localeCompare(b.username)
+        )
+        .map((entry) => ({ entryId: entry.id, username: entry.username }))
+      this.touchActivity()
+      return { ok: true, matches }
+    })
+  }
+
+  /**
+   * Read one entry's username + password for a click-to-fill. The returned
+   * Buffer is owned by the caller and zeroized after it has been sent to the
+   * tab's main frame.
+   */
+  readForFill(entryIdInput: unknown): Promise<VaultFillSecretResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultFillSecretResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const entryId = readId(entryIdInput)
+      if (entryId === null) return { ok: false, error: 'invalid-input' }
+      const entry = state.payload.entries.find((candidate) => candidate.id === entryId)
+      if (!entry) return { ok: false, error: 'not-found' }
+      this.touchActivity()
+      return {
+        ok: true,
+        username: entry.username,
+        password: Buffer.from(entry.password, 'utf8')
+      }
+    })
+  }
+
+  /**
+   * Decide Save vs Update vs identical for a captured login:
+   *  - same origin + same username + identical password -> identical (no prompt)
+   *  - same origin + same username + different password -> update
+   *  - no entry with that exact origin + username -> save (another username
+   *    for the same origin does not count as a match)
+   */
+  classifyCapture(
+    originInput: unknown,
+    usernameInput: unknown,
+    passwordInput: unknown
+  ): Promise<VaultCaptureClassifyResult> {
+    const generation = this.lockGeneration
+    // Consume/validate the Buffer synchronously before queueing so a caller
+    // zeroizing it after invalidation can never race the queued task.
+    const parsed = parseCaptureFields(originInput, usernameInput, passwordInput)
+    if (!parsed) return Promise.resolve({ ok: false, error: 'invalid-input' })
+    return this.enqueue(async (): Promise<VaultCaptureClassifyResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const sameKey = state.payload.entries.filter(
+        (entry) => entry.origin === parsed.origin && entry.username === parsed.username
+      )
+      this.touchActivity()
+      if (sameKey.some((entry) => entry.password === parsed.password)) {
+        return { ok: true, decision: 'identical' }
+      }
+      if (sameKey.length > 0) {
+        const newest = sameKey
+          .slice()
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+        return { ok: true, decision: 'update', entryId: newest.id }
+      }
+      return { ok: true, decision: 'save' }
+    })
+  }
+
+  /**
+   * Commit a captured login. Precedence is re-evaluated inside the queue:
+   * if an entry already exists for the exact origin + username it is updated
+   * (password only, keeping title/URL/notes/timestamps except updatedAt);
+   * otherwise a new entry is created (title = host, URL = origin + '/',
+   * empty notes). Emits vault:changed after a successful write.
+   */
+  commitCapture(
+    originInput: unknown,
+    usernameInput: unknown,
+    passwordInput: unknown
+  ): Promise<VaultCaptureCommitResult> {
+    const generation = this.lockGeneration
+    // Read the main-owned Buffer before queueing (same rationale as classify).
+    const parsed = parseCaptureFields(originInput, usernameInput, passwordInput)
+    if (!parsed) return Promise.resolve({ ok: false, error: 'invalid-input' })
+    return this.enqueue(async (): Promise<VaultCaptureCommitResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+
+      const existing = state.payload.entries
+        .filter((entry) => entry.origin === parsed.origin && entry.username === parsed.username)
+        .slice()
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+
+      const input = existing
+        ? {
+            id: existing.id,
+            title: existing.title,
+            url: existing.url,
+            username: existing.username,
+            password: parsed.password,
+            notes: existing.notes
+          }
+        : {
+            title: hostFromOrigin(parsed.origin),
+            url: `${parsed.origin}/`,
+            username: parsed.username,
+            password: parsed.password,
+            notes: ''
+          }
+      const prepared = prepareSave(state.payload, input, this.nowIso(), this.makeId)
+      if (!prepared.ok) return { ok: false, error: 'invalid-input' }
+      this.touchActivity()
+      try {
+        await saveVault({
+          dir: this.dir,
+          key: state.key,
+          kdf: state.kdf,
+          payload: prepared.payload,
+          fs: this.fs,
+          now: this.nowDate()
+        })
+      } catch (error) {
+        if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+        return { ok: false, error: 'io-error' }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+      state.payload = prepared.payload
+      this.entriesRevision += 1
+      this.touchActivity()
+      this.emitChanged()
+      return { ok: true, action: existing ? 'updated' : 'saved' }
     })
   }
 

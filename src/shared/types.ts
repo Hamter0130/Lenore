@@ -981,6 +981,12 @@ export interface BrowserSettings {
   homeWallpaper: HomeWallpaper | null
   /** Persistent library of wallpapers the user saved for one-click reuse. */
   savedWallpapers: HomeWallpaper[]
+  /**
+   * Canonical HTTPS origins where the user chose "Never for this site" in the
+   * save-password prompt. Plaintext local metadata (store.json), capped at
+   * 200 entries, oldest dropped. Never returned to page preloads.
+   */
+  vaultNeverSaveOrigins?: string[]
 }
 
 /**
