@@ -37,3 +37,16 @@ export function websiteThemeCss(mode: WebsiteTheme): string {
 export function websiteViewBackground(mode: WebsiteTheme): string {
   return normalizeWebsiteTheme(mode) === 'dark' ? '#121212' : '#ffffff'
 }
+
+/**
+ * Opaque compositor base for a page view that is still held behind the
+ * homepage loading overlay. It follows the app's own UI tone rather than the
+ * website appearance: in a dark UI an Auto/Light website must not flash a
+ * white rectangle before its first frame, while a light UI keeps a white base.
+ * The view switches back to `websiteViewBackground` only after its first
+ * paint (or a short reveal grace), so the normal website color behaviour is
+ * unchanged once content is on screen.
+ */
+export function pendingWebsiteViewBackground(isLightUi: boolean): string {
+  return isLightUi ? '#ffffff' : '#121212'
+}

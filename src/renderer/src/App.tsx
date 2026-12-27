@@ -486,8 +486,11 @@ const MainBrowserShell: React.FC = () => {
   }, [snapshot, activeTab])
 
   // Built-in homepage: a new-tab page, or the ready screen when no tab is open.
-  // Both are rendered by the shell itself (no page view behind it).
-  const activeIsHome = !activeTab || isHomeUrl(activeTab.url)
+  // Both are rendered by the shell itself (no page view behind it). A tab whose
+  // first search is still behind the home loading overlay keeps rendering the
+  // home canvas until the native page view is revealed.
+  const activeIsHome =
+    !activeTab || isHomeUrl(activeTab.url) || activeTab.homePending === true
 
   // Split view: two tabs side by side. `activeTabId` is whichever pane is
   // focused; the pair always lives in the current Space (or Favorites).
@@ -831,7 +834,7 @@ const MainBrowserShell: React.FC = () => {
 
   const renderSplitPane = (tab: NonNullable<typeof activeTab>, pane: 'left' | 'right') => {
     const easel = tab.easelId ? snapshot.easels.find((e) => e.id === tab.easelId) || null : null
-    const home = !easel && (!tab.url || isHomeUrl(tab.url))
+    const home = !easel && (!tab.url || isHomeUrl(tab.url) || tab.homePending === true)
     const focused = snapshot.activeTabId === tab.id
     return (
       <div
@@ -868,6 +871,7 @@ const MainBrowserShell: React.FC = () => {
             isLightBg={isLightBg}
             wallpaper={wallpaper}
             tabId={tab.id}
+            loading={tab.homePending === true}
             transparency={transparencySetting}
             grainOpacity={grainOpacity}
             history={snapshot.history}
@@ -1519,6 +1523,7 @@ const MainBrowserShell: React.FC = () => {
               isLightBg={isLightBg}
               wallpaper={wallpaper}
               tabId={activeTab?.id ?? null}
+              loading={activeTab?.homePending === true}
               transparency={transparencySetting}
               grainOpacity={grainOpacity}
               history={snapshot.history}

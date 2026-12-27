@@ -868,6 +868,23 @@ function registerIpc(eng: BrowserEngine): void {
   on('lenore:webview-shortcut', (_e, action: string) => {
     eng.runShortcutFromLegacyRelay(String(action || ''))
   })
+  on('lenore:webview-page-painted', (event, payload) => {
+    // The page preload sends this only from the top document; reject subframe
+    // senders (they share the preload for the fingerprint guard) before passing
+    // the acknowledgement to the engine.
+    try {
+      const frame = event.senderFrame
+      const main = event.sender.mainFrame
+      if (!frame || !main) return
+      const sameFrame =
+        frame === main ||
+        (frame.processId === main.processId && frame.routingId === main.routingId)
+      if (!sameFrame) return
+    } catch {
+      return
+    }
+    eng.handlePagePainted(event.sender, payload)
+  })
 
   // Sidebar media controller (tab preload -> main -> shell/sidebar)
   on('lenore:media-report', (e, payload) => eng.handleMediaReport(e.sender.id, payload))

@@ -129,7 +129,8 @@ import {
   normalizeWebsiteTheme,
   websiteThemeCss,
   websiteThemeToSource,
-  websiteViewBackground
+  websiteViewBackground,
+  pendingWebsiteViewBackground
 } from './websiteTheme'
 import { HOME_URL, isHomeUrl } from '../shared/internalPages'
 import {
@@ -489,6 +490,27 @@ function cssColorToHex(color: string): string | null {
  * beat later) instead of the user clicking into that pane.
  */
 const SPLIT_FOCUS_GUARD_MS = 650
+
+/** How long a home-tab search may keep its loading overlay before revealing anyway. */
+const HOME_REVEAL_TIMEOUT_MS = 12_000
+/** Small grace after DOM ready so a page's own paint acknowledgement can win. */
+const HOME_REVEAL_DOM_READY_GRACE_MS = 45
+/** Keep the UI-matched opaque base until the revealed page has painted. */
+const HOME_REVEAL_BACKGROUND_GRACE_MS = 1_200
+
+interface PendingHomeReveal {
+  token: number
+  tabId: string
+  targetUrl: string
+  /** Main-frame navigation counter; old DOM-ready timers cannot reveal a newer load. */
+  navSeq: number
+  /** Last committed main-frame document URL (empty until the new document commits). */
+  committedUrl: string
+  revealed: boolean
+  timeoutTimer: NodeJS.Timeout | null
+  readyTimer: NodeJS.Timeout | null
+  backgroundTimer: NodeJS.Timeout | null
+}
 
 export class BrowserEngine {
   private mainWin: BrowserWindow | null = null
@@ -890,6 +912,11 @@ export class BrowserEngine {
   private spaceSessionTasks = new Map<string, Promise<Session>>()
   /** Active Space session warmup kicked off as early as startup allows. */
   private activeSpaceWarmup: { spaceId: string; promise: Promise<void> } | null = null
+  /** Per-tab home-search loading overlays waiting for the page view to be ready. */
+  private pendingHomeReveals = new Map<string, PendingHomeReveal>()
+  private pendingHomeRevealSeq = 0
+  /** Latest programmatic tab-load request per webContents, so stale gate waiters never win. */
+  private navigationEpochs = new Map<number, number>()
 
   constructor(rendererUrl: string | undefined, rendererHtmlPath: string) {
     this.rendererUrl = rendererUrl
@@ -1277,6 +1304,9 @@ export class BrowserEngine {
       }
     }
     this.views.clear()
+    for (const entry of this.pendingHomeReveals.values()) this.clearPendingRevealTimers(entry)
+    this.pendingHomeReveals.clear()
+    this.navigationEpochs.clear()
     for (const timer of this.mediaGraceTimers.values()) clearTimeout(timer)
     this.mediaGraceTimers.clear()
     this.mediaEntries.clear()
@@ -3525,9 +3555,17 @@ export class BrowserEngine {
     return {
       spaces: store.spaces,
       activeSpaceId: store.activeSpaceId,
-      tabs: store.tabs.map((t) =>
-        t.favicon ? { ...t, favicon: faviconRewrite(t.favicon, t.spaceId, t.tier === 'favorite') } : t
-      ),
+      tabs: store.tabs.map((t) => {
+        const homePending = this.isHomeRevealPending(t.id)
+        if (!t.favicon && !homePending) return t
+        return {
+          ...t,
+          ...(t.favicon
+            ? { favicon: faviconRewrite(t.favicon, t.spaceId, t.tier === 'favorite') }
+            : {}),
+          ...(homePending ? { homePending: true } : {})
+        }
+      }),
       activeTabId: store.activeTabId,
       splitTabs: store.splitTabs ? [...store.splitTabs] : null,
       folders: store.folders,
@@ -4458,7 +4496,7 @@ export class BrowserEngine {
         for (const [tabId, entry] of this.views.entries()) {
           if (tabId === this.htmlFullscreenTabId) {
             entry.view.setBounds(fullBounds)
-            entry.view.setVisible(true)
+            entry.view.setVisible(!this.isHomeRevealPending(tabId))
           } else {
             entry.view.setVisible(false)
           }
@@ -4483,9 +4521,20 @@ export class BrowserEngine {
     if (!hideAll) {
       if (splitPair) {
         const [leftRect, rightRect] = this.splitRects(this.contentBounds)
-        panes.push({ tabId: splitPair[0].id, bounds: leftRect })
-        panes.push({ tabId: splitPair[1].id, bounds: rightRect })
-      } else if (activeTab && !activeTab.easelId && !isHomeUrl(activeTab.url)) {
+        // A pane still showing its home loading overlay keeps its native view
+        // hidden until the page is ready to reveal.
+        if (!this.isHomeRevealPending(splitPair[0].id)) {
+          panes.push({ tabId: splitPair[0].id, bounds: leftRect })
+        }
+        if (!this.isHomeRevealPending(splitPair[1].id)) {
+          panes.push({ tabId: splitPair[1].id, bounds: rightRect })
+        }
+      } else if (
+        activeTab &&
+        !activeTab.easelId &&
+        !isHomeUrl(activeTab.url) &&
+        !this.isHomeRevealPending(activeTab.id)
+      ) {
         panes.push({ tabId: activeTab.id, bounds: this.contentBounds })
       }
     }
@@ -4881,12 +4930,13 @@ export class BrowserEngine {
         backgroundThrottling: true
       }
     })
-    // Light Chromium base unless the active Space forces Dark for websites
-    // (Auto follows prefers-color-scheme only; a dark base must never bleed
-    // through pages that rely on the UA canvas).
-    view.setBackgroundColor(
-      websiteViewBackground(normalizeWebsiteTheme(storeManager.get().settings.websiteTheme))
-    )
+    // Opaque base: normally the themed Chromium base (white for Auto/Light,
+    // dark for forced Dark). A home-tab search still behind the loading
+    // overlay uses the UI-matched pending base instead, so a dark UI never
+    // flashes white before the first paint. The view starts hidden and is
+    // only attached/raised by syncVisibleViews once it is safe to reveal.
+    view.setBackgroundColor(this.viewBaseBackgroundFor(tab.id))
+    view.setVisible(false)
 
     const wc = view.webContents
     // SEC-01: sandboxed page view running the webview preload.
@@ -5043,10 +5093,18 @@ export class BrowserEngine {
         // snapshot broadcast so the shell header does not re-render.
         if (changed) this.broadcastSnapshot()
       }
+      // If the stop event lands after a document commit (finish/abort), make
+      // sure a pending home overlay still has a reveal path.
+      if (!wc.isLoadingMainFrame()) this.onPendingHomeLoadFinished(tab.id, wc)
       this.bumpShieldPollGrace()
     })
 
+    wc.on('dom-ready', () => {
+      this.onPendingHomeDomReady(tab.id, wc)
+    })
+
     wc.on('did-finish-load', () => {
+      this.onPendingHomeLoadFinished(tab.id, wc)
       void applyBoostsToWebContents(wc, storeManager.get().boosts)
       this.refreshShieldsForWebContents(wc, tab.id)
     })
@@ -5107,12 +5165,27 @@ export class BrowserEngine {
           errorCode,
           errorDescription || 'ERR_FAILED'
         )
+      } else {
+        // Nothing local to show: never leave a home loading overlay stuck.
+        const pending = this.pendingHomeReveals.get(tab.id)
+        if (pending && !pending.revealed) {
+          this.revealPendingHomeTab(tab.id, pending.token, 'load-failed')
+        }
+      }
+    })
+
+    // A crashed page renderer must not strand the home loading overlay.
+    wc.on('render-process-gone', () => {
+      const pending = this.pendingHomeReveals.get(tab.id)
+      if (pending && !pending.revealed) {
+        this.revealPendingHomeTab(tab.id, pending.token, 'renderer-gone')
       }
     })
 
     // A new document in the tab replaces whatever was playing there.
     wc.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) {
+        this.notePendingHomeNavigationStart(tab.id)
         this.dropMediaForWebContents(wc.id)
         // A new document invalidates any Find session on this tab: close the
         // bar so a stale "3/9" can never linger over different content.
@@ -5140,6 +5213,8 @@ export class BrowserEngine {
       }
     })
     wc.once('destroyed', () => {
+      this.cancelPendingHomeReveal(tab.id, false)
+      this.navigationEpochs.delete(wc.id)
       this.dropMediaForWebContents(wc.id)
       this.lastLinkMouse.delete(wc.id)
       this.httpsFallback.delete(wc.id)
@@ -5174,6 +5249,7 @@ export class BrowserEngine {
     })
 
     wc.on('did-navigate', (_e, navUrl) => {
+      this.notePendingHomeNavigationCommit(tab.id, navUrl)
       // Password-manager autofill: main-frame commit is a navigation/completion
       // signal. Interstitial documents (data: URLs) are reported too so the
       // controller can drop pending state; they never count as HTTPS completion.
@@ -5357,6 +5433,232 @@ export class BrowserEngine {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Home-tab search: keep the home canvas until the page view is ready
+  // ---------------------------------------------------------------------------
+
+  /** Whether the active Space draws the Light UI (dark unless explicitly light). */
+  private isLightUiMode(): boolean {
+    const store = storeManager.get()
+    const activeSpace = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+    const theme = activeSpace
+      ? themeWithWallpaper(activeSpace.theme, store.settings.homeWallpaper ?? null)
+      : null
+    return resolveUiMode(theme) === 'light'
+  }
+
+  /** Opaque base while a pending view is still behind the home loading overlay. */
+  private pendingHomeBackground(): string {
+    return pendingWebsiteViewBackground(this.isLightUiMode())
+  }
+
+  private isHomeRevealPending(tabId: string): boolean {
+    const pending = this.pendingHomeReveals.get(tabId)
+    return Boolean(pending && !pending.revealed)
+  }
+
+  /** Background for a live page view: UI-matched while hidden, final tone after paint. */
+  private viewBaseBackgroundFor(tabId: string): string {
+    if (this.isHomeRevealPending(tabId)) return this.pendingHomeBackground()
+    return websiteViewBackground(normalizeWebsiteTheme(storeManager.get().settings.websiteTheme))
+  }
+
+  private clearPendingRevealTimers(entry: PendingHomeReveal): void {
+    if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer)
+    if (entry.readyTimer) clearTimeout(entry.readyTimer)
+    if (entry.backgroundTimer) clearTimeout(entry.backgroundTimer)
+    entry.timeoutTimer = null
+    entry.readyTimer = null
+    entry.backgroundTimer = null
+  }
+
+  /** Drops a tab's overlay state (optionally restoring the final view base first). */
+  private cancelPendingHomeReveal(tabId: string, finalizeBackground = false): void {
+    const entry = this.pendingHomeReveals.get(tabId)
+    if (!entry) return
+    this.clearPendingRevealTimers(entry)
+    this.pendingHomeReveals.delete(tabId)
+    if (finalizeBackground && entry.revealed) {
+      const viewEntry = this.views.get(tabId)
+      if (viewEntry && !viewEntry.view.webContents.isDestroyed()) {
+        viewEntry.view.setBackgroundColor(
+          websiteViewBackground(normalizeWebsiteTheme(storeManager.get().settings.websiteTheme))
+        )
+      }
+    }
+  }
+
+  /**
+   * Begins (or replaces) the loading overlay for a home-tab search. The native
+   * view stays hidden and the shell keeps rendering its home canvas with a
+   * small loading indicator until the page commits and is ready to reveal.
+   */
+  private beginPendingHomeReveal(tabId: string, targetUrl: string): void {
+    this.cancelPendingHomeReveal(tabId, true)
+    const token = ++this.pendingHomeRevealSeq
+    const entry: PendingHomeReveal = {
+      token,
+      tabId,
+      targetUrl,
+      navSeq: 0,
+      committedUrl: '',
+      revealed: false,
+      timeoutTimer: null,
+      readyTimer: null,
+      backgroundTimer: null
+    }
+    entry.timeoutTimer = setTimeout(() => {
+      const current = this.pendingHomeReveals.get(tabId)
+      if (current !== entry || current.token !== token || current.revealed) return
+      entry.timeoutTimer = null
+      this.revealPendingHomeTab(tabId, token, 'timeout')
+    }, HOME_REVEAL_TIMEOUT_MS)
+    entry.timeoutTimer.unref?.()
+    this.pendingHomeReveals.set(tabId, entry)
+    const viewEntry = this.views.get(tabId)
+    if (viewEntry && !viewEntry.view.webContents.isDestroyed()) {
+      viewEntry.view.setBackgroundColor(this.pendingHomeBackground())
+    }
+  }
+
+  /** A new main-frame document superseded the old DOM-ready timer and commit. */
+  private notePendingHomeNavigationStart(tabId: string): void {
+    const pending = this.pendingHomeReveals.get(tabId)
+    if (!pending) return
+    pending.navSeq += 1
+    pending.committedUrl = ''
+    if (pending.readyTimer) {
+      clearTimeout(pending.readyTimer)
+      pending.readyTimer = null
+    }
+  }
+
+  private notePendingHomeNavigationCommit(tabId: string, url: string): void {
+    const pending = this.pendingHomeReveals.get(tabId)
+    if (!pending) return
+    pending.committedUrl = url
+  }
+
+  private schedulePendingHomeReveal(
+    tabId: string,
+    entry: PendingHomeReveal,
+    delay: number,
+    reason: string
+  ): void {
+    if (entry.readyTimer || entry.revealed || !entry.committedUrl) return
+    const token = entry.token
+    const navSeq = entry.navSeq
+    entry.readyTimer = setTimeout(() => {
+      const current = this.pendingHomeReveals.get(tabId)
+      if (current !== entry) return
+      entry.readyTimer = null
+      if (current.token !== token || current.navSeq !== navSeq || current.revealed) return
+      if (!current.committedUrl) return
+      const viewEntry = this.views.get(tabId)
+      if (!viewEntry || viewEntry.view.webContents.isDestroyed()) return
+      this.revealPendingHomeTab(tabId, token, reason)
+    }, delay)
+    entry.readyTimer.unref?.()
+  }
+
+  private onPendingHomeDomReady(tabId: string, wc: WebContents): void {
+    if (wc.isDestroyed()) return
+    const pending = this.pendingHomeReveals.get(tabId)
+    if (!pending || pending.revealed || !pending.committedUrl) return
+    this.schedulePendingHomeReveal(tabId, pending, HOME_REVEAL_DOM_READY_GRACE_MS, 'dom-ready')
+  }
+
+  private onPendingHomeLoadFinished(tabId: string, wc: WebContents): void {
+    if (wc.isDestroyed()) return
+    const pending = this.pendingHomeReveals.get(tabId)
+    if (!pending || pending.revealed || !pending.committedUrl) return
+    this.schedulePendingHomeReveal(tabId, pending, 0, 'load')
+  }
+
+  /**
+   * Reveals the native view above the home canvas. If the page has not sent
+   * its own first-paint acknowledgement yet, the view keeps the UI-matched
+   * opaque background for a short grace so a dark UI never flashes white.
+   */
+  private revealPendingHomeTab(tabId: string, token: number, reason: string): void {
+    const entry = this.pendingHomeReveals.get(tabId)
+    if (!entry || entry.token !== token || entry.revealed) return
+    entry.revealed = true
+    if (entry.timeoutTimer) clearTimeout(entry.timeoutTimer)
+    if (entry.readyTimer) clearTimeout(entry.readyTimer)
+    entry.timeoutTimer = null
+    entry.readyTimer = null
+
+    const viewEntry = this.views.get(tabId)
+    if (!viewEntry || viewEntry.view.webContents.isDestroyed()) {
+      // No live view to show (tab closed, hibernated, or still creating):
+      // drop the overlay state so the shell can never remain stuck on it.
+      this.clearPendingRevealTimers(entry)
+      this.pendingHomeReveals.delete(tabId)
+      this.broadcastSnapshot()
+      return
+    }
+
+    const finalBackground = websiteViewBackground(
+      normalizeWebsiteTheme(storeManager.get().settings.websiteTheme)
+    )
+    const pendingBackground = this.pendingHomeBackground()
+    if (reason === 'paint' || finalBackground.toLowerCase() === pendingBackground.toLowerCase()) {
+      if (entry.backgroundTimer) clearTimeout(entry.backgroundTimer)
+      entry.backgroundTimer = null
+      viewEntry.view.setBackgroundColor(finalBackground)
+      this.pendingHomeReveals.delete(tabId)
+    } else {
+      viewEntry.view.setBackgroundColor(pendingBackground)
+      entry.backgroundTimer = setTimeout(() => {
+        const current = this.pendingHomeReveals.get(tabId)
+        if (current !== entry) return
+        entry.backgroundTimer = null
+        this.finalizePendingHomeBackground(tabId)
+      }, HOME_REVEAL_BACKGROUND_GRACE_MS)
+      entry.backgroundTimer.unref?.()
+    }
+    this.syncVisibleViews()
+    this.broadcastSnapshot()
+  }
+
+  private finalizePendingHomeBackground(tabId: string): void {
+    const entry = this.pendingHomeReveals.get(tabId)
+    if (!entry || !entry.revealed) return
+    this.clearPendingRevealTimers(entry)
+    this.pendingHomeReveals.delete(tabId)
+    const viewEntry = this.views.get(tabId)
+    if (viewEntry && !viewEntry.view.webContents.isDestroyed()) {
+      viewEntry.view.setBackgroundColor(
+        websiteViewBackground(normalizeWebsiteTheme(storeManager.get().settings.websiteTheme))
+      )
+    }
+  }
+
+  /**
+   * Page preload first-paint acknowledgement. Accepted only from the tab's
+   * main frame for the document that is currently committed, so a late signal
+   * from a superseded page can never reveal the wrong content.
+   */
+  handlePagePainted(sender: WebContents, payload: unknown): void {
+    if (!sender || sender.isDestroyed()) return
+    const href =
+      payload && typeof payload === 'object' && typeof (payload as { href?: unknown }).href === 'string'
+        ? (payload as { href: string }).href
+        : ''
+    if (!href) return
+    for (const [tabId, viewEntry] of this.views) {
+      if (viewEntry.view.webContents !== sender) continue
+      const pending = this.pendingHomeReveals.get(tabId)
+      if (!pending || !pending.committedUrl) return
+      const current = sender.getURL()
+      if (!current || !this.sameUrl(href, current)) return
+      if (!pending.revealed) this.revealPendingHomeTab(tabId, pending.token, 'paint')
+      else this.finalizePendingHomeBackground(tabId)
+      return
+    }
+  }
+
   /**
    * Fail-closed readiness check for external http(s) page loads. Internal /
    * local URLs bypass it completely; once uBlock Origin is ready the gate is
@@ -5454,6 +5756,14 @@ export class BrowserEngine {
    */
   private async loadTabUrl(wc: Electron.WebContents, rawUrl: string): Promise<void> {
     if (wc.isDestroyed()) return
+    // Every programmatic load takes a fresh epoch. A load still parked behind
+    // the uBlock gate / shield sync when a newer navigation starts (e.g. a
+    // second home search) sees the mismatch and drops out instead of loading
+    // its stale destination over the newer one.
+    const epoch = (this.navigationEpochs.get(wc.id) ?? 0) + 1
+    this.navigationEpochs.set(wc.id, epoch)
+    const stale = (): boolean =>
+      wc.isDestroyed() || this.navigationEpochs.get(wc.id) !== epoch
     const meta = shieldManager.getMeta(wc.id)
     if (!meta) {
       await wc.loadURL(rawUrl)
@@ -5472,7 +5782,7 @@ export class BrowserEngine {
     // ready (pending, timed out, failed or rejected). Internal/local pages
     // skip this check and render immediately.
     if (!(await this.waitForExternalUblock(meta.partition, prepared.url))) {
-      if (!wc.isDestroyed()) {
+      if (!stale()) {
         this.httpsFallback.delete(wc.id)
         this.showLoadErrorInterstitial(
           meta.tabId,
@@ -5484,14 +5794,14 @@ export class BrowserEngine {
       }
       return
     }
-    if (wc.isDestroyed()) return
+    if (stale()) return
     // Programmatic loads (new tab, address bar, restore, interstitial retry)
     // push trust + the no-scripting switch for the destination BEFORE the
     // first byte is requested. Without this the site's first document runs
     // scripts even while Block scripts is on, because uBO's CSP decision is
     // made when the response headers arrive (the post-load sync is too late).
     await shieldManager.syncForNavigation(wc.id, prepared.url).catch(() => false)
-    if (wc.isDestroyed()) return
+    if (stale()) return
     await wc.loadURL(prepared.url)
   }
 
@@ -5607,6 +5917,7 @@ export class BrowserEngine {
   hibernateTab(tabId: string): void {
     const entry = this.views.get(tabId)
     if (!entry) return
+    this.cancelPendingHomeReveal(tabId, false)
     this.notifyAutofillTabClosed(tabId)
     // closeTab runs the page's beforeunload handler first, and an allowed
     // unload already destroys the webContents; `view.webContents` is then
@@ -7508,6 +7819,7 @@ export class BrowserEngine {
     }
 
     const [removed] = store.tabs.splice(idx, 1)
+    this.cancelPendingHomeReveal(tabId, false)
     this.revokeExtActiveTabGrantsForTab(tabId)
     if (this.findBarTabId === tabId) this.closeFindBar(false)
     this.certAllowedHosts.delete(tabId)
@@ -7596,11 +7908,14 @@ export class BrowserEngine {
       }
     }
     const wasHome = isHomeUrl(tab.url)
+    const pendingBefore = this.pendingHomeReveals.get(tabId)
+    const keepHomeOverlay = wasHome || Boolean(pendingBefore && !pendingBefore.revealed)
     tab.url = url
     tab.lastActiveAt = Date.now()
 
     if (isHomeUrl(url)) {
       // The built-in homepage lives in the shell renderer, not in a page view.
+      this.cancelPendingHomeReveal(tabId, false)
       delete tab.easelId
       tab.title = 'New Tab'
       tab.favicon = undefined
@@ -7614,6 +7929,18 @@ export class BrowserEngine {
     }
     if (wasHome) delete tab.easelId
 
+    if (keepHomeOverlay) {
+      // Searching from the built-in homepage (or replacing an earlier search
+      // that is still loading): keep the home canvas on screen with its
+      // loading indicator while the native view stays hidden until the page
+      // is ready to reveal.
+      this.beginPendingHomeReveal(tabId, url)
+    } else {
+      // A normal navigation in an already-visible page supersedes any reveal
+      // grace left over from an earlier home search.
+      this.cancelPendingHomeReveal(tabId, true)
+    }
+
     const entry = this.views.get(tabId)
     if (entry && !entry.view.webContents.isDestroyed()) {
       const wc = entry.view.webContents
@@ -7621,6 +7948,7 @@ export class BrowserEngine {
       this.httpsFallback.delete(wc.id)
       shieldManager.resetPageStats(wc.id)
       shieldManager.setTopUrl(wc.id, url)
+      if (keepHomeOverlay) this.syncVisibleViews()
       void this.loadTabUrl(wc, url).catch(() => {
         // ignore aborted navigation
       })
@@ -7664,9 +7992,18 @@ export class BrowserEngine {
       case 'hard-reload':
         wc.reloadIgnoringCache()
         break
-      case 'stop':
+      case 'stop': {
         wc.stop()
+        // Cancelling a pending home search must not leave the home loading
+        // indicator (and its hidden native view) stranded on screen.
+        const pending = this.pendingHomeReveals.get(tabId)
+        if (pending && !pending.revealed) {
+          this.revealPendingHomeTab(tabId, pending.token, 'stopped')
+        } else if (pending) {
+          this.finalizePendingHomeBackground(tabId)
+        }
         break
+      }
       case 'mute':
         if (tab) {
           tab.isMuted = !tab.isMuted
@@ -13220,8 +13557,14 @@ export class BrowserEngine {
     // Light/Auto stay on Chromium's white base, only Dark goes dark.
     const baseBackground = websiteViewBackground(next)
     for (const entry of this.views.values()) {
-      if (!entry.view.webContents.isDestroyed()) {
+      const pendingReveal = this.pendingHomeReveals.get(entry.tabId)
+      if (pendingReveal && !pendingReveal.revealed) {
+        // Still behind the home loading overlay: keep the UI-matched opaque
+        // base until the view is revealed and has painted.
+        entry.view.setBackgroundColor(this.pendingHomeBackground())
+      } else {
         entry.view.setBackgroundColor(baseBackground)
+        if (pendingReveal) this.finalizePendingHomeBackground(entry.tabId)
       }
       this.applyWebsiteThemeToWebContents(entry.view.webContents)
     }
