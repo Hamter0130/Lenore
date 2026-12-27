@@ -297,12 +297,15 @@ window; nothing is drawn inside the page.
   and stores no capture (a capture arriving while locked is dropped without buffering). If no vault
   exists at all, no overlay is ever shown.
 - **Trusted events only.** The page preload accepts focus, submit, click and Enter only when
-  `event.isTrusted === true`. Focus hints additionally require recent transient user activation in
-  the top frame (isolated preload reads `navigator.userActivation.isActive`, plus a last-trusted
-  pointer/key timestamp fallback of 5 s), so page-load `autofocus` and scripted `element.focus()`
-  do not open the overlay. Script-dispatched events have `isTrusted === false` and are ignored.
-  `form.submit()` fires no submit event and `requestSubmit()` fires an untrusted one, so both are
-  ignored (the page may still navigate; no capture or prompt happens).
+  `event.isTrusted === true`. Focus hints additionally require a trusted pointer/key event in the
+  top frame's document within the last 5 s (fresh documents start with transient user activation,
+  so the preload does not trust `navigator.userActivation.isActive`), so page-load `autofocus`
+  and scripted `element.focus()` do not open the overlay. Because clicking an already-focused
+  field fires no new `focusin`, a trusted primary `click` on the focused eligible field reports
+  the same focus hint through the same helper and origin/activation checks (synthetic clicks and
+  non-primary buttons are ignored). Script-dispatched events have `isTrusted === false` and are
+  ignored. `form.submit()` fires no submit event and `requestSubmit()` fires an untrusted one, so
+  both are ignored (the page may still navigate; no capture or prompt happens).
 - **One-way channels.** Every page → main and overlay → main channel is `ipcMain.on` with no reply
   value (§5.1). Pages have no vault API; the overlay never receives passwords, notes, the master
   password, or raw entry ids. Passwords move only main → tab main frame in `lenore:page-fill`.
@@ -818,12 +821,13 @@ The launcher never touches the user's installed app or profile.
   when a field sits in the bottom-right corner. The E2E assertion compares against the shell
   window rect because a page's `window.screenX`/`innerWidth` do not include the sidebar
   offset.
-- **Autofocus click gap (usability, not security):** if a page autofocuses a login field on
-  load, clicking that already-focused field produces no `focusin`, so the preload never
-  sends the field-focus hint and suggestions/capture do not open until the field is blurred
-  and refocused. The core E2E scenario blurs first to exercise the rest of the flow. Fixing
-  this touches security-sensitive preload focus/activation rules and was left unchanged
-  pending approval.
+- **Autofocus click (fixed after phase 7 review):** if a page autofocuses a login field on
+  load, clicking that already-focused field produces no `focusin`. A trusted primary `click`
+  listener now re-reports the focus hint through the same `vaultReportFieldFocus` helper, so
+  the 5 s trusted pointer/key activation rule, top-frame HTTPS origin checks and the
+  controller's 500 ms overlay click guard are unchanged; synthetic clicks are ignored. The
+  core E2E scenario asserts autofocus alone (and a synthetic click) opens nothing, then a
+  direct trusted click opens suggestions.
 - The shell `frame-src` directive was not tightened to `'none'`: Case Files intentionally
   embeds web pages and PDF previews in iframes, which requires `'self' https: http: blob:`.
   The vault auth and overlay documents use their own strict CSP (`frame-src 'none'`).

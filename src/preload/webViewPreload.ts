@@ -689,32 +689,56 @@ function vaultSendRect(el: HTMLInputElement, kind: 'username' | 'password', toke
   }
 }
 
+function vaultReportFieldFocus(target: HTMLInputElement): void {
+  if (!vaultTopHttps()) return
+  const kind = vaultHintEligible(target)
+  if (!kind) return
+  if (!vaultHasRecentActivation()) return
+  if (vaultFocused && vaultFocused.el !== target) {
+    ipcRenderer.send('lenore-page:field', {
+      action: 'blur',
+      kind: vaultFocused.kind,
+      fieldToken: vaultFocused.token
+    })
+  }
+  const meta = vaultMetaFor(target)
+  vaultFocused = { el: target, token: meta.fieldToken, kind }
+  vaultSuggestionDismissed = false
+  ipcRenderer.send('lenore-page:field', {
+    action: 'focus',
+    kind,
+    fieldToken: meta.fieldToken
+  })
+  vaultSendRect(target, kind, meta.fieldToken)
+}
+
 window.addEventListener(
   'focusin',
   (event) => {
     if (!event.isTrusted) return
+    const target = event.target
+    if (!(target instanceof HTMLInputElement)) return
+    vaultReportFieldFocus(target)
+  },
+  true
+)
+
+// A page that autofocuses a login field fires its focusin before any user
+// activation, so that hint is ignored. Clicking the already-focused field
+// produces no new focusin; a real (trusted) primary click reports the same
+// focus hint through the normal activation/top-frame checks. The controller
+// still arms its overlay click guard for the resulting session.
+window.addEventListener(
+  'click',
+  (event) => {
+    if (!event.isTrusted) return
+    if (event.button !== 0) return
     if (!vaultTopHttps()) return
     const target = event.target
     if (!(target instanceof HTMLInputElement)) return
-    const kind = vaultHintEligible(target)
-    if (!kind) return
-    if (!vaultHasRecentActivation()) return
-    if (vaultFocused && vaultFocused.el !== target) {
-      ipcRenderer.send('lenore-page:field', {
-        action: 'blur',
-        kind: vaultFocused.kind,
-        fieldToken: vaultFocused.token
-      })
-    }
-    const meta = vaultMetaFor(target)
-    vaultFocused = { el: target, token: meta.fieldToken, kind }
-    vaultSuggestionDismissed = false
-    ipcRenderer.send('lenore-page:field', {
-      action: 'focus',
-      kind,
-      fieldToken: meta.fieldToken
-    })
-    vaultSendRect(target, kind, meta.fieldToken)
+    if (document.activeElement !== target) return
+    if (vaultFocused && vaultFocused.el === target) return
+    vaultReportFieldFocus(target)
   },
   true
 )

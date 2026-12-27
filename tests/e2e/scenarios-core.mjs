@@ -368,12 +368,14 @@ async function autofillSuggestions(ctx) {
     const tab = await A.connectTab(s.port, 't=' + t1)
     await sleep(1700)
     await H.expectNoOverlay(s.tracker, 300)
+    assert.equal(await tab.eval('document.activeElement?.id'), 'user', 'page autofocused #user')
 
-    // Trusted click on the username field opens suggestions with both usernames only.
-    // (The page autofocused #user on load; clicking elsewhere first makes the
-    // next click a focus change, which is what the preload reports. A click on
-    // an already-focused field currently does not reopen the overlay.)
-    await A.clickSelector(tab, 'h1')
+    // A synthetic click on the already-focused field is not a user gesture.
+    await tab.eval("document.querySelector('#user').click()")
+    await H.expectNoOverlay(s.tracker, 300)
+
+    // A real trusted click on the already autofocused username field opens
+    // suggestions (no blur/refocus needed) with both usernames only.
     await A.focusByClick(tab, '#user')
     await s.tracker.wait('suggestions', { timeout: 9000 })
     const content = await s.tracker.content()

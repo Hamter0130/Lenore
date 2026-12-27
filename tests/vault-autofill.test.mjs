@@ -547,6 +547,16 @@ test('page preload autofill block is top-frame only, trusted-event gated and exp
   assert.match(vaultBlock, /if \(!vaultConsumeSubmitGesture\(target\)\) return/)
   assert.match(vaultBlock, /Date\.now\(\) - vaultLastTrustedInput <= VAULT_ACTIVATION_FALLBACK_MS/)
   assert.doesNotMatch(vaultBlock, /userActivation/)
+  // A trusted click on an already autofocused field re-reports the focus hint
+  // through the same helper (same origin/activation checks); synthetic clicks
+  // and non-primary buttons are rejected and the helper stays authoritative.
+  assert.match(vaultBlock, /function vaultReportFieldFocus\(target: HTMLInputElement\): void \{[\s\S]*?if \(!vaultTopHttps\(\)\) return[\s\S]*?if \(!vaultHasRecentActivation\(\)\) return/)
+  assert.match(vaultBlock, /addEventListener\(\s*'focusin',[\s\S]*?if \(!event\.isTrusted\) return[\s\S]*?vaultReportFieldFocus\(target\)/)
+  assert.match(vaultBlock, /addEventListener\(\s*'click',[\s\S]*?if \(!event\.isTrusted\) return[\s\S]*?if \(event\.button !== 0\) return[\s\S]*?if \(!vaultTopHttps\(\)\) return[\s\S]*?if \(document\.activeElement !== target\) return[\s\S]*?vaultFocused\.el === target\) return[\s\S]*?vaultReportFieldFocus\(target\)/)
+  const clickListenerAt = vaultBlock.indexOf("addEventListener(\n  'click'")
+  assert.ok(clickListenerAt > 0, 'trusted click fallback present')
+  const clickListener = vaultBlock.slice(clickListenerAt, vaultBlock.indexOf('\n)', clickListenerAt) + 2)
+  assert.doesNotMatch(clickListener, /ipcRenderer\.send|vaultHintEligible|vaultHasRecentActivation/)
   assert.match(vaultBlock, /vaultTopHttps/)
   assert.match(vaultBlock, /window\.top === window/)
   assert.match(vaultBlock, /location\.protocol === 'https:'/)
