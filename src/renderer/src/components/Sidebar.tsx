@@ -931,28 +931,50 @@ export const Sidebar: React.FC<SidebarProps> = ({
     })()
   }
 
+  // The Space header holds the name plus seven utility buttons. When the
+  // sidebar is narrow, move the buttons to their own row (and tighten their
+  // padding at the 200px minimum) so nothing overlaps or squeezes the name.
+  const sidebarWidth = snapshot.settings.sidebarWidth
+  const compactHeader = sidebarWidth < 320
+  const headerBtnClass = `lnr-side-btn rounded-lg transition ${
+    sidebarWidth < 236 ? 'p-1' : 'p-1.5'
+  }`
+
   return (
     <aside
-      style={{ width: `${snapshot.settings.sidebarWidth}px` }}
+      style={{ width: `${sidebarWidth}px` }}
       className={`relative z-[1] shrink-0 flex flex-col h-full px-2.5 pt-2 pb-2.5 ${textPrimary} no-drag select-none transition-colors duration-300`}
     >
       {/* Space Header — right-click the profile to edit its name and icon */}
-      <div className="flex items-center justify-between px-1 mb-2">
+      <div
+        data-space-header
+        className={`px-1 mb-2 ${
+          compactHeader
+            ? 'flex flex-col items-stretch gap-1.5'
+            : 'flex items-center justify-between gap-2'
+        }`}
+      >
         <button
           type="button"
           onClick={() => switchToSpace(activeSpace.id)}
           onContextMenu={(e) => openSpaceEditor(e, activeSpace.id)}
           data-space-editor-trigger={activeSpace.id}
-          className="flex items-center gap-2 min-w-0 flex-1 rounded-lg px-1 -mx-1 py-0.5 text-left transition hover:bg-current/[0.06]"
+          className={`flex items-center gap-2 min-w-0 rounded-lg px-1 -mx-1 py-0.5 text-left transition hover:bg-current/[0.06] ${
+            compactHeader ? 'w-full' : 'flex-1'
+          }`}
           title={`${activeSpace.name} — right-click to edit profile name & icon`}
         >
           <span className="text-base leading-none">{activeSpace.emoji}</span>
           <span className="font-semibold text-[13.5px] truncate">{activeSpace.name}</span>
         </button>
-        <div className="flex items-center gap-0.5">
+        <div
+          className={`flex items-center gap-0.5 ${
+            compactHeader ? 'w-full justify-between' : 'shrink-0'
+          }`}
+        >
           <button
             onClick={() => window.lenore.updateSettings({ tabLayout: 'notch' })}
-            className="lnr-side-btn p-1.5 rounded-lg transition"
+            className={headerBtnClass}
             title="Switch to Horizontal Compact Tabs (Ctrl+Shift+S)"
           >
             <PanelTop className="w-3.5 h-3.5" />
@@ -961,7 +983,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             onClick={() =>
               window.lenore.updateSettings({ sidebarAutoHide: !autoHideEnabled })
             }
-            className={`lnr-side-btn p-1.5 rounded-lg ${autoHideEnabled ? 'lnr-side-btn--on' : ''}`}
+            className={`${headerBtnClass} ${autoHideEnabled ? 'lnr-side-btn--on' : ''}`}
             title={
               autoHideEnabled
                 ? 'Auto-Hide Sidebar ON (touch the left edge of the window to reveal)'
@@ -972,14 +994,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
           <button
             onClick={onOpenThemeStudio}
-            className="p-1.5 rounded-lg lnr-side-btn transition"
+            className={headerBtnClass}
             title="Lenore Theme Engine"
           >
             <Palette className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={onOpenAtc}
-            className="p-1.5 rounded-lg lnr-side-btn transition"
+            className={headerBtnClass}
             title="Air Traffic Control"
           >
             <Sparkles className="w-3.5 h-3.5" />
@@ -987,7 +1009,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             onClick={onOpenPrivacy}
             data-privacy-open
-            className="p-1.5 rounded-lg lnr-side-btn transition"
+            className={headerBtnClass}
             title="Privacy — what's blocked, stripped and kept"
             aria-label="Privacy"
           >
@@ -996,7 +1018,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             onClick={onOpenPasswords}
             data-passwords-open
-            className="p-1.5 rounded-lg lnr-side-btn transition"
+            className={headerBtnClass}
             title="Passwords — local vault"
             aria-label="Passwords"
           >
@@ -1004,7 +1026,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
           <button
             onClick={() => onOpenSettings('general')}
-            className="p-1.5 rounded-lg lnr-side-btn transition"
+            className={headerBtnClass}
             title="Settings & Performance"
           >
             <Settings className="w-3.5 h-3.5" />

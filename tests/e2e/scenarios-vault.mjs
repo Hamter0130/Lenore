@@ -1510,6 +1510,68 @@ async function csvImport(ctx) {
       'restore must not modify the delete-all backup'
     )
 
+    // Narrow sidebar layout: at the 200px minimum the Space name and all
+    // header buttons stay inside the sidebar on separate rows with no overlap.
+    const measureHeader = async (width) => {
+      await s.shell.eval(
+        `window.lenore.updateSettings({ sidebarWidth: ${width} })`
+      )
+      await waitFor(
+        async () =>
+          await s.shell.eval(
+            `(() => {
+              const a = document.querySelector('aside');
+              return Boolean(a && Math.abs(a.getBoundingClientRect().width - ${width}) < 1.5);
+            })()`
+          ),
+        { label: 'sidebar width ' + width, timeout: 6000, interval: 100 }
+      )
+      return JSON.parse(
+        await s.shell.eval(
+          `(() => {
+            const aside = document.querySelector('aside');
+            const header = aside.querySelector('[data-space-header]');
+            const ar = aside.getBoundingClientRect();
+            const rects = [...header.querySelectorAll('button')].map((b) => {
+              const r = b.getBoundingClientRect();
+              return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, title: b.title || b.textContent.trim() };
+            });
+            return JSON.stringify({ aside: { left: ar.left, right: ar.right, width: ar.width }, rects });
+          })()`
+        )
+      )
+    }
+    const assertNoOverlap = (layout, width) => {
+      assert.equal(layout.rects.length, 8, 'Space button + 7 header icons')
+      for (const r of layout.rects) {
+        assert.ok(r.width > 0 && r.height > 0, 'visible button ' + r.title)
+        assert.ok(r.left >= layout.aside.left - 0.6, 'button inside left edge ' + r.title)
+        assert.ok(r.right <= layout.aside.right + 0.6, 'button inside right edge ' + r.title)
+      }
+      for (let i = 0; i < layout.rects.length; i++) {
+        for (let j = i + 1; j < layout.rects.length; j++) {
+          const a = layout.rects[i]
+          const b = layout.rects[j]
+          const overlapX = a.left < b.right - 0.6 && b.left < a.right - 0.6
+          const overlapY = a.top < b.bottom - 0.6 && b.top < a.bottom - 0.6
+          assert.equal(overlapX && overlapY, false, width + 'px overlap: ' + a.title + ' / ' + b.title)
+        }
+      }
+    }
+    const narrowLayout = await measureHeader(200)
+    assertNoOverlap(narrowLayout, 200)
+    assert.ok(
+      narrowLayout.rects.slice(1).every((r) => r.top >= narrowLayout.rects[0].bottom - 0.6),
+      'narrow header buttons wrap below the Space name'
+    )
+    const wideLayout = await measureHeader(360)
+    assertNoOverlap(wideLayout, 360)
+    assert.ok(
+      wideLayout.rects.slice(1).every((r) => Math.abs(r.top - wideLayout.rects[0].top) < 1),
+      'wide header keeps buttons on one row'
+    )
+    assert.ok(wideLayout.rects[0].width >= 100, 'wide Space name has room')
+
     H.assertNoNeedles(
       await s.shell.eval('document.documentElement.outerHTML'),
       needles,

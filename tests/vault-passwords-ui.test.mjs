@@ -205,6 +205,13 @@ test('Passwords entry points are wired in both skins and every sidebar surface',
   assert.match(sidebar, /onOpenPasswords: \(\) => void/)
   assert.ok(sidebar.includes('data-passwords-open'))
   assert.ok(sidebar.includes('onClick={onOpenPasswords}'))
+  // Narrow headers wrap the utility icons below the Space name and tighten
+  // their padding at the 200px minimum so nothing overlaps.
+  assert.ok(sidebar.includes('data-space-header'))
+  assert.ok(sidebar.includes('compactHeader'))
+  assert.ok(sidebar.includes('sidebarWidth < 320'))
+  assert.ok(sidebar.includes("sidebarWidth < 236 ? 'p-1' : 'p-1.5'"))
+  assert.ok(sidebar.includes('w-full justify-between'))
 
   const futuristic = read('../src/renderer/src/components/FuturisticSidebar.tsx')
   assert.match(futuristic, /onOpenPasswords: \(\) => void/)
