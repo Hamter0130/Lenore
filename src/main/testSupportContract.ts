@@ -19,6 +19,8 @@ export interface TestControlHandlers {
 }
 
 export interface TestSupport {
+  /** Build-time flag: true only in LENORE_TEST_BUILD=1 bundles (always false in production). */
+  readonly isTestBuild: boolean
   /** Install real-app test hooks (no-op in production). */
   installTestHooks(): void
   /** Whether a test-only certificate exemption applies to this URL (always false in production). */

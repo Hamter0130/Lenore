@@ -20,6 +20,8 @@ export const TEST_BUILD_MARKERS = [
   'LENORE_E2E_POWER_CONTROL'
 ] as const
 
+export const isTestBuild: TestSupport['isTestBuild'] = true
+
 const TEST_CERT_HOSTS_ENV = 'LENORE_TEST_CERT_HOSTS'
 
 export const installTestHooks: TestSupport['installTestHooks'] = () => {

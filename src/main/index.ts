@@ -38,6 +38,7 @@ import { createElectronVaultClipboard } from './vault/electronClipboard'
 import { vaultDirFor } from './vault/store'
 import {
   installTestHooks,
+  isTestBuild,
   pickExportPathOverride,
   pickImportPathOverride,
   registerTestControl,
@@ -68,6 +69,19 @@ import {
   OVERLAY_SCROLLBAR_RELAUNCH_ENV,
   overlayScrollbarRelaunchArgs
 } from '../shared/chromiumFlags'
+import { findForbiddenDebugLaunch } from './launchGuard'
+
+// Packaged production builds must reject debug launch switches before
+// anything else happens: no relaunch, no single-instance lock, no window,
+// no vault unlock. Dev and test builds keep debugging available.
+const forbiddenDebugLaunch = findForbiddenDebugLaunch(process.argv.slice(1), process.env, {
+  isPackaged: app.isPackaged,
+  isTestBuild
+})
+if (forbiddenDebugLaunch) {
+  console.error(`[Lenore] refusing to start: ${forbiddenDebugLaunch}`)
+  app.exit(1)
+}
 
 // Scrollbar parity with Chrome/Helium: the native `OverlayScrollbar` feature
 // (auto-hiding overlay scrollbars that follow the OS preference, zero layout

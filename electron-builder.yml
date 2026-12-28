@@ -4,6 +4,9 @@ productName: Lenore
 electronVersion: 45.5.0+wvcus
 electronDownload:
   mirror: https://github.com/castlabs/electron-releases/releases/download/
+# Disable RunAsNode / Node inspect / NODE_OPTIONS fuses after packing but
+# before signing, so both code signing and EVS VMP cover the final binary.
+afterPack: scripts/apply-electron-fuses.cjs
 # Optional castlabs EVS VMP signing: no-op unless LENORE_EVS_VMP=1 (see the hook).
 afterSign: scripts/evs-vmp-after-sign.cjs
 directories:
