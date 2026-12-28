@@ -344,6 +344,7 @@ test('shell/overlay/popup/page preloads never reach vault-auth channels', () => 
     'lenore-page:login-capture',
     'lenore-page:login-state',
     'lenore-page:suggest-dismiss',
+    'lenore:page-suggest-state',
     'lenore:page-fill'
   ]) {
     assert.ok(pagePreloadChannels.includes(channel), channel)

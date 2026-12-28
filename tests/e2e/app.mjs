@@ -448,6 +448,8 @@ export class OverlayTracker {
         mode: root.getAttribute('data-mode'),
         text: root.innerText,
         rows: [...root.querySelectorAll('.row')].map((x) => x.textContent),
+        selected: [...root.querySelectorAll('.row')].map((x) => x.getAttribute('aria-selected') === 'true'),
+        selectedIndex: [...root.querySelectorAll('.row')].findIndex((x) => x.classList.contains('selected')),
         buttons: [...root.querySelectorAll('button')].map((x) => x.textContent.trim()),
         html: root.innerHTML,
         width: innerWidth,

@@ -652,6 +652,7 @@ function vaultHintEligible(el: HTMLInputElement): 'username' | 'password' | null
 
 let vaultFocused: { el: HTMLInputElement; token: string; kind: 'username' | 'password' } | null = null
 let vaultSuggestionDismissed = false
+let vaultSuggestionsOpen = false
 let vaultLastTrustedInput = 0
 
 function vaultHasRecentActivation(): boolean {
@@ -768,16 +769,46 @@ window.addEventListener(
   'keydown',
   (event) => {
     if (!event.isTrusted) return
-    if (event.key !== 'Escape') return
     if (!vaultFocused) return
     if (event.target !== vaultFocused.el) return
-    if (vaultSuggestionDismissed) return
-    vaultSuggestionDismissed = true
-    ipcRenderer.send('lenore-page:field', {
-      action: 'dismiss',
-      kind: vaultFocused.kind,
-      fieldToken: vaultFocused.token
-    })
+    if (event.key === 'Escape') {
+      if (vaultSuggestionDismissed) return
+      vaultSuggestionDismissed = true
+      ipcRenderer.send('lenore-page:field', {
+        action: 'dismiss',
+        kind: vaultFocused.kind,
+        fieldToken: vaultFocused.token
+      })
+      return
+    }
+    if (!vaultSuggestionsOpen || vaultSuggestionDismissed) return
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      ipcRenderer.send('lenore-page:field', {
+        action: 'move',
+        kind: vaultFocused.kind,
+        fieldToken: vaultFocused.token,
+        delta: event.key === 'ArrowDown' ? 1 : -1
+      })
+      return
+    }
+    if (
+      event.key === 'Enter' &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.isComposing
+    ) {
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      ipcRenderer.send('lenore-page:field', {
+        action: 'accept',
+        kind: vaultFocused.kind,
+        fieldToken: vaultFocused.token
+      })
+    }
   },
   true
 )
@@ -1147,6 +1178,13 @@ function vaultOriginMatches(origin: string): boolean {
     return false
   }
 }
+
+ipcRenderer.on('lenore:page-suggest-state', (_event, payload: unknown) => {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return
+  const data = payload as Record<string, unknown>
+  if (typeof data.open !== 'boolean') return
+  vaultSuggestionsOpen = data.open
+})
 
 ipcRenderer.on('lenore:page-fill', (_event, payload: unknown) => {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return

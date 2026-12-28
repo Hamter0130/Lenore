@@ -380,7 +380,9 @@ function bootstrapApp(): void {
     autofillController = createAutofillController({
       engine: {
         getTabState: (tabId) => engine?.getAutofillTabState(tabId) ?? null,
-        sendFill: (tabId, message) => engine?.sendAutofillFill(tabId, message) ?? false
+        sendFill: (tabId, message) => engine?.sendAutofillFill(tabId, message) ?? false,
+        sendSuggestionState: (tabId, state) =>
+          engine?.sendAutofillSuggestState(tabId, state) ?? false
       },
       vault: {
         isLocked: () => vaultManager?.isLocked() ?? true,

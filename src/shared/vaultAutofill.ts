@@ -19,6 +19,7 @@ export const VAULT_PAGE_FIELD_CHANNEL = 'lenore-page:field'
 export const VAULT_PAGE_LOGIN_CAPTURE_CHANNEL = 'lenore-page:login-capture'
 export const VAULT_PAGE_LOGIN_STATE_CHANNEL = 'lenore-page:login-state'
 export const VAULT_PAGE_SUGGEST_DISMISS_CHANNEL = 'lenore-page:suggest-dismiss'
+export const VAULT_PAGE_SUGGEST_STATE_CHANNEL = 'lenore:page-suggest-state'
 export const VAULT_OVERLAY_CHOOSE_CHANNEL = 'vault-overlay:choose'
 export const VAULT_OVERLAY_UNLOCK_CHANNEL = 'vault-overlay:unlock'
 export const VAULT_OVERLAY_PROMPT_RESPONSE_CHANNEL = 'vault-overlay:prompt-response'
@@ -56,6 +57,13 @@ export interface VaultFieldRect {
 export type VaultPageFieldMessage =
   | { action: 'focus' | 'blur' | 'dismiss'; kind: VaultFieldKind; fieldToken: string }
   | { action: 'rect'; kind: VaultFieldKind; fieldToken: string; rect: VaultFieldRect }
+  | { action: 'move'; kind: VaultFieldKind; fieldToken: string; delta: -1 | 1 }
+  | { action: 'accept'; kind: VaultFieldKind; fieldToken: string }
+
+/** Main -> page hint: whether the suggestion list is currently open for this tab. */
+export interface VaultPageSuggestState {
+  open: boolean
+}
 
 export interface VaultPageLoginCapture {
   username: string
@@ -121,6 +129,7 @@ export type VaultOverlayState =
       origin: string
       host: string
       items: VaultOverlayItem[]
+      selectedIndex: number
     } & VaultOverlayBaseState)
   | ({
       mode: 'prompt'
@@ -368,7 +377,14 @@ export function parsePageFieldMessage(
 ): { ok: true; message: VaultPageFieldMessage } | { ok: false } {
   if (!isRecord(value)) return { ok: false }
   const action = value.action
-  if (action !== 'focus' && action !== 'blur' && action !== 'rect' && action !== 'dismiss') {
+  if (
+    action !== 'focus' &&
+    action !== 'blur' &&
+    action !== 'rect' &&
+    action !== 'dismiss' &&
+    action !== 'move' &&
+    action !== 'accept'
+  ) {
     return { ok: false }
   }
   if (value.kind !== 'username' && value.kind !== 'password') return { ok: false }
@@ -387,6 +403,18 @@ export function parsePageFieldMessage(
           width: value.rect.width,
           height: value.rect.height
         }
+      }
+    }
+  }
+  if (action === 'move') {
+    if (value.delta !== -1 && value.delta !== 1) return { ok: false }
+    return {
+      ok: true,
+      message: {
+        action,
+        kind: value.kind,
+        fieldToken: value.fieldToken,
+        delta: value.delta
       }
     }
   }

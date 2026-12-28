@@ -463,6 +463,46 @@ async function autofillSuggestions(ctx) {
     await s.tracker.clickRow(bobIdx)
     await H.waitPageValues(tab, { '#user': 'bob@example.test', '#pass': 'FAKE-PASSWORD-SUGGEST-2' })
     await s.tracker.waitGone({ timeout: 5000 })
+
+    // Keyboard selection: the first row starts highlighted, ArrowDown moves the
+    // highlight, and Enter fills the selected login without clicking the overlay.
+    await A.clickSelector(tab, 'h1')
+    await tab.eval(
+      "(() => { document.querySelector('#user').value = ''; document.querySelector('#pass').value = ''; return true; })()"
+    )
+    await A.focusByClick(tab, '#user')
+    await s.tracker.wait('suggestions', { timeout: 9000 })
+    let keyboard = await s.tracker.content()
+    assert.equal(keyboard.selectedIndex, 0, 'first suggestion highlighted: ' + JSON.stringify(keyboard))
+    assert.deepEqual(keyboard.selected, [true, false])
+    const firstRow = String(keyboard.rows[0] || '').trim()
+    const secondRow = String(keyboard.rows[1] || '').trim()
+    assert.deepEqual([firstRow, secondRow].sort(), ['alice@example.test', 'bob@example.test'])
+    const passwordFor = (username) =>
+      username === 'bob@example.test' ? 'FAKE-PASSWORD-SUGGEST-2' : 'FAKE-PASSWORD-SUGGEST-1'
+    await tab.key('ArrowDown', 'ArrowDown', 40)
+    await waitFor(
+      async () => {
+        const c = await s.tracker.content()
+        return c && c.selectedIndex === 1
+      },
+      { label: 'ArrowDown highlights second suggestion', timeout: 4000, interval: 60 }
+    )
+    keyboard = await s.tracker.content()
+    assert.equal(String(keyboard.rows[1] || '').trim(), secondRow)
+    assert.deepEqual(keyboard.selected, [false, true])
+    assert.equal(await A.pageValue(tab, '#user'), '', 'arrow keys must not fill the page')
+    // Moving the highlight refreshes the overlay and re-arms the 500 ms accept
+    // guard; wait past it so Enter is a deliberate choice.
+    await sleep(650)
+    await tab.key('Enter', 'Enter', 13)
+    await H.waitPageValues(tab, { '#user': secondRow, '#pass': passwordFor(secondRow) })
+    await s.tracker.waitGone({ timeout: 5000 })
+    H.assertNoNeedles(
+      await tab.eval('document.documentElement.outerHTML'),
+      [passwordFor(firstRow)],
+      'tab DOM after keyboard fill'
+    )
   } finally {
     await H.stopApp(s)
   }

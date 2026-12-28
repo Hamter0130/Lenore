@@ -262,8 +262,10 @@ import {
 import { resolveAirTrafficRoute } from './airTraffic'
 import {
   VAULT_PAGE_FILL_CHANNEL,
+  VAULT_PAGE_SUGGEST_STATE_CHANNEL,
   pathAndQueryOf,
-  type VaultPageFillMessage
+  type VaultPageFillMessage,
+  type VaultPageSuggestState
 } from '../shared/vaultAutofill'
 import { applyBoostsToWebContents, ZAP_MODE_SCRIPT } from './boostEngine'
 import { storeManager, withWallpaperPalette } from './store'
@@ -3461,6 +3463,21 @@ export class BrowserEngine {
       const frame = wc.mainFrame
       if (!frame) return false
       frame.send(VAULT_PAGE_FILL_CHANNEL, message)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** Tell a tab's main frame whether the suggestion list is open (no secrets). */
+  sendAutofillSuggestState(tabId: string, state: VaultPageSuggestState): boolean {
+    const entry = this.views.get(tabId)
+    const wc = entry?.view.webContents
+    if (!entry || !wc || wc.isDestroyed()) return false
+    try {
+      const frame = wc.mainFrame
+      if (!frame) return false
+      frame.send(VAULT_PAGE_SUGGEST_STATE_CHANNEL, { open: state.open === true })
       return true
     } catch {
       return false

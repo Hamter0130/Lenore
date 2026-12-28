@@ -38,6 +38,7 @@ import {
   VAULT_PAGE_LOGIN_CAPTURE_CHANNEL,
   VAULT_PAGE_LOGIN_STATE_CHANNEL,
   VAULT_PAGE_SUGGEST_DISMISS_CHANNEL,
+  VAULT_PAGE_SUGGEST_STATE_CHANNEL,
   VAULT_PENDING_FILL_MS,
   VAULT_UNLOCK_PENDING_MS,
   addNeverSaveOrigin,
@@ -95,6 +96,7 @@ test('phase 6 channels and timings match the approved design', () => {
   assert.equal(VAULT_PAGE_LOGIN_CAPTURE_CHANNEL, 'lenore-page:login-capture')
   assert.equal(VAULT_PAGE_LOGIN_STATE_CHANNEL, 'lenore-page:login-state')
   assert.equal(VAULT_PAGE_SUGGEST_DISMISS_CHANNEL, 'lenore-page:suggest-dismiss')
+  assert.equal(VAULT_PAGE_SUGGEST_STATE_CHANNEL, 'lenore:page-suggest-state')
   assert.equal(VAULT_OVERLAY_CHOOSE_CHANNEL, 'vault-overlay:choose')
   assert.equal(VAULT_OVERLAY_UNLOCK_CHANNEL, 'vault-overlay:unlock')
   assert.equal(VAULT_OVERLAY_PROMPT_RESPONSE_CHANNEL, 'vault-overlay:prompt-response')
@@ -242,6 +244,23 @@ test('shared parsers reject malformed and oversized payloads', () => {
     parsePageFieldMessage({ action: 'rect', kind: 'password', fieldToken: 't', rect: { x: '0', y: 0, width: 1, height: 1 } }).ok,
     false
   )
+  assert.deepEqual(parsePageFieldMessage({ action: 'move', kind: 'username', fieldToken: 't', delta: 1 }), {
+    ok: true,
+    message: { action: 'move', kind: 'username', fieldToken: 't', delta: 1 }
+  })
+  assert.deepEqual(parsePageFieldMessage({ action: 'move', kind: 'password', fieldToken: 't', delta: -1 }), {
+    ok: true,
+    message: { action: 'move', kind: 'password', fieldToken: 't', delta: -1 }
+  })
+  assert.equal(parsePageFieldMessage({ action: 'move', kind: 'username', fieldToken: 't', delta: 0 }).ok, false)
+  assert.equal(parsePageFieldMessage({ action: 'move', kind: 'username', fieldToken: 't', delta: 2 }).ok, false)
+  assert.equal(parsePageFieldMessage({ action: 'move', kind: 'username', fieldToken: 't', delta: '1' }).ok, false)
+  assert.deepEqual(parsePageFieldMessage({ action: 'accept', kind: 'username', fieldToken: 't' }), {
+    ok: true,
+    message: { action: 'accept', kind: 'username', fieldToken: 't' }
+  })
+  assert.equal(parsePageFieldMessage({ action: 'accept', kind: 'email', fieldToken: 't' }).ok, false)
+  assert.equal(parsePageFieldMessage({ action: 'accept', kind: 'username', fieldToken: '' }).ok, false)
   assert.deepEqual(parsePageSuggestDismiss({ reason: 'scroll' }), { reason: 'scroll' })
   assert.equal(parsePageSuggestDismiss({ reason: 'escape' }), null)
   assert.deepEqual(parsePageLoginState({ formToken: 'f', state: 'form-gone' }), {
@@ -512,8 +531,16 @@ test('overlay renderer uses textContent only, no HTML/storage/logs and guards cl
   assert.ok(src.includes('Not now'))
   assert.ok(src.includes('Never for this site'))
   assert.ok(src.includes('Unlock Lenore Passwords'))
+  // Keyboard selection renders the upstream selectedIndex as a highlighted row
+  // using textContent only (no secrets or extra attributes are added).
+  assert.match(src, /state\.selectedIndex/)
+  assert.match(src, /setAttribute\('aria-selected', 'true'\)/)
+  assert.match(src, /setAttribute\('aria-selected', 'false'\)/)
+  assert.match(src, /classList\.add\('selected'\)/)
+  assert.match(src, /setAttribute\('role', 'option'\)/)
   const css = read('../src/renderer/src/vaultOverlay.css')
   assert.match(css, /#vault-overlay-root/)
+  assert.match(css, /\.row\.selected/)
   assert.doesNotMatch(css, /@import|url\(\s*['"]?https?:/)
 })
 
@@ -564,6 +591,12 @@ test('page preload autofill block is top-frame only, trusted-event gated and exp
   assert.match(vaultBlock, /crypto\.getRandomValues/)
   assert.match(vaultBlock, /autocomplete.*new-password|vaultAutocompleteHas/)
   // Fill receiver: origin check, field token check, native value setter, input+change events.
+  // Suggestion-open hints are trusted keydown-gated, never synthetic or modified
+  // shortcuts, and only ArrowUp/ArrowDown/Enter are forwarded as move/accept.
+  assert.match(vaultBlock, /ipcRenderer\.on\('lenore:page-suggest-state', \(_event, payload: unknown\) => \{[\s\S]*?typeof data\.open !== 'boolean'[\s\S]*?vaultSuggestionsOpen = data\.open/)
+  assert.match(vaultBlock, /if \(!vaultSuggestionsOpen \|\| vaultSuggestionDismissed\) return/)
+  assert.match(vaultBlock, /event\.key === 'ArrowDown' \|\| event\.key === 'ArrowUp'[\s\S]*?event\.preventDefault\(\)[\s\S]*?event\.stopImmediatePropagation\(\)[\s\S]*?action: 'move'[\s\S]*?delta: event\.key === 'ArrowDown' \? 1 : -1/)
+  assert.match(vaultBlock, /event\.key === 'Enter' &&[\s\S]*?!event\.shiftKey[\s\S]*?!event\.altKey[\s\S]*?!event\.ctrlKey[\s\S]*?!event\.metaKey[\s\S]*?!event\.isComposing[\s\S]*?event\.preventDefault\(\)[\s\S]*?event\.stopImmediatePropagation\(\)[\s\S]*?action: 'accept'/)
   assert.match(vaultBlock, /ipcRenderer\.on\('lenore:page-fill'/)
   assert.match(vaultBlock, /new URL\(location\.href\)\.origin === origin/)
   assert.match(vaultBlock, /focused\.token !== fieldToken/)
@@ -715,6 +748,7 @@ function makeHarness() {
   const engine = {
     sendFillResult: true,
     fills: [],
+    suggestionStates: [],
     getTabState(tabId) {
       const tab = tabs.get(tabId)
       if (!tab) return null
@@ -723,6 +757,10 @@ function makeHarness() {
     sendFill(tabId, message) {
       engine.fills.push({ tabId, ...message })
       return engine.sendFillResult
+    },
+    sendSuggestionState(tabId, state) {
+      engine.suggestionStates.push({ tabId, ...state })
+      return true
     }
   }
 
@@ -786,11 +824,15 @@ function makeHarness() {
     },
     readForFill: async (entryId) => {
       if (vault.locked) return { ok: false, error: 'locked' }
-      if (entryId !== 'entry-1') return { ok: false, error: 'not-found' }
-      const buf = Buffer.from(vault.secret.password, 'utf8')
+      if (entryId !== 'entry-1' && entryId !== 'entry-2') return { ok: false, error: 'not-found' }
+      const source =
+        entryId === 'entry-2'
+          ? { username: 'bob@example.com', password: 's3cret-pw-2' }
+          : vault.secret
+      const buf = Buffer.from(source.password, 'utf8')
       vault.lastSecretBuf = buf
       if (vault.readGate) await vault.readGate
-      return { ok: true, username: vault.secret.username, password: buf }
+      return { ok: true, username: source.username, password: buf }
     },
     classifyCapture: async (origin, username, passwordBuf) => {
       const call = {
@@ -869,6 +911,14 @@ function makeHarness() {
     },
     async dismissField(fieldToken = 'ft-1', kind = 'username', tabId = 'tab1', wcId = 11) {
       controller.handlePageField(tabId, wcId, { action: 'dismiss', kind, fieldToken })
+      await flush()
+    },
+    async move(delta, fieldToken = 'ft-1', kind = 'username', tabId = 'tab1', wcId = 11) {
+      controller.handlePageField(tabId, wcId, { action: 'move', kind, fieldToken, delta })
+      await flush()
+    },
+    async accept(fieldToken = 'ft-1', kind = 'username', tabId = 'tab1', wcId = 11) {
+      controller.handlePageField(tabId, wcId, { action: 'accept', kind, fieldToken })
       await flush()
     },
     state() {
@@ -1079,6 +1129,264 @@ test('controller fills on explicit click, zeroizes the main-owned buffer and nev
   assert.equal(h.engine.fills.length, 1)
   // Message contains no extra fields and no synthetic submit/click APIs exist in preload.
   assert.equal(JSON.stringify(fill).includes('submit'), false)
+})
+
+test('controller keyboard selection moves/wraps with arrows and Enter respects the 500 ms guard before filling the selected entry', async () => {
+  const h = makeHarness()
+  h.vault.matches = [
+    { entryId: 'entry-1', username: 'alice' },
+    { entryId: 'entry-2', username: 'bob@example.com' }
+  ]
+  await h.focus()
+  let state = h.state()
+  assert.equal(state.mode, 'suggestions')
+  assert.equal(state.selectedIndex, 0)
+  assert.deepEqual(state.items.map((item) => item.username), ['alice', 'bob@example.com'])
+
+  // Foreign/stale keyboard intents never move selection.
+  await h.move(1, 'wrong-token')
+  await h.move(1, 'ft-1', 'password')
+  await h.move(1, 'ft-1', 'username', 'tab1', 999)
+  await h.move(1, 'ft-1', 'username', 'missing-tab')
+  assert.equal(h.state().selectedIndex, 0)
+  assert.equal(h.engine.fills.length, 0)
+
+  // ArrowDown highlights the next entry immediately (no click guard delay).
+  await h.move(1)
+  state = h.state()
+  assert.equal(state.selectedIndex, 1)
+  assert.equal(h.overlay.calls.at(-1).kind, 'update')
+  assert.equal(h.engine.fills.length, 0)
+  // Down wraps to the first row, Up wraps back to the last.
+  await h.move(1)
+  assert.equal(h.state().selectedIndex, 0)
+  await h.move(-1)
+  state = h.state()
+  assert.equal(state.selectedIndex, 1)
+
+  // Enter is also ignored during the 500 ms guard, so a page cannot script a
+  // quick focus+Enter and get an accepted fill without deliberate user choice.
+  const staleSessionId = state.sessionId
+  const staleKey = state.items[0].key
+  h.clock.advance(10)
+  h.controller.handlePageField('tab1', 11, {
+    action: 'accept',
+    kind: 'username',
+    fieldToken: 'ft-1'
+  })
+  await flush()
+  assert.equal(h.overlay.visible, true, 'guarded accept must leave suggestions open')
+  assert.equal(h.engine.fills.length, 0, 'guarded accept must not fill')
+  assert.equal(h.state().selectedIndex, 1)
+
+  // Once the guard expires, Enter fills the selected entry and the fill
+  // carries only the selected credentials, never an auto-submit.
+  h.passGuard()
+  h.controller.handlePageField('tab1', 11, {
+    action: 'accept',
+    kind: 'username',
+    fieldToken: 'ft-1'
+  })
+  assert.equal(h.overlay.visible, false)
+  await flush()
+  assert.equal(h.engine.fills.length, 1)
+  const fill = h.engine.fills[0]
+  assert.equal(fill.tabId, 'tab1')
+  assert.equal(fill.origin, 'https://example.com')
+  assert.equal(fill.username, 'bob@example.com')
+  assert.equal(fill.password, 's3cret-pw-2')
+  assert.equal(fill.fieldToken, 'ft-1')
+  assert.equal(typeof fill.fillId, 'string')
+  assert.ok(fill.fillId.length > 0)
+  assert.equal(isZeroized(h.vault.lastSecretBuf), true)
+  assert.equal(JSON.stringify(fill).includes('password:'), false)
+
+  // Duplicate accept and stale session clicks do nothing.
+  await h.accept()
+  h.controller.handleOverlayChoose({ sessionId: staleSessionId, key: staleKey })
+  await flush()
+  assert.equal(h.engine.fills.length, 1)
+
+  // After keyboard fill the field stays suppressed until blur, so a later
+  // vault change/rect does not pop suggestions back over the filled form.
+  await h.rect({ x: 120, y: 130, width: 200, height: 24 })
+  h.controller.notifyVaultChanged()
+  await flush()
+  assert.equal(h.overlay.visible, false)
+  assert.equal(h.vault.matchesCalls.length, 1)
+
+  // Blurring and refocusing starts fresh at the first suggestion.
+  await h.blur('ft-1', 'username')
+  await h.focus('ft-1', 'username')
+  state = h.state()
+  assert.equal(state.mode, 'suggestions')
+  assert.equal(state.selectedIndex, 0)
+  assert.notEqual(state.sessionId, staleSessionId)
+  assert.ok(h.vault.matchesCalls.length > 1)
+})
+
+test('controller rejects keyboard intents for wrong origin, wrong tab, locked vault or dismissed/unfocused fields', async () => {
+  const h = makeHarness()
+  h.vault.matches = [
+    { entryId: 'entry-1', username: 'alice' },
+    { entryId: 'entry-2', username: 'bob@example.com' }
+  ]
+  await h.focus()
+  // Origin change after suggestion resolution invalidates keyboard fill/move.
+  h.tabs.get('tab1').topUrl = 'https://other.example/login'
+  await h.move(1)
+  await h.accept()
+  await flush()
+  assert.equal(h.state().selectedIndex, 0)
+  assert.equal(h.engine.fills.length, 0)
+  // Inactive tab is rejected too.
+  h.tabs.get('tab1').topUrl = 'https://example.com/login'
+  h.tabs.get('tab1').isActive = false
+  await h.move(1)
+  await h.accept()
+  await flush()
+  assert.equal(h.state().selectedIndex, 0)
+  assert.equal(h.engine.fills.length, 0)
+  h.tabs.get('tab1').isActive = true
+  // Locked vault ends the session and never fills.
+  h.vault.locked = true
+  await h.accept()
+  await flush()
+  assert.equal(h.engine.fills.length, 0)
+  assert.equal(h.overlay.visible, false)
+  h.vault.locked = false
+
+  // Dismissed suggestions suppress arrows/Enter until blur.
+  const h2 = makeHarness()
+  h2.vault.matches = [
+    { entryId: 'entry-1', username: 'alice' },
+    { entryId: 'entry-2', username: 'bob@example.com' }
+  ]
+  await h2.focus()
+  await h2.dismissField()
+  await h2.move(1)
+  await h2.accept()
+  await flush()
+  assert.equal(h2.overlay.visible, false)
+  assert.equal(h2.engine.fills.length, 0)
+
+  // After blur there is no focused field, so keyboard intents are ignored.
+  const h3 = makeHarness()
+  await h3.focus()
+  await h3.blur()
+  await h3.move(1)
+  await h3.accept()
+  await flush()
+  assert.equal(h3.engine.fills.length, 0)
+})
+
+test('controller sends only a non-secret open/closed suggestion hint to the focused field tab', async () => {
+  const h = makeHarness()
+  h.vault.matches = [
+    { entryId: 'entry-1', username: 'alice' },
+    { entryId: 'entry-2', username: 'bob@example.com' }
+  ]
+  await h.focus()
+  assert.deepEqual(h.engine.suggestionStates, [{ tabId: 'tab1', open: true }])
+  // Selection movement keeps the list open without resending duplicate hints.
+  await h.move(1)
+  assert.deepEqual(h.engine.suggestionStates, [{ tabId: 'tab1', open: true }])
+  // Escape dismiss closes the hint.
+  await h.dismissField()
+  assert.deepEqual(h.engine.suggestionStates.at(-1), { tabId: 'tab1', open: false })
+  // Refocus opens again, blur closes.
+  await h.focus()
+  assert.deepEqual(h.engine.suggestionStates.at(-1), { tabId: 'tab1', open: true })
+  await h.blur()
+  assert.deepEqual(h.engine.suggestionStates.at(-1), { tabId: 'tab1', open: false })
+  // Click fill closes the hint as the overlay hides.
+  await h.focus()
+  h.passGuard()
+  const state = h.state()
+  h.controller.handleOverlayChoose({ sessionId: state.sessionId, key: state.items[0].key })
+  await flush()
+  assert.equal(h.overlay.visible, false)
+  assert.deepEqual(h.engine.suggestionStates.at(-1), { tabId: 'tab1', open: false })
+  for (const hint of h.engine.suggestionStates) {
+    assert.deepEqual(Object.keys(hint).sort(), ['open', 'tabId'])
+  }
+  const hintsJson = JSON.stringify(h.engine.suggestionStates)
+  assert.equal(hintsJson.includes('alice'), false)
+  assert.equal(hintsJson.includes('bob'), false)
+  assert.equal(hintsJson.includes('s3cret'), false)
+  assert.deepEqual(h.engine.suggestionStates.at(-2), { tabId: 'tab1', open: true })
+})
+
+test('controller re-resolves focused non-suppressed suggestions after vault changes and hides when matches disappear', async () => {
+  const h = makeHarness()
+  await h.focus()
+  const first = h.state()
+  assert.equal(first.items.length, 1)
+  h.passGuard()
+
+  // A CSV import/vault save adds a matching entry: the open, focused field
+  // refreshes in place rather than waiting for a new focus event.
+  h.vault.matches = [
+    { entryId: 'entry-1', username: 'alice' },
+    { entryId: 'entry-2', username: 'bob@example.com' }
+  ]
+  h.controller.notifyVaultChanged()
+  await flush()
+  const refreshed = h.state()
+  assert.equal(refreshed.mode, 'suggestions')
+  assert.equal(refreshed.selectedIndex, 0)
+  assert.deepEqual(refreshed.items.map((item) => item.username), ['alice', 'bob@example.com'])
+  assert.notEqual(refreshed.sessionId, first.sessionId)
+  assert.notEqual(refreshed.items[0].key, first.items[0].key)
+  // The refreshed list re-arms the mouse guard.
+  h.controller.handleOverlayChoose({
+    sessionId: refreshed.sessionId,
+    key: refreshed.items[0].key
+  })
+  await flush()
+  assert.equal(h.engine.fills.length, 0)
+  h.passGuard()
+  await h.move(1)
+  assert.equal(h.state().selectedIndex, 1)
+
+  // If the last match is deleted the overlay hides and the open hint clears.
+  h.vault.matches = []
+  h.controller.notifyVaultChanged()
+  await flush()
+  assert.equal(h.overlay.visible, false)
+  assert.deepEqual(h.engine.suggestionStates.at(-1), { tabId: 'tab1', open: false })
+
+  // A subsequent change that restores matches refreshes again while focused.
+  h.vault.matches = [{ entryId: 'entry-2', username: 'bob@example.com' }]
+  h.controller.notifyVaultChanged()
+  await flush()
+  assert.equal(h.state()?.mode, 'suggestions')
+  assert.equal(h.state().items.length, 1)
+  assert.equal(h.state().items[0].username, 'bob@example.com')
+
+  // Dismissed (Escape) fields stay suppressed across vault changes.
+  const h2 = makeHarness()
+  await h2.focus()
+  await h2.dismissField()
+  const callsBefore = h2.vault.matchesCalls.length
+  h2.vault.matches = [
+    { entryId: 'entry-1', username: 'alice' },
+    { entryId: 'entry-2', username: 'bob@example.com' }
+  ]
+  h2.controller.notifyVaultChanged()
+  await flush()
+  assert.equal(h2.overlay.visible, false)
+  assert.equal(h2.vault.matchesCalls.length, callsBefore)
+
+  // Blurred fields are not re-resolved either.
+  const h3 = makeHarness()
+  await h3.focus()
+  await h3.blur()
+  const blurredCalls = h3.vault.matchesCalls.length
+  h3.controller.notifyVaultChanged()
+  await flush()
+  assert.equal(h3.overlay.visible, false)
+  assert.equal(h3.vault.matchesCalls.length, blurredCalls)
 })
 
 test('controller drops a fill when the field/tab/origin changes while the secret is being read', async () => {

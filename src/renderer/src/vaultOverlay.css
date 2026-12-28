@@ -223,8 +223,13 @@ body {
 }
 
 .row:hover,
-.row:active {
+.row:active,
+.row.selected {
   background: var(--ov-hover);
+}
+
+.row.selected {
+  box-shadow: inset 2px 0 0 var(--ov-primary-bg);
 }
 
 .row:focus-visible {

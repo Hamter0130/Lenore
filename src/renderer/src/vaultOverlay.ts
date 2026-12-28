@@ -89,9 +89,21 @@ function renderSuggestions(state: Extract<VaultOverlayState, { mode: 'suggestion
   const card = makeCard()
   card.appendChild(makeCardHead(state.host))
   const list = el('div', 'list')
-  for (const item of state.items) {
+  list.setAttribute('role', 'listbox')
+  const selectedIndex = Number.isInteger(state.selectedIndex)
+    ? Math.max(0, Math.min(state.selectedIndex, state.items.length - 1))
+    : 0
+  state.items.forEach((item, index) => {
     const row = el('button', 'row')
     row.type = 'button'
+    row.setAttribute('role', 'option')
+    if (index === selectedIndex) {
+      row.classList.add('selected')
+      row.setAttribute('aria-selected', 'true')
+      row.setAttribute('data-selected', 'true')
+    } else {
+      row.setAttribute('aria-selected', 'false')
+    }
     const label = el('span', 'row-label', item.username.length > 0 ? item.username : '(no username)')
     if (item.username.length === 0) label.classList.add('empty-label')
     row.appendChild(label)
@@ -99,7 +111,7 @@ function renderSuggestions(state: Extract<VaultOverlayState, { mode: 'suggestion
       sendIntent({ type: 'choose', sessionId: state.sessionId, key: item.key })
     })
     list.appendChild(row)
-  }
+  })
   card.appendChild(list)
   root!.replaceChildren(card)
 }

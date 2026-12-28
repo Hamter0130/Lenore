@@ -1150,6 +1150,21 @@ async function csvImport(ctx) {
     )
     await A.unlockVault(s.port, s.shell)
 
+    // Keep a login field focused while the CSV is imported: the open suggestion
+    // list must refresh from main and include the CSV-imported username without
+    // a blur/refocus. Before import only the existing alice entry is offered.
+    const suggestTag = A.tag('csvsuggest')
+    await A.newTab(s.shell, 'https://localhost:8443/login?t=' + suggestTag)
+    const suggestTab = await A.connectTab(s.port, 't=' + suggestTag)
+    await A.focusByClick(suggestTab, '#user')
+    await s.tracker.wait('suggestions', { timeout: 9000 })
+    let csvSugg = await s.tracker.content()
+    assert.deepEqual(
+      csvSugg.rows.map((r) => String(r || '').trim()).sort(),
+      ['alice@example.test'],
+      'only existing entry before CSV import'
+    )
+
     // Apply again: default keeps existing conflicting entry, imports only new.
     const preview2 = await A.vaultCsvPreview(s.shell)
     assert.equal(preview2.picked, true, 'second preview: ' + JSON.stringify(preview2))
@@ -1160,6 +1175,32 @@ async function csvImport(ctx) {
     assert.equal(applied.backupCreated, true)
     assert.deepEqual(applied.counts, preview2.counts)
     H.assertNoNeedles(JSON.stringify(applied), needles, 'csv apply result')
+
+    await waitFor(
+      async () => {
+        const c = await s.tracker.content()
+        return Boolean(
+          c &&
+            c.mode === 'suggestions' &&
+            c.rows.some((r) => String(r || '').trim() === 'bob@example.test')
+        )
+      },
+      { label: 'CSV-imported entry appears in open suggestions', timeout: 9000, interval: 120 }
+    )
+    csvSugg = await s.tracker.content()
+    assert.deepEqual(
+      csvSugg.rows.map((r) => String(r || '').trim()).sort(),
+      ['alice@example.test', 'bob@example.test']
+    )
+    assert.equal(csvSugg.selectedIndex, 0, 'refreshed suggestions start at the first row')
+    H.assertNoNeedles(JSON.stringify(csvSugg), needles, 'refreshed suggestions overlay')
+    H.assertNoNeedles(
+      await suggestTab.eval('document.documentElement.outerHTML'),
+      needles,
+      'tab DOM after CSV suggestion refresh'
+    )
+    await A.clickSelector(suggestTab, 'h1')
+    await s.tracker.waitGone({ timeout: 5000 })
 
     // Cleanup discovery exposes only the opaque import token and base file name,
     // never the picked path, so the delete control can survive a sheet reopen.

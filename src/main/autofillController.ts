@@ -33,7 +33,8 @@ import {
   type VaultFieldKind,
   type VaultFieldRect,
   type VaultOverlayState,
-  type VaultPageFillMessage
+  type VaultPageFillMessage,
+  type VaultPageSuggestState
 } from '../shared/vaultAutofill.ts'
 import { MAX_PASSWORD_FIELD_CHARS, MAX_USERNAME_CHARS } from './vault/limits.ts'
 
@@ -56,6 +57,8 @@ export interface AutofillTabSnapshot {
 export interface AutofillEnginePort {
   getTabState(tabId: string): AutofillTabSnapshot | null
   sendFill(tabId: string, message: VaultPageFillMessage): boolean
+  /** Tell a tab's preload whether the suggestion list is open (no secrets). */
+  sendSuggestionState?(tabId: string, state: VaultPageSuggestState): boolean
 }
 
 export interface AutofillOriginMatch {
@@ -138,6 +141,7 @@ interface SuggestionSession {
   kind: VaultFieldKind
   viewportRect: VaultFieldRect | null
   keys: SuggestionKey[]
+  selectedIndex: number
   guardUntil: number
 }
 
@@ -217,7 +221,14 @@ interface OverlayView {
   state:
     | { mode: 'prompt'; promptId: string; kind: 'save' | 'update'; origin: string; host: string; username: string }
     | { mode: 'notice'; text: string; origin?: string; host?: string; durationMs: number }
-    | { mode: 'suggestions'; sessionId: string; origin: string; host: string; items: Array<{ key: string; username: string }> }
+    | {
+        mode: 'suggestions'
+        sessionId: string
+        origin: string
+        host: string
+        items: Array<{ key: string; username: string }>
+        selectedIndex: number
+      }
     | { mode: 'locked'; sessionId: string; origin: string; host: string }
 }
 
@@ -305,6 +316,7 @@ export function createAutofillController(
   let overlayShown = false
   let currentDisplaySig: string | null = null
   let overlayGuardUntil = 0
+  let pageSuggestOpenTab: string | null = null
   let windowBlurred = false
   let windowMinimized = false
   let destroyed = false
@@ -494,7 +506,11 @@ export function createAutofillController(
                   items: current.keys.map((item) => ({
                     key: item.key,
                     username: item.username
-                  }))
+                  })),
+                  selectedIndex: Math.max(
+                    0,
+                    Math.min(current.selectedIndex, current.keys.length - 1)
+                  )
                 }
               : {
                   mode: 'locked',
@@ -525,8 +541,29 @@ export function createAutofillController(
     return null
   }
 
+  const syncPageSuggestState = (targetTabId: string | null): void => {
+    const previous = pageSuggestOpenTab
+    if (previous === targetTabId) return
+    if (previous !== null) {
+      try {
+        engine.sendSuggestionState?.(previous, { open: false })
+      } catch {
+        // page state hints never affect controller state
+      }
+    }
+    if (targetTabId !== null) {
+      try {
+        engine.sendSuggestionState?.(targetTabId, { open: true })
+      } catch {
+        // page state hints never affect controller state
+      }
+    }
+    pageSuggestOpenTab = targetTabId
+  }
+
   const hideOverlay = (): void => {
     currentDisplaySig = null
+    syncPageSuggestState(null)
     if (!overlayShown) return
     overlayShown = false
     overlayRevision += 1
@@ -540,6 +577,11 @@ export function createAutofillController(
   const refreshOverlay = (): void => {
     if (destroyed) return
     const view = buildOverlayView()
+    const openTab =
+      view && view.source === 'session' && view.state.mode === 'suggestions' && session
+        ? session.tabId
+        : null
+    syncPageSuggestState(openTab)
     if (!view) {
       hideOverlay()
       return
@@ -610,6 +652,7 @@ export function createAutofillController(
           kind: field.kind,
           viewportRect: field.viewportRect ? { ...field.viewportRect } : null,
           keys: [],
+          selectedIndex: 0,
           guardUntil: 0
         }
         refreshOverlay()
@@ -645,6 +688,7 @@ export function createAutofillController(
         kind: field.kind,
         viewportRect: field.viewportRect ? { ...field.viewportRect } : null,
         keys,
+        selectedIndex: 0,
         guardUntil: 0
       }
       refreshOverlay()
@@ -855,6 +899,7 @@ export function createAutofillController(
       kind: pending.kind,
       viewportRect: field?.viewportRect ? { ...field.viewportRect } : pending.viewportRect ? { ...pending.viewportRect } : null,
       keys,
+      selectedIndex: 0,
       guardUntil: 0
     }
     refreshOverlay()
@@ -1080,6 +1125,109 @@ export function createAutofillController(
     }
   }
 
+  // --- keyboard suggestion intents (trusted page key events) ----------------
+
+  const keyboardSessionValid = (current: SuggestionSession): boolean => {
+    const field = focusedField
+    if (!field || field.suppressUntilBlur) return false
+    if (
+      field.tabId !== current.tabId ||
+      field.webContentsId !== current.webContentsId ||
+      field.origin !== current.origin ||
+      field.fieldToken !== current.fieldToken ||
+      field.kind !== current.kind
+    ) {
+      return false
+    }
+    return !vault.isLocked() && sessionTabValid(current)
+  }
+
+  const suggestionsVisible = (): boolean => {
+    const view = buildOverlayView()
+    return Boolean(
+      view && view.source === 'session' && view.state.mode === 'suggestions'
+    )
+  }
+
+  const handleFieldMove = (
+    tabId: string,
+    webContentsId: number,
+    origin: string,
+    kind: VaultFieldKind,
+    fieldToken: string,
+    delta: -1 | 1
+  ): void => {
+    const current = session
+    if (!current || current.mode !== 'suggestions') return
+    if (
+      current.tabId !== tabId ||
+      current.webContentsId !== webContentsId ||
+      current.origin !== origin ||
+      current.kind !== kind ||
+      current.fieldToken !== fieldToken
+    ) {
+      return
+    }
+    if (!keyboardSessionValid(current)) {
+      if (vault.isLocked()) {
+        endSession()
+        refreshOverlay()
+      }
+      return
+    }
+    if (!suggestionsVisible()) return
+    const count = current.keys.length
+    if (count === 0) return
+    const next = ((current.selectedIndex + delta) % count + count) % count
+    if (next === current.selectedIndex) return
+    current.selectedIndex = next
+    refreshOverlay()
+  }
+
+  const handleFieldAccept = (
+    tabId: string,
+    webContentsId: number,
+    origin: string,
+    kind: VaultFieldKind,
+    fieldToken: string
+  ): void => {
+    const current = session
+    if (!current || current.mode !== 'suggestions') return
+    if (
+      current.tabId !== tabId ||
+      current.webContentsId !== webContentsId ||
+      current.origin !== origin ||
+      current.kind !== kind ||
+      current.fieldToken !== fieldToken
+    ) {
+      return
+    }
+    if (!keyboardSessionValid(current)) {
+      if (vault.isLocked()) {
+        endSession()
+        refreshOverlay()
+      }
+      return
+    }
+    if (!suggestionsVisible()) return
+    // Keyboard accept is page-originated: an untrusted page can script focus
+    // and intercept a quick Enter, so it must respect the same 500 ms guard
+    // as overlay clicks. Only a deliberate choice after the guard fills.
+    if (now() < overlayGuardUntil || now() < current.guardUntil) return
+    if (current.keys.length === 0) return
+    const index = Math.max(0, Math.min(current.selectedIndex, current.keys.length - 1))
+    const match = current.keys[index]
+    if (!match) return
+    const field = focusedField
+    if (!field) return
+    const fillId = newToken()
+    const { tabId: targetTab, webContentsId: targetWc, origin: targetOrigin, fieldToken: targetField } = current
+    field.suppressUntilBlur = true
+    endSession()
+    refreshOverlay()
+    void performFill(match.entryId, targetTab, targetWc, targetOrigin, targetField, fillId)
+  }
+
   // --- navigation / tab lifecycle ------------------------------------------
 
   const onFullNavigationBegin = (tabId: string): void => {
@@ -1129,6 +1277,25 @@ export function createAutofillController(
           return
         case 'dismiss':
           handleFieldDismiss(tabId, webContentsId, message.fieldToken)
+          return
+        case 'move':
+          handleFieldMove(
+            tabId,
+            webContentsId,
+            origin,
+            message.kind,
+            message.fieldToken,
+            message.delta
+          )
+          return
+        case 'accept':
+          handleFieldAccept(
+            tabId,
+            webContentsId,
+            origin,
+            message.kind,
+            message.fieldToken
+          )
           return
       }
     },
@@ -1534,6 +1701,16 @@ export function createAutofillController(
       // A vault change (save/update/import/delete) invalidates an open
       // suggestion list so stale usernames are not shown. Prompts stay.
       if (session) endSession()
+      if (activePrompt) {
+        refreshOverlay()
+        return
+      }
+      const field = focusedField
+      if (field && !field.suppressUntilBlur && currentFieldTabState(field)) {
+        focusSeq += 1
+        const seq = focusSeq
+        void resolveFieldSession(field, seq)
+      }
       refreshOverlay()
     },
 
