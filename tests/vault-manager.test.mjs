@@ -2422,3 +2422,97 @@ test('vault modules stay Electron-free, network-free and silent (except the adap
   assert.doesNotMatch(shellBridge, /vault:reveal/)
 })
 
+test('save, remove and commitCapture abort before the atomic write when the vault locks mid-flight', withTempDir(async (dir) => {
+  let gate = null
+  let entered = null
+  let hold = false
+  const hooks = makeHookedFs({
+    before: async (name, args) => {
+      if (
+        name === 'readFileBounded' &&
+        hold &&
+        String(args[0]).endsWith('vault.json') &&
+        existsSync(vaultPaths(dir).primaryTmp)
+      ) {
+        hold = false
+        entered.resolve()
+        await gate.promise
+      }
+    }
+  })
+  const setup = makeSetup(dir, { fs: hooks.fs, autoLockMs: 60000 })
+  const { manager } = setup
+  await createUnlocked(setup)
+  await addEntry(manager)
+  const primaryBefore = readFileSync(vaultPaths(dir).primary)
+
+  // save()
+  gate = deferred()
+  entered = deferred()
+  hold = true
+  const saving = manager.save({
+    title: 'Beta Mail',
+    url: 'https://beta.example.test/',
+    username: 'bob',
+    password: PASSWORD_B
+  })
+  await entered.promise
+  await manager.lock('manual')
+  gate.resolve()
+  assert.deepEqual(await saving, { ok: false, error: 'locked' })
+  assert.deepEqual(
+    readFileSync(vaultPaths(dir).primary),
+    primaryBefore,
+    'a save that locks mid-write must not replace the primary'
+  )
+  assert.equal(existsSync(vaultPaths(dir).primaryTmp), false, 'locked save must remove its temp file')
+
+  await manager.unlock(OLD_PASSWORD)
+
+  // remove()
+  const list = await manager.list()
+  assert.equal(list.ok, true)
+  const id = list.entries[0].id
+  gate = deferred()
+  entered = deferred()
+  hold = true
+  const removing = manager.remove(id)
+  await entered.promise
+  await manager.lock('manual')
+  gate.resolve()
+  assert.deepEqual(await removing, { ok: false, error: 'locked' })
+  assert.deepEqual(
+    readFileSync(vaultPaths(dir).primary),
+    primaryBefore,
+    'a delete that locks mid-write must not replace the primary'
+  )
+  assert.equal(existsSync(vaultPaths(dir).primaryTmp), false, 'locked remove must remove its temp file')
+
+  await manager.unlock(OLD_PASSWORD)
+
+  // commitCapture()
+  gate = deferred()
+  entered = deferred()
+  hold = true
+  const committing = manager.commitCapture(
+    'https://gamma.example.test',
+    'carol',
+    Buffer.from('FAKE-CAPTURE-PW')
+  )
+  await entered.promise
+  await manager.lock('manual')
+  gate.resolve()
+  assert.deepEqual(await committing, { ok: false, error: 'locked' })
+  assert.deepEqual(
+    readFileSync(vaultPaths(dir).primary),
+    primaryBefore,
+    'a capture commit that locks mid-write must not replace the primary'
+  )
+  assert.equal(existsSync(vaultPaths(dir).primaryTmp), false, 'locked capture must remove its temp file')
+
+  assert.deepEqual(await manager.unlock(OLD_PASSWORD), { ok: true })
+  const finalList = await manager.list()
+  assert.equal(finalList.ok, true)
+  assert.deepEqual(finalList.entries.map((entry) => entry.username), ['alice'])
+}))
+

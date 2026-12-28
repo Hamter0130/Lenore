@@ -1062,7 +1062,10 @@ export class VaultManager {
           kdf: state.kdf,
           payload: prepared.payload,
           fs: this.fs,
-          now: this.nowDate()
+          now: this.nowDate(),
+          // Stop before the atomic replace if the vault locks mid-capture.
+          isCancelled: () =>
+            generation !== this.lockGeneration || this.unlocked !== state
         })
       } catch (error) {
         if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
@@ -1118,7 +1121,10 @@ export class VaultManager {
           kdf: state.kdf,
           payload: prepared.payload,
           fs: this.fs,
-          now: this.nowDate()
+          now: this.nowDate(),
+          // Stop before the atomic replace if the vault locks mid-save.
+          isCancelled: () =>
+            generation !== this.lockGeneration || this.unlocked !== state
         })
       } catch (error) {
         if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
@@ -1159,7 +1165,10 @@ export class VaultManager {
           kdf: state.kdf,
           payload: nextPayload,
           fs: this.fs,
-          now: this.nowDate()
+          now: this.nowDate(),
+          // Stop before the atomic replace if the vault locks mid-delete.
+          isCancelled: () =>
+            generation !== this.lockGeneration || this.unlocked !== state
         })
       } catch (error) {
         if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
