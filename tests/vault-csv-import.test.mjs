@@ -47,7 +47,7 @@ test('parser accepts Chrome/Edge, Firefox and Bitwarden exports with quotes, BOM
   const chrome = '\uFEFF' + [
     'name,url,username,password,note',
     '"Bänk, Login",https://bank.example.test/login,älice,"p,a""ss",note one',
-    '"Line\nBreak",https://lines.example.test/sign-in,bob,secret-two,',
+    'Line Break,https://lines.example.test/sign-in,bob,secret-two,"line one\nline two\r\nline\tthree"',
     'Insecure,http://plain.example.test/,carol,secret-three,',
     'NoPass,https://nopass.example.test/,dave,,',
     'Short,https://short.example.test/,eve'
@@ -65,8 +65,9 @@ test('parser accepts Chrome/Edge, Firefox and Bitwarden exports with quotes, BOM
     password: 'p,a"ss',
     notes: 'note one'
   })
-  assert.equal(res.rows[1].title, 'Line\nBreak')
+  assert.equal(res.rows[1].title, 'Line Break')
   assert.equal(res.rows[1].origin, 'https://lines.example.test')
+  assert.equal(res.rows[1].notes, 'line one\nline two\r\nline\tthree')
 
   const firefox = [
     'url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged',
@@ -94,6 +95,32 @@ test('parser accepts Chrome/Edge, Firefox and Bitwarden exports with quotes, BOM
   assert.equal(bw.rows[0].url, 'https://good.example.test/login')
   assert.equal(bw.rows[0].notes, 'multi\nline')
   assert.equal(bw.rows[0].password, 'bw-pw')
+})
+
+test('parser rejects NUL and control characters in rows while allowing line breaks and tabs in notes', () => {
+  const header = 'name,url,username,password,note\n'
+  const rows = [
+    'Good,https://good.example.test/login,user,pass,"line one\nline two\r\nline\tthree"',
+    'NulTitle\u0000,https://nul-title.example.test/,u,p,',
+    'NulUrl,https://nul-url.example.test/\u0000,u,p,',
+    'NulUser,https://nul-user.example.test/,u\u0000x,p,',
+    'NulPass,https://nul-pass.example.test/,u,p\u0000,',
+    'NulNote,https://nul-note.example.test/,u,p,"note\u0000"',
+    'EscTitle,https://esc-title.example.test/,u,p,"note \u001b[31m"',
+    'BelTitle,https://bel-title.example.test/,u,p,"note \u0007"',
+    'DelNote,https://del-note.example.test/,u,p,"note\u007f"',
+    'C1Note,https://c1-note.example.test/,u,p,"note\u0085"',
+    'TabTitle\t,https://tab-title.example.test/,u,p,',
+    '"Line\nTitle",https://line-title.example.test/,u,p,',
+    'TabUser,https://tab-user.example.test/,u\tx,p,',
+    'LinePass,https://line-pass.example.test/,u,"p\nq",'
+  ].join('\n')
+  const res = parse(header + rows)
+  assert.equal(res.ok, true)
+  assert.equal(res.rows.length, 1)
+  assert.equal(res.skippedCount, 13)
+  assert.equal(res.rows[0].title, 'Good')
+  assert.equal(res.rows[0].notes, 'line one\nline two\r\nline\tthree')
 })
 
 test('parser stops on unrecognized/duplicate/missing columns and malformed CSV', () => {

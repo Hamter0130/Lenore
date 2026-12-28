@@ -217,6 +217,22 @@ function deriveTitle(hostname: string): string {
   return hostname.length > 0 ? hostname : 'Imported login'
 }
 
+/**
+ * Reject NUL, C0/C1 control characters and DEL. Notes may contain tabs and
+ * CR/LF line breaks; every other field must be a single clean line.
+ */
+function hasInvalidControl(value: string, allowNoteWhitespace: boolean): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20) {
+      if (allowNoteWhitespace && (code === 0x09 || code === 0x0a || code === 0x0d)) continue
+      return true
+    }
+    if (code === 0x7f || (code >= 0x80 && code <= 0x9f)) return true
+  }
+  return false
+}
+
 function validateRow(
   titleRaw: string,
   urlRaw: string,
@@ -224,6 +240,15 @@ function validateRow(
   password: string,
   notes: string
 ): CsvImportRow | null {
+  if (
+    hasInvalidControl(titleRaw, false) ||
+    hasInvalidControl(urlRaw, false) ||
+    hasInvalidControl(usernameRaw, false) ||
+    hasInvalidControl(password, false) ||
+    hasInvalidControl(notes, true)
+  ) {
+    return null
+  }
   const url = urlRaw.trim()
   if (url.length === 0 || countChars(url) > MAX_URL_CHARS) return null
   let parsed: URL
