@@ -23,6 +23,7 @@ import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../s
 import { normalizeWallpaperPalette, paletteFromTheme, parseCssColor } from '../shared/themeTokens'
 import { normalizeThemePickerFields, setPickerTuning } from '../shared/coloredPicker'
 import { normalizeWebsiteTheme } from './websiteTheme'
+import { normalizeDownloadHandler } from './downloadHandoff'
 import { normalizeMemoryBadgeThreshold } from '../shared/memoryFormat'
 import {
   GRAIN_INTENSITY_DEFAULT,
@@ -159,6 +160,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   downloadDirectory: '',
   askWhereToSave: false,
   downloadConcurrency: 6,
+  downloadHandler: 'lenore',
   ytDlpPath: '',
   ffmpegPath: '',
   developerMode: false,
@@ -894,6 +896,8 @@ class StoreManager {
               rawSettings.shieldSiteRules as Record<string, unknown> | undefined,
               partitionRenames
             ) as BrowserSettings['shieldSiteRules'],
+            // Download handler: only 'neat' opts into extension handoff.
+            downloadHandler: normalizeDownloadHandler(rawSettings.downloadHandler),
             // DNS: System DNS unless the user explicitly picked Secure DoH.
             dnsMode: normalizeDnsMode(rawSettings.dnsMode),
             dnsProvider: normalizeDnsProvider(rawSettings.dnsProvider),

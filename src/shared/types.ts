@@ -43,6 +43,12 @@ export type ThemeHarmony = 'analogous' | 'complementary' | 'triadic' | 'monochro
 export type WebsiteTheme = 'auto' | 'light' | 'dark'
 
 /**
+ * Who handles browser downloads: Lenore's built-in pipeline ('lenore') or an
+ * external download manager extension such as Neat Download Manager ('neat').
+ */
+export type DownloadHandler = 'lenore' | 'neat'
+
+/**
  * Glass surface mode (per-Space theme.glassStyle), used by the floating
  * sidebar:
  * - solid: opaque theme-matched fill, no blur
@@ -961,6 +967,13 @@ export interface BrowserSettings {
    * server supports HTTP Range requests (clamped to 1-8; default 6).
    */
   downloadConcurrency?: number
+  /**
+   * Browser download handler. 'neat' briefly pauses each http(s) download so
+   * a loaded extension with the "downloads" permission (e.g. Neat Download
+   * Manager) can claim it; anything unclaimed resumes in Lenore's own
+   * pipeline after a short timeout. Default 'lenore'.
+   */
+  downloadHandler?: DownloadHandler
   /**
    * Optional custom executable for yt-dlp / ffmpeg (Settings > Downloads).
    * Empty or unset means automatic: Lenore's managed copy in `<userData>/bin`

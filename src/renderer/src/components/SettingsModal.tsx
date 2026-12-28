@@ -75,6 +75,7 @@ import type {
   BrowserTab,
   DetectedStream,
   DownloadEntry,
+  DownloadHandler,
   EdgeToEdgeMode,
   ExternalMediaTools,
   HistoryEntry,
@@ -2396,6 +2397,19 @@ const DownloadsSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot })
                 ))}
               </select>
             </div>
+          </Row>
+          <Row
+            title="Download handler"
+            description="Neat hands http(s) downloads to an installed extension that can take them (such as Neat Download Manager). Anything unclaimed resumes in Lenore automatically; blob: and data: downloads always stay in Lenore."
+          >
+            <Segmented<DownloadHandler>
+              value={settings.downloadHandler === 'neat' ? 'neat' : 'lenore'}
+              onChange={(next) => window.lenore.updateSettings({ downloadHandler: next })}
+              options={[
+                { value: 'lenore', label: 'Lenore' },
+                { value: 'neat', label: 'Neat' }
+              ]}
+            />
           </Row>
         </Card>
       </div>

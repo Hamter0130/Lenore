@@ -54,6 +54,15 @@ const bridgeApi = {
     } catch {
       // ignore
     }
+  },
+  onDownloadEvent: (cb: (payload: AnyObj) => void): void => {
+    ipcRenderer.on('lenore:ext-download-event', (_event, payload: AnyObj) => {
+      try {
+        cb(payload && typeof payload === 'object' ? payload : {})
+      } catch {
+        // never throw from the shim
+      }
+    })
   }
 }
 
@@ -253,9 +262,58 @@ contextBridge.executeInMainWorld({
       invokeHost('downloads.show', { downloadId: downloadId }).catch(function () {});
     };
   }
-  ['onCreated', 'onChanged', 'onDeterminingFilename'].forEach(function (ev) {
-    if (!downloads[ev]) downloads[ev] = noopEvent();
-  });
+  // chrome.downloads events are host-dispatched (Electron 45 fires no native
+  // downloads events for browser downloads, verified by spike). The main
+  // process sends 'lenore:ext-download-event' to workers with the "downloads"
+  // permission while a download is paused by the Neat handoff; the
+  // onDeterminingFilename listener's suggest() claims it for that download.
+  var downloadListeners = { onCreated: [], onChanged: [], onDeterminingFilename: [] };
+  function downloadEvent(name) {
+    return {
+      addListener: function (fn) {
+        var list = downloadListeners[name];
+        if (typeof fn === 'function' && list.indexOf(fn) === -1) list.push(fn);
+      },
+      removeListener: function (fn) {
+        var list = downloadListeners[name];
+        var i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      },
+      hasListener: function (fn) { return downloadListeners[name].indexOf(fn) >= 0; },
+      hasListeners: function () { return downloadListeners[name].length > 0; }
+    };
+  }
+  downloads.onCreated = downloadEvent('onCreated');
+  downloads.onChanged = downloadEvent('onChanged');
+  downloads.onDeterminingFilename = downloadEvent('onDeterminingFilename');
+  try {
+    bridge.onDownloadEvent(function (payload) {
+      var type = payload && payload.type;
+      var listeners = downloadListeners[type];
+      if (!listeners || !listeners.length) return;
+      var item = payload.item || {};
+      if (type === 'onDeterminingFilename') {
+        var settled = false;
+        var suggest = function (download) {
+          if (settled) return;
+          settled = true;
+          download = download || {};
+          invokeHost('downloads.suggest', {
+            claimId: payload.claimId,
+            filename: typeof download.filename === 'string' ? download.filename : undefined,
+            conflictAction: typeof download.conflictAction === 'string' ? download.conflictAction : undefined
+          }).catch(function () {});
+        };
+        listeners.slice().forEach(function (fn) {
+          try { fn(item, suggest); } catch (e) { console.warn('[ext-api] downloads.onDeterminingFilename listener threw:', e); }
+        });
+      } else {
+        listeners.slice().forEach(function (fn) {
+          try { fn(item); } catch (e) { console.warn('[ext-api] downloads.' + type + ' listener threw:', e); }
+        });
+      }
+    });
+  } catch (e) {}
 
   /* action / browserAction onClicked dispatch ------------------------ */
   var clickedListeners = [];

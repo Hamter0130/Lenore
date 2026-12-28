@@ -134,7 +134,8 @@ test('downloads ops are denied without the "downloads" permission', () => {
     'downloads.search',
     'downloads.pause',
     'downloads.resume',
-    'downloads.show'
+    'downloads.show',
+    'downloads.suggest'
   ]) {
     const denied = authorizeExtensionOp({ op, extId: EXT_A, policy: noDownloads })
     assert.equal(denied.allowed, false, op)
