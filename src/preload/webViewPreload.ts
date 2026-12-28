@@ -6,6 +6,41 @@ import { shortcutActionFor, shortcutInputFromEvent } from '../shared/shortcuts'
 // (for the fingerprint guard below), where page-level relays must stay quiet.
 if (process.isMainFrame) {
 
+// First-paint acknowledgement for a new page view's temporary dark pre-paint
+// base. Chromium's paint timing entry fires right after the first rendered
+// frame (even while slow subresources are still loading); a double
+// requestAnimationFrame after load is the fallback when paint timing is
+// unavailable. Main ignores stale documents and leaves hidden views on the
+// dark base until they become visible and paint.
+{
+  let reported = false
+  const reportPainted = (): void => {
+    if (reported) return
+    reported = true
+    try {
+      ipcRenderer.send('lenore:webview-page-painted', { href: location.href })
+    } catch {
+      // preload may be torn down with its document
+    }
+  }
+  const scheduleFirstPaint = (): void => {
+    requestAnimationFrame(() => requestAnimationFrame(reportPainted))
+  }
+  try {
+    const paintObserver = new PerformanceObserver((list) => {
+      if (list.getEntries().some((entry) => entry.name === 'first-paint')) {
+        paintObserver.disconnect()
+        reportPainted()
+      }
+    })
+    paintObserver.observe({ type: 'paint', buffered: true })
+  } catch {
+    // Fall through to the load/rAF fallback.
+  }
+  if (document.readyState === 'complete') scheduleFirstPaint()
+  else window.addEventListener('load', scheduleFirstPaint, { once: true })
+}
+
 // Sandboxed preload for external web pages:
 // Exposes ZERO globals to window. Only relays Shift+Click (Peek) and browser shell shortcuts.
 window.addEventListener(

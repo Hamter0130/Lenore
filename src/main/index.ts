@@ -271,6 +271,10 @@ function bootstrapApp(): void {
       resolveDevRendererUrl(process.env['ELECTRON_RENDERER_URL'], app.isPackaged),
       join(__dirname, '../renderer/index.html')
     )
+    // Warm the active Space's session (uBlock Origin load) now, in parallel
+    // with the rest of window/vault startup. The fail-closed readiness gate is
+    // unchanged: external documents still wait for readyToFilter.
+    engine.warmActiveSpaceSession()
     // Local-only password manager: main owns the keys, decrypted vault state,
     // operation queue, rate limiting, auto-lock and clipboard policy. The
     // renderers only ever receive the shell/auth IPC surfaces.
@@ -912,6 +916,22 @@ function registerIpc(eng: BrowserEngine): void {
   })
   on('lenore:webview-shortcut', (_e, action: string) => {
     eng.runShortcutFromLegacyRelay(String(action || ''))
+  })
+  on('lenore:webview-page-painted', (event, payload) => {
+    // The page preload sends this only from the top document; reject subframe
+    // senders (they share the preload for the fingerprint guard).
+    try {
+      const frame = event.senderFrame
+      const main = event.sender.mainFrame
+      if (!frame || !main) return
+      const sameFrame =
+        frame === main ||
+        (frame.processId === main.processId && frame.routingId === main.routingId)
+      if (!sameFrame) return
+    } catch {
+      return
+    }
+    eng.handleWebviewPagePainted(event.sender, payload)
   })
 
   // Sidebar media controller (tab preload -> main -> shell/sidebar)

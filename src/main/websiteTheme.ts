@@ -37,3 +37,14 @@ export function websiteThemeCss(mode: WebsiteTheme): string {
 export function websiteViewBackground(mode: WebsiteTheme): string {
   return normalizeWebsiteTheme(mode) === 'dark' ? '#121212' : '#ffffff'
 }
+
+/**
+ * Temporary base for a brand-new page view before its first paint. A dark
+ * Lenore UI starts the view on the app's dark canvas so an Auto/Light site
+ * cannot flash white while loading; once the page paints, the view switches
+ * back to `websiteViewBackground` so pages that rely on the normal UA canvas
+ * still render with their usual (light) base. Light UI keeps the normal base.
+ */
+export function prepaintWebsiteViewBackground(isLightUi: boolean, mode: WebsiteTheme): string {
+  return isLightUi ? websiteViewBackground(mode) : '#121212'
+}

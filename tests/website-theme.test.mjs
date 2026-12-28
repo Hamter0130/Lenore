@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   normalizeWebsiteTheme,
+  prepaintWebsiteViewBackground,
   websiteThemeCss,
   websiteThemeToSource,
   websiteViewBackground
@@ -39,16 +40,34 @@ test('page view base background is Chromium white for Auto/Light and dark only f
   assert.equal(websiteViewBackground('bogus'), '#ffffff')
 })
 
-test('tab page views use the themed base background instead of a hard-coded dark fill', () => {
+test('pre-paint base is dark only for a dark UI and keeps the normal base for light UI', () => {
+  assert.equal(prepaintWebsiteViewBackground(false, 'auto'), '#121212')
+  assert.equal(prepaintWebsiteViewBackground(false, 'light'), '#121212')
+  assert.equal(prepaintWebsiteViewBackground(false, 'dark'), '#121212')
+  assert.equal(prepaintWebsiteViewBackground(true, 'auto'), '#ffffff')
+  assert.equal(prepaintWebsiteViewBackground(true, 'light'), '#ffffff')
+  assert.equal(prepaintWebsiteViewBackground(true, 'dark'), '#121212')
+})
+
+test('tab page views use the dark pre-paint base then restore the themed website background', () => {
   const engine = read('../src/main/browserEngine.ts')
-  assert.ok(!engine.includes("setBackgroundColor('#0f0f14')"), 'no hard-coded dark page base')
+  assert.ok(!engine.includes("setBackgroundColor('#0f0f14')"), 'no unrelated hard-coded dark page base')
   assert.ok(engine.includes("from './websiteTheme'") && engine.includes('websiteViewBackground'))
-  const create = engine.slice(engine.indexOf('private async createWebViewForTab'), engine.indexOf('view.setBackgroundColor('))
-  assert.ok(create.length > 0)
-  const createBg = engine.slice(engine.indexOf('private async createWebViewForTab'), engine.indexOf('private async createWebViewForTab') + 1600)
-  assert.match(createBg, /view\.setBackgroundColor\(\s*websiteViewBackground\(/)
-  const setTheme = engine.slice(engine.indexOf('setWebsiteTheme(mode: WebsiteTheme)'), engine.indexOf('setWebsiteTheme(mode: WebsiteTheme)') + 1800)
+  const createStart = engine.indexOf('private async createWebViewForTab')
+  assert.ok(createStart >= 0)
+  const createBg = engine.slice(createStart, createStart + 2200)
+  assert.match(createBg, /prepaintWebsiteViewBackground\(this\.isLightUiMode\(\), websiteTheme\)/)
+  assert.match(createBg, /view\.setBackgroundColor\(initialBackground\)/)
+  assert.match(createBg, /pendingViewBackgrounds\.add\(wc\.id\)/)
+  const paintStart = engine.indexOf('handleWebviewPagePainted(sender: WebContents')
+  assert.ok(paintStart >= 0)
+  const paintHandler = engine.slice(paintStart, paintStart + 1200)
+  assert.match(paintHandler, /pendingViewBackgrounds\.delete\(sender\.id\)/)
+  assert.match(paintHandler, /websiteViewBackground\(/)
+  assert.match(paintHandler, /entry\.view\.setBackgroundColor\(baseBackground\)/)
+  const setTheme = engine.slice(engine.indexOf('setWebsiteTheme(mode: WebsiteTheme)'), engine.indexOf('setWebsiteTheme(mode: WebsiteTheme)') + 1900)
   assert.match(setTheme, /const baseBackground = websiteViewBackground\(next\)/)
+  assert.match(setTheme, /!this\.pendingViewBackgrounds\.has\(viewWc\.id\)/)
   assert.match(setTheme, /entry\.view\.setBackgroundColor\(baseBackground\)/)
 })
 
