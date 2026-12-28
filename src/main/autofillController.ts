@@ -142,6 +142,7 @@ interface SuggestionSession {
   viewportRect: VaultFieldRect | null
   keys: SuggestionKey[]
   selectedIndex: number
+  explicitChoice: boolean
   guardUntil: number
 }
 
@@ -653,6 +654,7 @@ export function createAutofillController(
           viewportRect: field.viewportRect ? { ...field.viewportRect } : null,
           keys: [],
           selectedIndex: 0,
+          explicitChoice: false,
           guardUntil: 0
         }
         refreshOverlay()
@@ -689,6 +691,7 @@ export function createAutofillController(
         viewportRect: field.viewportRect ? { ...field.viewportRect } : null,
         keys,
         selectedIndex: 0,
+        explicitChoice: false,
         guardUntil: 0
       }
       refreshOverlay()
@@ -900,6 +903,7 @@ export function createAutofillController(
       viewportRect: field?.viewportRect ? { ...field.viewportRect } : pending.viewportRect ? { ...pending.viewportRect } : null,
       keys,
       selectedIndex: 0,
+      explicitChoice: false,
       guardUntil: 0
     }
     refreshOverlay()
@@ -1178,6 +1182,9 @@ export function createAutofillController(
     if (!suggestionsVisible()) return
     const count = current.keys.length
     if (count === 0) return
+    // Arrow navigation is an explicit choice, even when a single entry wraps
+    // back to itself, so a later Enter may accept it.
+    current.explicitChoice = true
     const next = ((current.selectedIndex + delta) % count + count) % count
     if (next === current.selectedIndex) return
     current.selectedIndex = next
@@ -1210,6 +1217,10 @@ export function createAutofillController(
       return
     }
     if (!suggestionsVisible()) return
+    // Enter only fills after the user explicitly moved through the list with
+    // the arrow keys; plain Enter with the auto-highlighted first row stays
+    // with the page (for example to submit a username-only step).
+    if (!current.explicitChoice) return
     // Keyboard accept is page-originated: an untrusted page can script focus
     // and intercept a quick Enter, so it must respect the same 500 ms guard
     // as overlay clicks. Only a deliberate choice after the guard fills.

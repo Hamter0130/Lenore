@@ -748,6 +748,7 @@ function vaultHintEligible(el: HTMLInputElement): 'username' | 'password' | null
 let vaultFocused: { el: HTMLInputElement; token: string; kind: 'username' | 'password' } | null = null
 let vaultSuggestionDismissed = false
 let vaultSuggestionsOpen = false
+let vaultSuggestionArmed = false
 let vaultLastTrustedInput = 0
 
 function vaultHasRecentActivation(): boolean {
@@ -806,6 +807,7 @@ function vaultReportFieldFocus(target: HTMLInputElement): void {
   const meta = vaultMetaFor(target)
   vaultFocused = { el: target, token: meta.fieldToken, kind }
   vaultSuggestionDismissed = false
+  vaultSuggestionArmed = false
   ipcRenderer.send('lenore-page:field', {
     action: 'focus',
     kind,
@@ -855,6 +857,7 @@ window.addEventListener(
     const { token, kind } = vaultFocused
     vaultFocused = null
     vaultSuggestionDismissed = false
+    vaultSuggestionArmed = false
     ipcRenderer.send('lenore-page:field', { action: 'blur', kind, fieldToken: token })
   },
   true
@@ -880,6 +883,7 @@ window.addEventListener(
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
       event.stopImmediatePropagation()
+      vaultSuggestionArmed = true
       ipcRenderer.send('lenore-page:field', {
         action: 'move',
         kind: vaultFocused.kind,
@@ -888,6 +892,9 @@ window.addEventListener(
       })
       return
     }
+    // Plain Enter without arrow navigation must reach the page so a form can
+    // submit normally; only an explicitly highlighted entry consumes Enter.
+    if (!vaultSuggestionArmed) return
     if (
       event.key === 'Enter' &&
       !event.shiftKey &&
@@ -1283,6 +1290,7 @@ ipcRenderer.on('lenore:page-suggest-state', (_event, payload: unknown) => {
   const data = payload as Record<string, unknown>
   if (typeof data.open !== 'boolean') return
   vaultSuggestionsOpen = data.open
+  if (!data.open) vaultSuggestionArmed = false
 })
 
 ipcRenderer.on('lenore:page-fill', (_event, payload: unknown) => {

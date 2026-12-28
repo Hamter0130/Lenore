@@ -1225,6 +1225,37 @@ test('controller keyboard selection moves/wraps with arrows and Enter respects t
   assert.ok(h.vault.matchesCalls.length > 1)
 })
 
+test('controller does not fill from Enter until the user has navigated the suggestion list', async () => {
+  const h = makeHarness()
+  h.vault.matches = [
+    { entryId: 'entry-1', username: 'alice' },
+    { entryId: 'entry-2', username: 'bob@example.com' }
+  ]
+  await h.focus()
+  h.passGuard()
+  assert.equal(h.state().mode, 'suggestions')
+  assert.equal(h.state().selectedIndex, 0)
+
+  // After the 500 ms guard, a plain Enter with no ArrowUp/ArrowDown must not
+  // accept the auto-highlighted first row.
+  await h.accept()
+  assert.equal(h.engine.fills.length, 0, 'unselected Enter must not fill')
+  assert.equal(h.overlay.visible, true, 'suggestions stay open after unarmed Enter')
+  assert.equal(h.state().selectedIndex, 0)
+
+  // Keyboard navigation is an explicit choice; moving the highlight re-arms
+  // the guard, and only a later Enter fills the chosen row.
+  await h.move(1)
+  assert.equal(h.state().selectedIndex, 1)
+  await h.accept()
+  assert.equal(h.engine.fills.length, 0, 'accept during the re-armed guard must not fill')
+  h.passGuard()
+  await h.accept()
+  await flush()
+  assert.equal(h.engine.fills.length, 1)
+  assert.equal(h.engine.fills[0].username, 'bob@example.com')
+})
+
 test('controller rejects keyboard intents for wrong origin, wrong tab, locked vault or dismissed/unfocused fields', async () => {
   const h = makeHarness()
   h.vault.matches = [
