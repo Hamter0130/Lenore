@@ -22,6 +22,7 @@ import type {
   MediaToolsState
 } from '../../../shared/types'
 import { youtubeVideoPage } from '../../../shared/media'
+import { handedOffEngineLabel, handedOffLabel } from '../../../shared/downloads'
 import { themeWithWallpaper } from '../../../shared/themes'
 import { getThemeAccent } from '../themeAccent'
 import { useDownloadsCollection } from '../useDownloadsCollection'
@@ -75,6 +76,8 @@ function downloadPct(entry: DownloadEntry): number {
 }
 
 function statusLabel(entry: DownloadEntry): string {
+  const handedOff = handedOffLabel(entry)
+  if (handedOff) return handedOff
   if (entry.state === 'completed') return 'Completed'
   if (entry.state === 'cancelled') return 'Cancelled'
   if (entry.state === 'interrupted') return 'Failed'
@@ -83,6 +86,8 @@ function statusLabel(entry: DownloadEntry): string {
 }
 
 function engineLabel(entry: DownloadEntry): string {
+  const handedOff = handedOffEngineLabel(entry)
+  if (handedOff) return handedOff
   if (entry.engine === 'segmented') {
     const total = entry.segments && entry.segments > 0 ? entry.segments : 1
     const active =
@@ -521,9 +526,12 @@ export const DownloadsPopover: React.FC = () => {
                 const canResume = d.state === 'paused' && !isExternal
                 const canRetry = d.state === 'interrupted'
                 const completed = d.state === 'completed'
+                const handedOff = d.state === 'handed-off'
                 const showBar = d.state === 'progressing' || d.state === 'paused'
                 const metaParts: string[] = [statusLabel(d)]
-                if (d.state === 'progressing' && d.totalBytes > 0) {
+                if (handedOff) {
+                  // External manager owns the transfer; byte counts are not meaningful here.
+                } else if (d.state === 'progressing' && d.totalBytes > 0) {
                   metaParts.push(`${formatBytes(d.receivedBytes)} of ${formatBytes(d.totalBytes)}`)
                 } else if (d.state === 'progressing' || d.state === 'paused') {
                   metaParts.push(formatBytes(d.receivedBytes))
@@ -566,6 +574,7 @@ export const DownloadsPopover: React.FC = () => {
                     data-download-row={d.id}
                     data-download-state={d.state}
                     data-download-engine={d.engine || 'browser'}
+                    data-download-handed-off={handedOff ? (d.handedOffTo || 'external') : undefined}
                     className="rounded-xl px-2 py-2 hover:bg-white/[0.04] transition-colors duration-150 motion-reduce:transition-none"
                   >
                     <div className="flex items-start gap-2.5">
@@ -579,7 +588,9 @@ export const DownloadsPopover: React.FC = () => {
                                 ? 'bg-amber-500/15 border-amber-400/25 text-amber-300'
                                 : d.state === 'interrupted'
                                   ? 'bg-rose-500/15 border-rose-400/25 text-rose-300'
-                                  : 'bg-white/5 border-white/10 text-zinc-400'
+                                  : handedOff
+                                    ? 'bg-amber-500/15 border-amber-400/25 text-amber-300'
+                                    : 'bg-white/5 border-white/10 text-zinc-400'
                         }`}
                       >
                         {d.state === 'progressing' ? (
@@ -605,6 +616,22 @@ export const DownloadsPopover: React.FC = () => {
                         >
                           {engineLabel(d)}
                         </div>
+                        {handedOff && (
+                          <div className="mt-1.5">
+                            <button
+                              type="button"
+                              data-download-action="download-in-lenore"
+                              data-download-id={d.id}
+                              onClick={() =>
+                                void run(() => window.lenore.downloadInLenoreInstead(d.id))
+                              }
+                              title="Download this file in Lenore instead of the external download manager"
+                              className="px-2 py-1 rounded-md text-[10.5px] font-medium bg-white/[0.06] text-amber-200 hover:bg-amber-500/15 hover:text-amber-100 border border-amber-400/20 transition-colors duration-150 motion-reduce:transition-none"
+                            >
+                              Download in Lenore instead
+                            </button>
+                          </div>
+                        )}
                         {d.state === 'interrupted' && d.error && (
                           <div
                             data-download-error={d.id}

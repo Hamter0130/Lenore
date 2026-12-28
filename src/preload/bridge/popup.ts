@@ -109,6 +109,11 @@ export const popupBridge = {
     ipcRenderer.invoke('lenore:shields-reset-rule', tabId || undefined),
   resumeDownload: (id: string): Promise<void> => ipcRenderer.invoke('lenore:download-resume', id),
   retryDownload: (id: string): Promise<void> => ipcRenderer.invoke('lenore:download-retry', id),
+  downloadInLenoreInstead: (id: string): Promise<void> =>
+    ipcRenderer.invoke('lenore:download-in-lenore', id),
+  /** Enable/disable an extension from the Extensions popover. */
+  setExtensionEnabled: (id: string, enabled: boolean): Promise<InstalledExtension[]> =>
+    ipcRenderer.invoke('lenore:extensions-set-enabled', { id, enabled }),
   /** Per-Space pinned extension list (top bar + sidebar shortcuts). */
   setPinnedExtensions: (spaceId: string, ids: string[]): Promise<void> =>
     ipcRenderer.invoke('lenore:extensions-set-pinned', { spaceId, ids }),

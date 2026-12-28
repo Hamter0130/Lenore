@@ -15,6 +15,7 @@ import {
   normalizeActionColor,
   normalizeActionTitle
 } from '../shared/extensionAction'
+import { permissionPolicyFromManifest } from '../shared/extensionBridgePolicy'
 import type {
   ExtensionActionInfo,
   ExtensionActionState,
@@ -29,6 +30,17 @@ const EXTENSION_ID_RE = /^[a-p]{32}$/
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+}
+
+/** True only when the manifest grants the "downloads" permission. */
+function downloadsPermissionProp(manifest: unknown): boolean | undefined {
+  try {
+    return permissionPolicyFromManifest(manifest).permissions.includes('downloads')
+      ? true
+      : undefined
+  } catch {
+    return undefined
+  }
 }
 
 function friendlyError(err: unknown): string {
@@ -454,6 +466,7 @@ class ExtensionManager {
         iconUrl: this.readIconDataUrl(extPath, this.resolveIconPath(manifest)),
         actionKind: actionKindOf(manifest),
         limitedApis: limitedApisProp(manifest),
+        downloadsPermission: downloadsPermissionProp(manifest),
         loadError: this.loadErrorForInstalled(idEntry.name)
       })
     }
@@ -468,6 +481,7 @@ class ExtensionManager {
       let optionsPath = rec.optionsPath
       let unpackedActionKind: InstalledExtension['actionKind']
       let unpackedLimitedApis: InstalledExtension['limitedApis']
+      let unpackedDownloadsPermission: InstalledExtension['downloadsPermission']
       try {
         const diskManifest = asRecord(
           JSON.parse(readFileSync(join(rec.path, 'manifest.json'), 'utf-8'))
@@ -478,6 +492,7 @@ class ExtensionManager {
         optionsPath = this.resolveManifestPath(diskOptionsUi.page || diskManifest.options_page)
         unpackedActionKind = actionKindOf(diskManifest)
         unpackedLimitedApis = limitedApisProp(diskManifest)
+        unpackedDownloadsPermission = downloadsPermissionProp(diskManifest)
       } catch {
         // Folder missing or manifest unreadable: keep the stored paths.
       }
@@ -494,6 +509,7 @@ class ExtensionManager {
         iconUrl: this.readIconFromFolder(rec.path),
         actionKind: unpackedActionKind,
         limitedApis: unpackedLimitedApis,
+        downloadsPermission: unpackedDownloadsPermission,
         loadError: this.loadErrorForInstalled(rec.id)
       })
     }
@@ -513,10 +529,24 @@ class ExtensionManager {
    */
   listForPartition(partition: string | null | undefined): InstalledExtension[] {
     const list = this.list()
-    if (!partition || this.actionStates.size === 0) return list
+    if (!partition) return list
+    const loadedIds = new Set<string>()
+    try {
+      const live = session.fromPartition(partition).extensions?.getAllExtensions?.() || []
+      for (const ext of live) {
+        if (ext && typeof ext.id === 'string') loadedIds.add(ext.id)
+      }
+    } catch {
+      // session without extensions support: treat everything as not loaded
+    }
     return list.map((ext) => {
       const actionState = this.getActionState(partition, ext.id)
-      return actionState ? { ...ext, actionState } : ext
+      const loadedInSession = loadedIds.has(ext.id)
+      return {
+        ...ext,
+        loadedInSession,
+        ...(actionState ? { actionState } : {})
+      }
     })
   }
 
@@ -577,8 +607,7 @@ class ExtensionManager {
 
     // What clicking the icon does, in order: open default_popup; otherwise
     // dispatch chrome.action.onClicked into the extension's own worker (an
-    // action with no popup is a click-handler action, such as
-    // NeatDownloadManager's download-catcher toggle); if no handler acks, fall
+    // action with no popup is a click-handler action); if no handler acks, fall
     // back to the declared options page. A loaded no-popup action is therefore
     // perfectly runnable: issue is only set when nothing can run here
     // (turned off, not loaded, or no toolbar action declared at all).
@@ -623,6 +652,7 @@ class ExtensionManager {
       actionKind,
       actionTitle,
       limitedApis: limitedApisProp(manifestSource),
+      downloadsPermission: downloadsPermissionProp(manifestSource),
       issue,
       ephemeral: ephemeral || undefined,
       loadError: this.getLoadError(partition, id),
@@ -964,7 +994,8 @@ class ExtensionManager {
       enabled: true,
       unpacked: true,
       actionKind: actionKindOf(loadedManifest),
-      limitedApis: limitedApisProp(loadedManifest)
+      limitedApis: limitedApisProp(loadedManifest),
+      downloadsPermission: downloadsPermissionProp(loadedManifest)
     }
   }
 

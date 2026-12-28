@@ -265,7 +265,7 @@ contextBridge.executeInMainWorld({
   // chrome.downloads events are host-dispatched (Electron 45 fires no native
   // downloads events for browser downloads, verified by spike). The main
   // process sends 'lenore:ext-download-event' to workers with the "downloads"
-  // permission while a download is paused by the Neat handoff; the
+  // permission while a download is paused for extension handoff; the
   // onDeterminingFilename listener's suggest() claims it for that download.
   var downloadListeners = { onCreated: [], onChanged: [], onDeterminingFilename: [] };
   function downloadEvent(name) {

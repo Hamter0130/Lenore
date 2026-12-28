@@ -43,12 +43,6 @@ export type ThemeHarmony = 'analogous' | 'complementary' | 'triadic' | 'monochro
 export type WebsiteTheme = 'auto' | 'light' | 'dark'
 
 /**
- * Who handles browser downloads: Lenore's built-in pipeline ('lenore') or an
- * external download manager extension such as Neat Download Manager ('neat').
- */
-export type DownloadHandler = 'lenore' | 'neat'
-
-/**
  * Glass surface mode (per-Space theme.glassStyle), used by the floating
  * sidebar:
  * - solid: opaque theme-matched fill, no blur
@@ -420,7 +414,13 @@ export interface Bookmark {
   createdAt: number
 }
 
-export type DownloadState = 'progressing' | 'paused' | 'completed' | 'cancelled' | 'interrupted'
+export type DownloadState =
+  | 'progressing'
+  | 'paused'
+  | 'completed'
+  | 'cancelled'
+  | 'interrupted'
+  | 'handed-off'
 
 /**
  * Which path handled a download:
@@ -456,6 +456,12 @@ export interface DownloadEntry {
   ytDlpVersion?: string
   /** Format selector of the last yt-dlp attempt that failed (e.g. `-f b`). */
   failedFormat?: string
+  /**
+   * Extension download manager that claimed this download (display name).
+   * Present only when state is 'handed-off'; the entry is a persistent
+   * placeholder and is never removed automatically.
+   */
+  handedOffTo?: string
 }
 
 /** A media stream the sniffer saw a Space's session request (no DRM handling). */
@@ -968,13 +974,6 @@ export interface BrowserSettings {
    */
   downloadConcurrency?: number
   /**
-   * Browser download handler. 'neat' briefly pauses each http(s) download so
-   * a loaded extension with the "downloads" permission (e.g. Neat Download
-   * Manager) can claim it; anything unclaimed resumes in Lenore's own
-   * pipeline after a short timeout. Default 'lenore'.
-   */
-  downloadHandler?: DownloadHandler
-  /**
    * Optional custom executable for yt-dlp / ffmpeg (Settings > Downloads).
    * Empty or unset means automatic: Lenore's managed copy in `<userData>/bin`
    * first, then the system PATH.
@@ -1159,6 +1158,10 @@ export interface InstalledExtension {
   iconUrl?: string
   /** Which manifest action key exists ('none' = no toolbar action at all) */
   actionKind?: 'action' | 'browser_action' | 'none'
+  /** True when the manifest grants the "downloads" permission (can catch downloads). */
+  downloadsPermission?: boolean
+  /** True when this extension is loaded in the active Space's session. */
+  loadedInSession?: boolean
   /**
    * Declared permissions whose chrome.* API Lenore only stubs or does not
    * wire (see LIMITED_EXTENSION_APIS). Omitted when there are none.
@@ -1215,6 +1218,8 @@ export interface ExtensionActionInfo {
   actionKind: 'action' | 'browser_action' | 'none'
   /** Localized action.default_title, if any */
   actionTitle?: string
+  /** True when the manifest grants the "downloads" permission (can catch downloads). */
+  downloadsPermission?: boolean
   /**
    * Declared permissions whose chrome.* API Lenore only stubs or does not
    * wire, e.g. ['cookies', 'contextMenus']. Omitted when there are none.

@@ -1,13 +1,13 @@
-// Download handler handoff (Neat) state-machine tests.
+// Generic extension download-manager handoff state-machine tests.
 // Pure module, no Electron needed: fake paused DownloadItems, a controllable
 // timer scheduler and fake data only.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   DownloadHandoff,
+  handoffDownloadId,
   handoffKey,
-  isHandoffEligibleUrl,
-  normalizeDownloadHandler
+  isHandoffEligibleUrl
 } from '../src/main/downloadHandoff.ts'
 
 function fakeScheduler() {
@@ -56,14 +56,6 @@ function fakePausedItem() {
   return item
 }
 
-test('normalizeDownloadHandler accepts only neat and defaults to lenore', () => {
-  assert.equal(normalizeDownloadHandler('neat'), 'neat')
-  assert.equal(normalizeDownloadHandler('lenore'), 'lenore')
-  for (const bad of [undefined, null, '', 'Neat', 'NEAT', 'ndm', 1, true, {}, []]) {
-    assert.equal(normalizeDownloadHandler(bad), 'lenore', String(bad))
-  }
-})
-
 test('isHandoffEligibleUrl allows only plain http(s) URLs (blob:/data: bypass)', () => {
   assert.equal(isHandoffEligibleUrl('http://example.test/file.zip'), true)
   assert.equal(isHandoffEligibleUrl('https://example.test/a.bin?x=1'), true)
@@ -87,7 +79,7 @@ test('handoffKey is keyed by session + URL + filename', () => {
   assert.notEqual(base, handoffKey('s1', 'https://example.test/a.bin', 'b.bin'))
 })
 
-test('NDM-claimed download cancels the paused Lenore item', () => {
+test('extension-claimed download cancels the paused Lenore item', () => {
   const scheduler = fakeScheduler()
   const handoff = new DownloadHandoff({
     timeoutMs: 3000,
@@ -108,7 +100,7 @@ test('NDM-claimed download cancels the paused Lenore item', () => {
   item.pause()
   assert.equal(handoff.pendingCount(), 1)
 
-  // NDM's onDeterminingFilename listener calls suggest() -> downloads.suggest.
+  // The extension's onDeterminingFilename listener calls suggest() -> downloads.suggest.
   const claimed = handoff.claimById('claim-ndm', 'space-session')
   assert.ok(claimed)
   assert.equal(claimed.claimId, 'claim-ndm')
@@ -373,6 +365,116 @@ test('cancel and dispose drop pending handoffs without claim/resume callbacks', 
   assert.equal(scheduler.timers.size, 0)
   scheduler.fireAll()
   assert.deepEqual(calls, [])
+})
+
+test('handoffDownloadId is a stable non-negative numeric id per claimId', () => {
+  const a = handoffDownloadId('claim-a')
+  const b = handoffDownloadId('claim-b')
+  assert.equal(typeof a, 'number')
+  assert.ok(Number.isInteger(a) && a >= 0 && a < 2_000_000_000)
+  assert.equal(a, handoffDownloadId('claim-a'))
+  assert.notEqual(a, b)
+  for (const bad of ['', 'x', 'claim-a-2', '\u0000']) {
+    const id = handoffDownloadId(bad)
+    assert.ok(Number.isInteger(id) && id >= 0, JSON.stringify(bad))
+  }
+})
+
+test('claimByDownloadId claims only the exact id in the owning session', () => {
+  const scheduler = fakeScheduler()
+  let next = 0
+  const handoff = new DownloadHandoff({
+    timeoutMs: 3000,
+    schedule: scheduler.schedule,
+    cancelSchedule: scheduler.cancelSchedule,
+    createId: () => `id-${++next}`
+  })
+  const itemA = fakePausedItem()
+  const itemB = fakePausedItem()
+  const claimA = handoff.begin({
+    sessionId: 's1',
+    url: 'https://example.test/a.bin',
+    filename: 'a.bin',
+    onClaim: () => itemA.cancel(),
+    onResume: () => itemA.resume()
+  })
+  const claimB = handoff.begin({
+    sessionId: 's2',
+    url: 'https://example.test/b.bin',
+    filename: 'b.bin',
+    onClaim: () => itemB.cancel(),
+    onResume: () => itemB.resume()
+  })
+  assert.ok(claimA && claimB)
+  itemA.pause()
+  itemB.pause()
+  assert.equal(typeof claimA.downloadId, 'number')
+  assert.equal(claimA.downloadId, handoffDownloadId(claimA.claimId))
+  // Wrong id, wrong session, and non-numeric ids never claim.
+  assert.equal(handoff.claimByDownloadId(claimA.downloadId + 1, 's1'), null)
+  assert.equal(handoff.claimByDownloadId(String(claimA.downloadId), 's1'), null)
+  assert.equal(handoff.claimByDownloadId(claimA.downloadId, 's2'), null)
+  assert.equal(handoff.claimByDownloadId(claimA.downloadId, 'other'), null)
+  assert.equal(itemA.cancelled, false)
+  assert.equal(handoff.pendingCount(), 2)
+  // Exact id + owning session claims once; the claiming extension's display
+  // name is attached for the generic "Handed to <extension>" entry.
+  const claimed = handoff.claimByDownloadId(claimA.downloadId, 's1', 'Example Download Manager')
+  assert.ok(claimed)
+  assert.equal(claimed.claimId, claimA.claimId)
+  assert.equal(claimed.claimedBy, 'Example Download Manager')
+  assert.equal(itemA.cancelled, true)
+  assert.equal(itemA.resumed, false)
+  // Second cancel/erase call for the same id is a harmless no-op.
+  assert.equal(handoff.claimByDownloadId(claimA.downloadId, 's1'), null)
+  assert.equal(itemB.cancelled, false)
+  assert.equal(itemB.resumed, false)
+  assert.equal(handoff.pendingCount(), 1)
+  // Without a session filter it still works only when the id is unique.
+  const claimedB = handoff.claimByDownloadId(claimB.downloadId)
+  assert.ok(claimedB)
+  assert.equal(claimedB.claimId, claimB.claimId)
+  assert.equal(itemB.cancelled, true)
+  assert.equal(handoff.pendingCount(), 0)
+})
+
+test('claimByDownloadId refuses ambiguous ids shared by two pending handoffs', () => {
+  const scheduler = fakeScheduler()
+  let next = 0
+  // Every other generated claimId hashes to the same synthetic download id.
+  const colliding = handoffDownloadId('x')
+  const handoff = new DownloadHandoff({
+    timeoutMs: 3000,
+    schedule: scheduler.schedule,
+    cancelSchedule: scheduler.cancelSchedule,
+    createId: () => `collide-${++next}`
+  })
+  const itemA = fakePausedItem()
+  const itemB = fakePausedItem()
+  const claimA = handoff.begin({
+    sessionId: 's1',
+    url: 'https://example.test/a.bin',
+    filename: 'a.bin',
+    onClaim: () => itemA.cancel(),
+    onResume: () => itemA.resume()
+  })
+  const claimB = handoff.begin({
+    sessionId: 's1',
+    url: 'https://example.test/b.bin',
+    filename: 'b.bin',
+    onClaim: () => itemB.cancel(),
+    onResume: () => itemB.resume()
+  })
+  assert.ok(claimA && claimB)
+  // Force both pending entries to expose the same synthetic download id.
+  // (Different claimIds normally hash to different ids; this guards the
+  // duplicate-id branch explicitly with fake data.)
+  claimA.downloadId = colliding
+  claimB.downloadId = colliding
+  assert.equal(handoff.claimByDownloadId(colliding, 's1'), null)
+  assert.equal(itemA.cancelled, false)
+  assert.equal(itemB.cancelled, false)
+  assert.equal(handoff.pendingCount(), 2)
 })
 
 test('default timeout resumes a paused item with real timers', async () => {

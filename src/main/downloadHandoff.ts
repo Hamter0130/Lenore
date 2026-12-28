@@ -1,6 +1,5 @@
 /**
- * Pause-claim-resume handoff for external download managers (e.g. Neat
- * Download Manager's browser extension).
+ * Pause-claim-resume handoff for extension download managers.
  *
  * Pure and Electron-free so the state machine can be unit-tested directly.
  * The host pauses each eligible browser download, asks loaded extensions with
@@ -17,15 +16,6 @@
  * downloads of the same URL cannot claim each other's item.
  */
 import { randomUUID } from 'node:crypto'
-import type { DownloadHandler } from '../shared/types'
-
-export type { DownloadHandler }
-
-/** Accepts only the two known handlers; anything else falls back to 'lenore'. */
-export function normalizeDownloadHandler(value: unknown): DownloadHandler {
-  return value === 'neat' ? 'neat' : 'lenore'
-}
-
 /**
  * Only plain http(s) downloads can be handed to an external download manager.
  * Schemes like blob: and data: stay in Lenore: their bytes only exist inside
@@ -41,9 +31,25 @@ export function handoffKey(sessionId: string, url: string, filename: string): st
   return `${sessionId}\u0000${url}\u0000${filename}`
 }
 
+/**
+ * Stable numeric id exposed to extensions as the paused download's
+ * chrome.downloads id (same djb2 convention as Lenore's other synthetic ids).
+ */
+export function handoffDownloadId(claimId: string): number {
+  let hash = 5381
+  for (let i = 0; i < claimId.length; i++) {
+    hash = ((hash << 5) + hash + claimId.charCodeAt(i)) | 0
+  }
+  return Math.abs(hash) % 2_000_000_000
+}
+
 export interface PendingDownloadClaim {
   /** Random token shared with the extension worker that may claim it. */
   claimId: string
+  /** Numeric id shown to the extension as the paused download's id. */
+  downloadId: number
+  /** Display name of the extension that claimed the handoff, when known. */
+  claimedBy?: string
   sessionId: string
   url: string
   filename: string
@@ -138,8 +144,10 @@ export class DownloadHandoff {
     const key = handoffKey(sessionId, url, filename)
     if (this.pendingByKey.has(key)) return null
 
+    const claimId = this.createId()
     const claim: PendingDownloadClaim = {
-      claimId: this.createId(),
+      claimId,
+      downloadId: handoffDownloadId(claimId),
       sessionId,
       url,
       filename,
@@ -165,13 +173,38 @@ export class DownloadHandoff {
    * entry, or null when the claim is unknown, already settled or wrong session
    * (the pending entry then stays waiting for its real owner/timeout).
    */
-  claimById(claimId: unknown, sessionId?: string): PendingDownloadClaim | null {
+  claimById(claimId: unknown, sessionId?: string, claimedBy?: string): PendingDownloadClaim | null {
     if (typeof claimId !== 'string' || !claimId) return null
     const entry = this.pendingById.get(claimId)
     if (!entry) return null
     if (sessionId !== undefined && entry.claim.sessionId !== sessionId) return null
+    if (claimedBy) entry.claim.claimedBy = claimedBy
     this.settle(entry, 'claimed')
     return entry.claim
+  }
+
+  /**
+   * Claims a pending handoff by the numeric chrome.downloads id delivered to
+   * the extension (used when an extension calls downloads.cancel/erase on the
+   * paused download). Matches the exact id in the owning session and refuses
+   * when the id is ambiguous or belongs to another session.
+   */
+  claimByDownloadId(
+    downloadId: unknown,
+    sessionId?: string,
+    claimedBy?: string
+  ): PendingDownloadClaim | null {
+    if (typeof downloadId !== 'number' || !Number.isFinite(downloadId)) return null
+    const matches: PendingEntry[] = []
+    for (const entry of this.pendingById.values()) {
+      if (entry.claim.downloadId !== downloadId) continue
+      if (sessionId !== undefined && entry.claim.sessionId !== sessionId) continue
+      matches.push(entry)
+    }
+    if (matches.length !== 1) return null
+    if (claimedBy) matches[0].claim.claimedBy = claimedBy
+    this.settle(matches[0], 'claimed')
+    return matches[0].claim
   }
 
   /**
@@ -185,6 +218,7 @@ export class DownloadHandoff {
     sessionId: string
     url: string
     filename?: string
+    claimedBy?: string
   }): PendingDownloadClaim | null {
     const sessionId = String(input.sessionId || '')
     const url = String(input.url || '')
@@ -203,6 +237,7 @@ export class DownloadHandoff {
       }
     }
     if (!match) return null
+    if (input.claimedBy) match.claim.claimedBy = input.claimedBy
     this.settle(match, 'claimed')
     return match.claim
   }
