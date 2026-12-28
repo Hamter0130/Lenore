@@ -3629,6 +3629,8 @@ export class BrowserEngine {
     // Favicon URL rewrites are pure for the duration of one snapshot (they
     // depend only on the favicon, the Space and favorite status). Memoize per
     // snapshot so each distinct (favorite, Space, favicon) pair is built once.
+    const activeSpace = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+    const activePartition = activeSpace ? this.partitionForSpace(activeSpace) : null
     const faviconMemo = new Map<string, string | undefined>()
     const faviconRewrite = (
       favicon: string | undefined,
@@ -3660,7 +3662,7 @@ export class BrowserEngine {
       airTrafficRules: store.airTrafficRules,
       boosts: store.boosts,
       easels: store.easels,
-      extensions: extensionManager.list(),
+      extensions: extensionManager.listForPartition(activePartition),
       settings: store.settings,
       peek: { ...this.peekState },
       extensionPopup: { ...this.extensionPopupState },
@@ -10868,6 +10870,27 @@ export class BrowserEngine {
         }
       }
       switch (op) {
+        case 'action.setState': {
+          // Toolbar badge/title reported by the calling worker. Identity and
+          // Space come from the verified worker scope + session, never from
+          // the payload, so one extension cannot overwrite another's state.
+          const partition = this.partitionForSpace(space)
+          const before = extensionManager.getActionState(partition, extId)
+          const changed = extensionManager.updateActionState(partition, extId, payload)
+          if (changed) {
+            const after = extensionManager.getActionState(partition, extId)
+            if (
+              !before ||
+              !after ||
+              before.badgeText !== after.badgeText ||
+              before.badgeBackgroundColor !== after.badgeBackgroundColor ||
+              before.title !== after.title
+            ) {
+              this.broadcastSnapshot()
+            }
+          }
+          return undefined
+        }
         case 'tabs.create': {
           authorize(typeof payload.url === 'string' ? payload.url : null)
           const nav = authorizeNavigationUrl(extId, policy, payload.url)
@@ -13551,9 +13574,16 @@ export class BrowserEngine {
   // ---------------------------------------------------------------------------
   // Extensions (Chrome-style page)
   // ---------------------------------------------------------------------------
+  /** Installed extensions decorated with the active Space's action state. */
+  private extensionsForActiveSpace(): InstalledExtension[] {
+    const store = storeManager.get()
+    const space = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+    return extensionManager.listForPartition(space ? this.partitionForSpace(space) : null)
+  }
+
   async getExtensions(): Promise<InstalledExtension[]> {
     await extensionManager.syncAcrossSessions()
-    return extensionManager.list()
+    return this.extensionsForActiveSpace()
   }
 
   async installStoreExtension(input: string): Promise<{

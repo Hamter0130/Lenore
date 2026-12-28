@@ -9,6 +9,8 @@ import type {
 import { getThemeAccent } from '../themeAccent'
 import { themeWithWallpaper } from '../../../shared/themes'
 import {
+  actionBadgeForState,
+  actionTitleForState,
   describeLimitedApis,
   extensionCountLabel,
   extensionCounts,
@@ -213,8 +215,11 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
         // visible on the pinned icon through its tooltip.
         const limitedApis = ext.limitedApis || []
         const limitedSuffix = limitedApis.length
-          ? ` — limited: ${describeLimitedApis(limitedApis)}`
+          ? ` - limited: ${describeLimitedApis(limitedApis)}`
           : ''
+        const actionBadge = actionBadgeForState(ext.actionState)
+        const actionTitle = actionTitleForState(ext.actionState)
+        const actionSuffix = actionTitle ? ` - ${actionTitle}` : ''
         return (
           <button
             key={ext.id}
@@ -237,12 +242,21 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
                   : hasOptions
                     ? `${ext.name}${ext.version ? ` ${ext.version}` : ''} — no toolbar action; open its options from the Extensions menu`
                     : `${ext.name}${ext.version ? ` ${ext.version}` : ''} — no popup, toolbar action, or options page`
-            }${limitedSuffix}`}
+            }${actionSuffix}${limitedSuffix}`}
             className={`relative w-[26px] h-[26px] rounded-lg flex items-center justify-center shrink-0 transition-colors duration-150 motion-reduce:transition-none ${
               hasTarget ? 'lnr-chrome-btn' : 'lnr-chrome-btn opacity-60'
             }`}
           >
             <ExtIcon ext={ext} size="w-[15px] h-[15px]" />
+            {actionBadge && (
+              <span
+                data-pinned-action-badge={ext.id}
+                style={{ backgroundColor: actionBadge.backgroundColor, color: actionBadge.color }}
+                className="absolute -bottom-0.5 -right-0.5 max-w-[22px] truncate rounded px-[2px] text-[7px] leading-[10px] font-semibold pointer-events-none"
+              >
+                {actionBadge.text}
+              </span>
+            )}
           </button>
         )
       })}
@@ -790,6 +804,9 @@ export const ExtensionsMenu: React.FC = () => {
           // Declared APIs that are stubbed/unwired are listed under the row
           // once the extension is loaded and has a runnable action; the badge
           // alone carries "not loaded" / "no action" states.
+          const actionState = info?.actionState ?? ext.actionState
+          const actionBadge = actionBadgeForState(actionState)
+          const actionTitle = actionTitleForState(actionState)
           const limitedApis = loaded ? info?.limitedApis || [] : []
           const limitedNote = limitedApis.length ? limitedApisNote(limitedApis) : undefined
           const showLimits = Boolean(limitedNote && !actionIssue)
@@ -855,7 +872,26 @@ export const ExtensionsMenu: React.FC = () => {
                         </span>
                       )
                     )}
+                    {actionBadge && (
+                      <span
+                        data-extension-action-badge={ext.id}
+                        title={actionTitle || actionBadge.text}
+                        style={{ backgroundColor: actionBadge.backgroundColor, color: actionBadge.color }}
+                        className="max-w-[92px] truncate rounded px-1 text-[9px] font-semibold leading-[14px] shrink-0"
+                      >
+                        {actionBadge.text}
+                      </span>
+                    )}
                   </span>
+                  {actionTitle && (
+                    <span
+                      data-extension-action-title={ext.id}
+                      title={actionTitle}
+                      className="block text-[9.5px] leading-[13px] text-zinc-400 truncate"
+                    >
+                      {actionTitle}
+                    </span>
+                  )}
                   {actionIssue && (
                     <span
                       data-extension-issue-text={ext.id}

@@ -8,9 +8,16 @@ import {
   uninstallExtension
 } from 'electron-chrome-web-store'
 import { getDataDir, storeManager } from './store'
-import { actionKindOf, limitedApisProp } from '../shared/extensionAction'
+import {
+  actionKindOf,
+  limitedApisProp,
+  normalizeActionBadgeText,
+  normalizeActionColor,
+  normalizeActionTitle
+} from '../shared/extensionAction'
 import type {
   ExtensionActionInfo,
+  ExtensionActionState,
   InstalledExtension,
   Space,
   UnpackedExtensionRecord
@@ -49,9 +56,79 @@ class ExtensionManager {
    * and list()[].loadError.
    */
   private loadErrors = new Map<string, string>()
+  /**
+   * Toolbar-action state reported by extension workers (badge/title setters),
+   * keyed by partition + NUL + id. Kept out of the cached list() rows because
+   * the same extension can report different state in each Space's session.
+   */
+  private actionStates = new Map<string, ExtensionActionState>()
 
   private loadErrorKey(partition: string, id: string): string {
     return `${partition}\u0000${id}`
+  }
+
+  /** Last state an extension's worker reported in this partition, if any. */
+  getActionState(partition: string | null | undefined, id: string): ExtensionActionState | undefined {
+    if (!partition) return undefined
+    return this.actionStates.get(this.loadErrorKey(partition, id))
+  }
+
+  /**
+   * Stores a toolbar-action state patch reported by a verified worker. Only
+   * the three tracked fields are read and each is normalized here. Returns
+   * true when the stored state changed (so the caller can broadcast).
+   */
+  updateActionState(
+    partition: string,
+    id: string,
+    patch: Record<string, unknown>
+  ): boolean {
+    if (!partition || !EXTENSION_ID_RE.test(id) || !patch || typeof patch !== 'object') return false
+    const key = this.loadErrorKey(partition, id)
+    const previous = this.actionStates.get(key)
+    const next: ExtensionActionState = {
+      badgeText: 'badgeText' in patch ? normalizeActionBadgeText(patch.badgeText) : previous?.badgeText,
+      badgeBackgroundColor:
+        'badgeBackgroundColor' in patch
+          ? normalizeActionColor(patch.badgeBackgroundColor)
+          : previous?.badgeBackgroundColor,
+      title: 'title' in patch ? normalizeActionTitle(patch.title) : previous?.title,
+      reportedAt: Date.now()
+    }
+    const changed =
+      !previous ||
+      previous.badgeText !== next.badgeText ||
+      previous.badgeBackgroundColor !== next.badgeBackgroundColor ||
+      previous.title !== next.title
+    if (changed) {
+      this.actionStates.set(key, next)
+      this.invalidateList()
+    }
+    return changed
+  }
+
+  private clearActionStatesForId(id: string): void {
+    const suffix = `\u0000${id}`
+    let changed = false
+    for (const key of [...this.actionStates.keys()]) {
+      if (key.endsWith(suffix)) {
+        this.actionStates.delete(key)
+        changed = true
+      }
+    }
+    if (changed) this.invalidateList()
+  }
+
+  private clearActionStatesForPartition(partition: string): void {
+    const prefix = `${partition}\u0000`
+    let changed = false
+    for (const key of [...this.actionStates.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.actionStates.delete(key)
+        changed = true
+      }
+    }
+    if (changed) this.invalidateList()
   }
 
   private recordLoadError(partition: string, id: string, err: unknown): void {
@@ -217,6 +294,7 @@ class ExtensionManager {
     this.loadedPartitions.delete(partition)
     this.loading.delete(partition)
     this.clearLoadErrorsForPartition(partition)
+    this.clearActionStatesForPartition(partition)
   }
 
   private allSpaceSessions(): Array<{ partition: string; ses: Session }> {
@@ -430,6 +508,19 @@ class ExtensionManager {
   }
 
   /**
+   * Installed extensions decorated with the action state reported in one
+   * Space's partition. Falls back to the plain list when no partition is given.
+   */
+  listForPartition(partition: string | null | undefined): InstalledExtension[] {
+    const list = this.list()
+    if (!partition || this.actionStates.size === 0) return list
+    return list.map((ext) => {
+      const actionState = this.getActionState(partition, ext.id)
+      return actionState ? { ...ext, actionState } : ext
+    })
+  }
+
+  /**
    * Reads what a sidebar/toolbar action should open for an extension in the
    * session of the given Space partition. The live Chrome extension object is
    * authoritative (it is the manifest Chromium actually loaded); the copy on
@@ -534,7 +625,8 @@ class ExtensionManager {
       limitedApis: limitedApisProp(manifestSource),
       issue,
       ephemeral: ephemeral || undefined,
-      loadError: this.getLoadError(partition, id)
+      loadError: this.getLoadError(partition, id),
+      actionState: this.getActionState(partition, id)
     }
   }
 
@@ -789,6 +881,7 @@ class ExtensionManager {
         console.warn(`[Extensions] Could not ${enabled ? 'enable' : 'disable'} ${id}:`, err)
       }
     }
+    if (!enabled) this.clearActionStatesForId(id)
     this.invalidateList()
     if (enabled && firstError) throw new Error(friendlyError(firstError))
     return this.list()
@@ -914,6 +1007,7 @@ class ExtensionManager {
     }
     storeManager.scheduleSave()
     this.clearLoadErrorsForId(id)
+    this.clearActionStatesForId(id)
     this.invalidateList()
     return this.list()
   }

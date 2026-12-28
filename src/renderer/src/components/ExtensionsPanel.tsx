@@ -14,6 +14,8 @@ import {
 } from 'lucide-react'
 import type { InstalledExtension } from '../../../shared/types'
 import {
+  actionBadgeForState,
+  actionTitleForState,
   describeLimitedApiDetails,
   describeLimitedApis,
   limitedApisNote
@@ -331,6 +333,8 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
             const isOpen = Boolean(expanded[ext.id])
             const busy = busyId === ext.id
             const pinned = (pinnedExtensions || []).includes(ext.id)
+            const actionBadge = actionBadgeForState(ext.actionState)
+            const actionTitle = actionTitleForState(ext.actionState)
             return (
               <div
                 key={ext.id}
@@ -371,7 +375,26 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                           Disabled
                         </span>
                       )}
+                      {actionBadge && (
+                        <span
+                          data-extension-action-badge={ext.id}
+                          title={actionTitle || actionBadge.text}
+                          style={{ backgroundColor: actionBadge.backgroundColor, color: actionBadge.color }}
+                          className="max-w-[140px] truncate rounded px-1.5 py-0.5 text-[9.5px] font-semibold"
+                        >
+                          {actionBadge.text}
+                        </span>
+                      )}
                     </div>
+                    {actionTitle && (
+                      <div
+                        data-extension-action-title={ext.id}
+                        title={actionTitle}
+                        className="text-[10.5px] text-zinc-300 mt-1 whitespace-normal break-words"
+                      >
+                        {actionTitle}
+                      </div>
+                    )}
                     {developerMode && (
                       <div className="text-[10px] text-zinc-500 font-mono mt-0.5 truncate">
                         ID: {ext.id}

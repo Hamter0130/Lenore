@@ -1169,6 +1169,11 @@ export interface InstalledExtension {
    * session. Omitted when the last load succeeded (or was never attempted).
    */
   loadError?: string
+  /**
+   * Last toolbar-action state this extension reported in the active Space's
+   * session (badge text/color, title). Omitted when it never set any.
+   */
+  actionState?: ExtensionActionState
 }
 
 /** Result of activating an extension's toolbar action in the active Space. */
@@ -1229,6 +1234,11 @@ export interface ExtensionActionInfo {
    * active Space's session, so "not loaded" can say why instead of guessing.
    */
   loadError?: string
+  /**
+   * Last toolbar-action state the extension reported in this Space's session
+   * (badge text/color, title). Omitted when it never set any.
+   */
+  actionState?: ExtensionActionState
 }
 
 export interface AppInfo {
@@ -1243,9 +1253,10 @@ export interface AppInfo {
 
 /** Status vocabulary used by the Privacy panel's Background Services list. */
 import type { DnsMode, DnsProviderId } from './dns'
+import type { ExtensionActionState } from './extensionAction'
 import type { LimitedExtensionApi } from './extensionAction'
 export type { DnsMode, DnsProviderId } from './dns'
-export type { LimitedExtensionApi } from './extensionAction'
+export type { ExtensionActionState, LimitedExtensionApi } from './extensionAction'
 
 export type PrivacyServiceStatusLabel = 'Disabled' | 'Local-Only' | 'On-demand' | 'Active'
 

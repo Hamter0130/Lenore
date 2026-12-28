@@ -7,7 +7,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
+  actionBadgeForState,
+  actionBadgeTextColor,
   actionKindOf,
+  actionTitleForState,
   describeLimitedApiDetails,
   describeLimitedApis,
   extensionCountLabel,
@@ -17,7 +20,10 @@ import {
   limitedApiDescription,
   limitedApisNote,
   limitedApisOf,
-  limitedApisProp
+  limitedApisProp,
+  normalizeActionBadgeText,
+  normalizeActionColor,
+  normalizeActionTitle
 } from '../src/shared/extensionAction.ts'
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
@@ -378,4 +384,45 @@ test('per-extension load errors are captured in the host and surfaced in both UI
   const panel = read('../src/renderer/src/components/ExtensionsPanel.tsx')
   assert.match(panel, /data-extension-load-error=\{ext\.id\}/)
   assert.match(panel, /Could not load: \{ext\.loadError\}/)
+})
+
+// --- extension-reported toolbar action state -------------------------------
+
+test('action state helpers normalize badge text, title and colors', () => {
+  assert.equal(normalizeActionBadgeText('  Off\n'), 'Off')
+  assert.equal(normalizeActionBadgeText(undefined), '')
+  assert.equal(normalizeActionTitle('Download catcher is Off\r\nClick to toggle catching'), 'Download catcher is Off · Click to toggle catching')
+  assert.equal(normalizeActionTitle('  a\n\nb  '), 'a · b')
+  assert.equal(normalizeActionColor('#FF3333'), '#FF3333')
+  assert.equal(normalizeActionColor('rgb(255, 51, 51)'), 'rgb(255, 51, 51)')
+  assert.equal(normalizeActionColor('red'), 'red')
+  assert.equal(normalizeActionColor('url(https://evil.test/x)'), undefined)
+  assert.equal(normalizeActionColor('expression(alert(1))'), undefined)
+  assert.equal(normalizeActionColor([255, 0, 0]), undefined)
+})
+
+test('badge presentation only appears for non-empty reported state', () => {
+  assert.equal(actionBadgeForState(undefined), null)
+  assert.equal(actionBadgeForState({ reportedAt: 1, badgeText: '' }), null)
+  const off = actionBadgeForState({ reportedAt: 1, badgeText: 'Off', badgeBackgroundColor: '#FF3333' })
+  assert.deepEqual(off, { text: 'Off', backgroundColor: '#FF3333', color: '#ffffff' })
+  const light = actionBadgeForState({ reportedAt: 1, badgeText: 'ON', badgeBackgroundColor: '#fef08a' })
+  assert.equal(light.text, 'ON')
+  assert.equal(light.color, '#0c0c11')
+  assert.equal(actionBadgeTextColor(undefined), '#ffffff')
+  assert.equal(actionTitleForState({ reportedAt: 1, badgeText: '' }), undefined)
+  assert.equal(actionTitleForState({ reportedAt: 1, title: 'Off\r\nClick' }), 'Off · Click')
+})
+
+test('host bridge stores and lists action state per partition, not globally', () => {
+  assert.match(extMain, /updateActionState\(/)
+  assert.match(extMain, /listForPartition\(partition: string \| null \| undefined\)/)
+  assert.match(extMain, /actionState: this\.getActionState\(partition, id\)/)
+  assert.match(engine, /case 'action\.setState':/)
+  assert.match(engine, /extensions: extensionManager\.listForPartition\(activePartition\)/)
+  const shim = read('../src/preload/extensionServiceWorkerPreload.ts')
+  assert.match(shim, /setBadgeText/)
+  assert.match(shim, /setTitle/)
+  assert.match(shim, /setBadgeBackgroundColor/)
+  assert.match(shim, /invokeHost\('action\.setState'/)
 })
