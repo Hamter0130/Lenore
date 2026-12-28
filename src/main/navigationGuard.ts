@@ -290,7 +290,7 @@ export function hardenVaultAuthWebContents(
 ): void {
   const { isAllowedUrl } = options
   const role: PrivilegedRole = 'vault-auth'
-  hardenPrivilegedWebContents(webContents, { role, isAllowedUrl })
+  hardenPrivilegedWebContents(webContents, { role, isAllowedUrl, denyAllPermissions: true })
 
   webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 

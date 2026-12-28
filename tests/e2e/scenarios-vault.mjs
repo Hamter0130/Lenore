@@ -974,6 +974,14 @@ async function privilegedClipboard(ctx) {
     const auth = await A.connectAuthReady(s.port)
     try {
       await assertClipboardReadBlocked(auth, 'auth')
+      const authPermissions = await evaluateOn(
+        auth,
+        `Promise.all(['clipboard-read', 'notifications', 'geolocation'].map((n) => navigator.permissions.query({ name: n }).then((s) => n + ':' + s.state).catch((e) => n + ':ERR:' + (e && e.message))))`,
+        false
+      )
+      for (const entry of authPermissions) {
+        assert.match(entry, /:denied$/, 'auth window must deny every permission: ' + entry)
+      }
       // Auth window has no vault bridge and cannot call the shell-only channel.
       const authCall = await evaluateOn(
         auth,
