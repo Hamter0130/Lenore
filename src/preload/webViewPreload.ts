@@ -544,11 +544,94 @@ function vaultInClosedShadow(el: Element): boolean {
   return false
 }
 
+function vaultSearchTokens(raw: string | null | undefined): string[] {
+  if (!raw) return []
+  return raw
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+}
+
+function vaultHasSearchToken(raw: string | null | undefined): boolean {
+  return vaultSearchTokens(raw).some((word) => word === 'search' || word.startsWith('search'))
+}
+
+function vaultElementSearchAttrs(el: Element): boolean {
+  return (
+    vaultHasSearchToken(el.getAttribute('id')) ||
+    vaultHasSearchToken(el.getAttribute('name')) ||
+    vaultHasSearchToken(el.getAttribute('class')) ||
+    vaultHasSearchToken(el.getAttribute('aria-label')) ||
+    vaultHasSearchToken(el.getAttribute('placeholder')) ||
+    vaultHasSearchToken(el.getAttribute('title'))
+  )
+}
+
+function vaultFormLooksLikeSearch(form: HTMLFormElement): boolean {
+  if (vaultHasSearchToken(form.getAttribute('action'))) return true
+  if (vaultElementSearchAttrs(form)) return true
+  const role = form.getAttribute('role')
+  return Boolean(
+    role && vaultSearchTokens(role).some((word) => word === 'search' || word === 'searchbox')
+  )
+}
+
+function vaultInSearchLandmark(el: Element): boolean {
+  let node: Element | null = el
+  while (node && node !== document.documentElement) {
+    if (node.tagName && node.tagName.toLowerCase() === 'search') return true
+    const role = node.getAttribute('role')
+    if (
+      role &&
+      vaultSearchTokens(role).some((word) => word === 'search' || word === 'searchbox')
+    ) {
+      return true
+    }
+    node = node.parentElement
+  }
+  return false
+}
+
+function vaultIsSearchControl(el: Element): boolean {
+  try {
+    if (vaultInSearchLandmark(el)) return true
+    if (el instanceof HTMLFormElement && vaultFormLooksLikeSearch(el)) return true
+    if (el instanceof HTMLInputElement) {
+      if (el.type === 'search') return true
+      if ((el.getAttribute('enterkeyhint') || '').toLowerCase() === 'search') return true
+      if (el.form && vaultFormLooksLikeSearch(el.form)) return true
+      if (el.labels) {
+        for (const label of el.labels) {
+          if (vaultHasSearchToken(label.textContent)) return true
+        }
+      }
+    }
+    if (vaultElementSearchAttrs(el)) return true
+    if (el instanceof HTMLButtonElement) {
+      return vaultHasSearchToken(el.textContent)
+    }
+    if (
+      el instanceof HTMLInputElement &&
+      (el.type === 'button' || el.type === 'submit' || el.type === 'image')
+    ) {
+      return vaultHasSearchToken(el.value)
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
 function vaultKindOf(el: Element): 'username' | 'password' | null {
   if (!(el instanceof HTMLInputElement)) return null
+  if (vaultInSearchLandmark(el)) return null
   const type = el.type
   if (type === 'password') return 'password'
-  if (type === 'text' || type === 'email' || type === 'tel') return 'username'
+  if (type === 'text' || type === 'email' || type === 'tel') {
+    if (vaultIsSearchControl(el)) return null
+    return 'username'
+  }
   return null
 }
 
@@ -586,7 +669,13 @@ function vaultPasswordFieldsIn(scope: Element): HTMLInputElement[] {
   const out: HTMLInputElement[] = []
   const nodes = scope.querySelectorAll('input')
   for (const node of nodes) {
-    if (node instanceof HTMLInputElement && node.type === 'password') out.push(node)
+    if (
+      node instanceof HTMLInputElement &&
+      node.type === 'password' &&
+      !vaultInSearchLandmark(node)
+    ) {
+      out.push(node)
+    }
   }
   return out
 }
@@ -914,6 +1003,7 @@ function vaultFindUsername(scope: Element, passwordEl: HTMLInputElement): string
 function vaultSnapshotLogin(scope: Element): VaultLoginSnapshot | null {
   if (!vaultTopHttps()) return null
   if (vaultInClosedShadow(scope)) return null
+  if (scope instanceof HTMLFormElement && vaultIsSearchControl(scope)) return null
   const passwords = vaultPasswordFieldsIn(scope)
   if (passwords.length !== 1) return null
   const passwordEl = passwords[0]
@@ -1044,6 +1134,7 @@ window.addEventListener(
     if (!vaultTopHttps()) return
     const target = event.target
     if (!(target instanceof HTMLFormElement)) return
+    if (vaultIsSearchControl(target)) return
     if (!vaultConsumeSubmitGesture(target)) return
     vaultClearPendingCaptures(target)
     const snapshot = vaultSnapshotLogin(target)
@@ -1062,6 +1153,7 @@ window.addEventListener(
     const target = event.target
     if (!(target instanceof HTMLInputElement)) return
     if (target.disabled || target.readOnly) return
+    if (vaultIsSearchControl(target)) return
     const scope = vaultScopeOf(target)
     if (vaultInputCanImplicitlySubmit(target)) vaultNoteSubmitGesture(scope)
     if (target.type !== 'password') return
@@ -1112,6 +1204,7 @@ window.addEventListener(
     const control = target.closest('button, input[type="submit"], input[type="image"], input[type="button"]')
     if (!control) return
     if (!vaultIsSubmitControl(control)) return
+    if (vaultIsSearchControl(control)) return
     if (!vaultIsVisible(control as HTMLInputElement)) return
     const scope = vaultScopeOf(control)
     vaultNoteSubmitGesture(scope)

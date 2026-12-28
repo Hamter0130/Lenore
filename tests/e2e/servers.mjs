@@ -21,7 +21,7 @@ const BASE_CSS = `
   h1 { margin:0 0 4px; font-size:20px; }
   p.sub { margin:0 0 14px; color:#5b6475; font-size:13px; }
   label { display:block; font-size:12px; font-weight:600; margin:0 0 4px; color:#333c4e; }
-  input[type=text], input[type=password] { width:100%; height:36px; padding:0 10px; border:1px solid #c6ccd8; border-radius:8px; font-size:14px; background:#fff; color:#111; }
+  input[type=text], input[type=search], input[type=password] { width:100%; height:36px; padding:0 10px; border:1px solid #c6ccd8; border-radius:8px; font-size:14px; background:#fff; color:#111; }
   input:focus { outline:none; border-color:#5b5bd6; box-shadow:0 0 0 3px rgba(91,91,214,.2); }
   .field { margin-bottom:10px; }
   button[type=submit], button[type=button] { height:36px; padding:0 18px; border:0; border-radius:8px; background:#5b5bd6; color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
@@ -172,6 +172,46 @@ const IFRAME_SCRIPT = DONE_REPLACE_SCRIPT + `
   document.getElementById('frame').src = 'https://localhost:8444/login?embed=1&t=' + encodeURIComponent(t);
 `
 
+const SEARCH_LIKE_BODY = `<header><span class="logo"></span><strong>Lenore Video</strong>
+<form id="search-form" role="search" action="/results" method="get" novalidate>
+  <div id="search-container">
+    <input id="search" name="search_query" type="text" placeholder="Search" aria-label="Search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" role="combobox" aria-autocomplete="list" aria-haspopup="listbox">
+    <button id="search-btn" type="submit" aria-label="Search">Search</button>
+  </div>
+</form></header>
+<main>
+  <div class="card" id="video-card">
+    <h1>Videos</h1>
+    <p class="sub">A YouTube-like search page for autofill checks.</p>
+    <div class="field"><label for="search-mobile">Search on mobile</label><input id="search-mobile" type="search" name="q" aria-label="Search" placeholder="Search"></div>
+    <form id="site-search-form" action="/site-search" method="get" novalidate>
+      <div class="field"><label for="site-search">Search this site</label><input id="site-search" name="site_search" type="text" placeholder="Search this site"></div>
+      <button type="submit" id="site-search-btn" aria-label="Search">Search</button>
+    </form>
+  </div>
+  <div class="card" id="quick-card">
+    <h1>Quick search</h1>
+    <div class="field"><input id="quick-search" name="search_query" type="text" placeholder="Search" aria-label="Search"></div>
+    <button type="submit" id="quick-search-btn" aria-label="Search">Search</button>
+  </div>
+  <div class="card" id="login-card">
+    <h1>Sign in</h1>
+    <p class="sub">Same page login form.</p>
+    <form id="login-form" novalidate>
+      <div class="field"><label for="user">Username or email</label><input id="user" name="username" type="text" autocomplete="username"></div>
+      <div class="field"><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password"></div>
+      <button type="submit" id="submit">Sign in</button>
+    </form>
+  </div>
+</main>`
+
+const SEARCH_LIKE_SCRIPT = `
+  ['search-form', 'site-search-form', 'login-form'].forEach(function (id) {
+    var form = document.getElementById(id);
+    if (form) form.addEventListener('submit', function (e) { e.preventDefault(); });
+  });
+`
+
 const DONE_BODY = `<header><span class="logo"></span><strong>Acme Account</strong></header>
 <main><div class="card"><h1 id="done">Done</h1><p class="sub" id="done-text">Redirected.</p></div></main>`
 
@@ -218,6 +258,9 @@ function handler(req, res) {
   }
   if (url.pathname === '/two-step') {
     return send(page({ title: 'Acme Account', body: TWO_STEP_BODY, script: TWO_STEP_SCRIPT }))
+  }
+  if (url.pathname === '/search-like') {
+    return send(page({ title: 'Lenore Video', body: SEARCH_LIKE_BODY, script: SEARCH_LIKE_SCRIPT }))
   }
   if (url.pathname === '/signup') {
     return send(page({ title: 'Acme Account', body: SIGNUP_BODY, script: SIGNUP_SCRIPT }))

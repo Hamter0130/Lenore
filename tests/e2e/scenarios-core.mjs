@@ -508,9 +508,110 @@ async function autofillSuggestions(ctx) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 5. Search boxes (YouTube-like, type=search, search form, formless search)
+//    never trigger suggestions, the locked offer or a save prompt, while real
+//    login fields and two-step username-only pages still work.
+// ---------------------------------------------------------------------------
+async function searchField(ctx) {
+  const s = await H.startApp(ctx, 'search-field')
+  try {
+    await A.createVault(s.port, s.shell)
+    const saved = await A.vaultSave(s.shell, {
+      title: 'Search Origin',
+      url: 'https://localhost:8443/',
+      username: 'alice@example.test',
+      password: 'FAKE-PASSWORD-SEARCH-1'
+    })
+    assert.equal(saved.ok, true)
+
+    const t = A.tag('search')
+    await A.newTab(s.shell, 'https://localhost:8443/search-like?t=' + t)
+    const tab = await A.connectTab(s.port, 't=' + t)
+    await waitFor(async () => Boolean(await tab.eval("Boolean(document.querySelector('#search'))")), {
+      label: 'search-like page',
+      timeout: 10000
+    })
+
+    // Unlocked: the YouTube-like search field must not open suggestions on
+    // click, typing or Enter.
+    await A.focusByClick(tab, '#search')
+    await H.expectNoOverlay(s.tracker, 900)
+    await tab.type('privacy browser')
+    await sleep(150)
+    await H.expectNoOverlay(s.tracker, 400)
+    await tab.key('Enter', 'Enter', 13)
+    await H.expectNoOverlay(s.tracker, 800)
+    await A.clickSelector(tab, '#search-btn')
+    await H.expectNoOverlay(s.tracker, 700)
+    assert.equal(await A.pageValue(tab, '#search'), 'privacy browser')
+
+    // type=search, search-named form input and formless search input.
+    await A.clickSelector(tab, 'h1')
+    for (const sel of ['#search-mobile', '#site-search', '#quick-search']) {
+      await A.focusByClick(tab, sel)
+      await H.expectNoOverlay(s.tracker, 700)
+      await A.clickSelector(tab, 'h1')
+    }
+
+    // A formless search button must not treat an unrelated staged login
+    // password as a login submission and raise a save prompt.
+    await tab.eval(
+      "(() => { const p = document.querySelector('#pass'); p.value = 'FAKE-PASSWORD-SEARCH-PREFILL-1'; return true; })()"
+    )
+    await A.clickSelector(tab, '#quick-search-btn')
+    await sleep(350)
+    await tab.eval("(() => { document.getElementById('login-card').remove(); return true; })()")
+    await sleep(1400)
+    await H.expectNoOverlay(s.tracker, 500)
+    assert.equal((await H.entries(s.shell)).length, 1, 'search must not save or prompt')
+
+    // Locked: the same search field must not show the unlock offer.
+    await A.lockVault(s.shell)
+    await A.clickSelector(tab, 'h1')
+    await A.focusByClick(tab, '#search')
+    await H.expectNoOverlay(s.tracker, 1000)
+    await tab.key('Enter', 'Enter', 13)
+    await H.expectNoOverlay(s.tracker, 700)
+
+    // Real login fields still work, including a two-step username-only page.
+    await A.unlockVault(s.port, s.shell)
+    assert.equal((await H.entries(s.shell)).length, 1)
+    const t2 = A.tag('two')
+    await A.newTab(s.shell, 'https://localhost:8443/two-step?t=' + t2)
+    const tab2 = await A.connectTab(s.port, 't=' + t2)
+    await waitFor(async () => Boolean(await tab2.eval("Boolean(document.querySelector('#user'))")), {
+      label: 'two-step username field',
+      timeout: 10000
+    })
+    await A.focusByClick(tab2, '#user')
+    await s.tracker.wait('suggestions', { timeout: 9000 })
+    const stepOne = await s.tracker.content()
+    assert.deepEqual((stepOne.rows || []).map((r) => String(r).trim()), ['alice@example.test'])
+    H.assertOverlayClean(stepOne, ['FAKE-PASSWORD-SEARCH-1'], 'two-step username suggestions')
+    await H.overlayClickRow(s.tracker, 'suggestions', 'alice@example.test')
+    await H.waitPageValues(tab2, { '#user': 'alice@example.test' })
+    await s.tracker.waitGone({ timeout: 5000 })
+
+    await A.clickSelector(tab2, '#next')
+    await waitFor(
+      async () => Boolean(await tab2.eval("Boolean(document.querySelector('#step2 #pass'))")),
+      { label: 'two-step password field', timeout: 6000 }
+    )
+    await A.focusByClick(tab2, '#pass')
+    await s.tracker.wait('suggestions', { timeout: 9000 })
+    await H.overlayClickRow(s.tracker, 'suggestions', 'alice@example.test')
+    await H.waitPageValues(tab2, { '#pass': 'FAKE-PASSWORD-SEARCH-1' })
+    assert.equal(await A.pageValue(tab2, '#username-hidden'), 'alice@example.test')
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
 export const CORE_SCENARIOS = [
   { name: 'wrong-origins', run: wrongOrigins, watchdogMs: 180000 },
   { name: 'iframes', run: iframes, watchdogMs: 150000 },
   { name: 'navigation-during-fill', run: navigationDuringFill, watchdogMs: 180000 },
-  { name: 'autofill-suggestions', run: autofillSuggestions, watchdogMs: 150000 }
+  { name: 'autofill-suggestions', run: autofillSuggestions, watchdogMs: 150000 },
+  { name: 'search-field', run: searchField, watchdogMs: 150000 }
 ]
