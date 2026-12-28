@@ -2041,17 +2041,12 @@ export class BrowserEngine {
             // ignore items without an event emitter
           }
           void (async () => {
-            // Signed-in downloads stay in Lenore (an external manager does
-            // not have the browser's cookies). The check runs while the item is
-            // paused, so the normal pipeline can resume it safely. If no loaded
-            // extension claims the paused download, the timeout resumes it in
-            // Lenore automatically.
-            const hasCookies = await this.sessionHasCookies(ses, url)
-            if (detached) return
-            if (hasCookies) {
-              resumeInLenore()
-              return
-            }
+            // Cookie-bearing URLs still enter the handoff window: download
+            // manager extensions commonly trigger their own fetch from the
+            // same response (often using the cookies permission), so resuming
+            // in Lenore early would duplicate that download. An extension must
+            // claim the paused item; if it does not, the timeout resumes it in
+            // Lenore with the browser's cookies intact.
             let handoffMime = ''
             let handoffTotal = 0
             try {
@@ -2112,23 +2107,6 @@ export class BrowserEngine {
       }
     }
     startLenoreDownload()
-  }
-
-  /** True when the session has any unexpired cookie for the download URL. */
-  private async sessionHasCookies(ses: Session, url: string): Promise<boolean> {
-    try {
-      const cookies = await ses.cookies.get({ url })
-      const nowSeconds = Date.now() / 1000
-      return cookies.some(
-        (cookie) =>
-          typeof cookie.expirationDate !== 'number' || cookie.expirationDate > nowSeconds
-      )
-    } catch (err) {
-      // If cookie state cannot be read, keep the download in Lenore rather
-      // than risk handing a signed-in request to an extension without cookies.
-      console.warn('[Downloads] Could not check cookies before handoff; keeping download in Lenore:', err)
-      return true
-    }
   }
 
   /** Creates the persistent placeholder for a download claimed by an external manager. */

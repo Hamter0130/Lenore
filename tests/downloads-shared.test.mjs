@@ -50,7 +50,7 @@ test('browser DownloadItem progress feeds speedBps and the Downloads popup displ
   assert.match(progressHandler, /speedMeter\.pause\(\)/)
   // Re-issued/resumed downloads go through the same browser path.
   const handoffStart = engine.indexOf('private handleWillDownload(')
-  const handoffEnd = engine.indexOf('private async sessionHasCookies(', handoffStart)
+  const handoffEnd = engine.indexOf('private recordHandedOffDownload(', handoffStart)
   const handoffSection = engine.slice(handoffStart, handoffEnd)
   assert.match(handoffSection, /const reissuedDownload = this\.consumeReissueMarker\(ses, url\)/)
   assert.match(handoffSection, /skipEngine[\s\S]{0,160}reissuedDownload/)
@@ -66,7 +66,7 @@ test('browser DownloadItem progress feeds speedBps and the Downloads popup displ
 test('handoff pauses before any Save As prompt or built-in entry and claims never start Lenore', () => {
   const engine = read('src/main/browserEngine.ts')
   const start = engine.indexOf('private handleWillDownload(')
-  const end = engine.indexOf('private async sessionHasCookies(', start)
+  const end = engine.indexOf('private recordHandedOffDownload(', start)
   assert.ok(start > 0 && end > start, 'handleWillDownload section exists')
   const section = engine.slice(start, end)
   // Save As is not allowed to bypass the extension claim window.
@@ -200,7 +200,10 @@ test('handoff acceptance is generic, gated on the downloads permission and exact
   // Handoff is offered to any loaded extension with the downloads permission
   // (the generic checks below run before handing off).
   assert.match(engine, /this\.extensionsWithDownloadsPermission\(ses\)/)
-  assert.match(engine, /this\.sessionHasCookies\(ses, url\)/)
+  // Cookies must never bypass the handoff window: a download-manager
+  // extension can trigger its own download from the same response, so
+  // resuming in Lenore before the claim/timer would duplicate it.
+  assert.doesNotMatch(engine, /sessionHasCookies/)
   // No manager-specific ports or names in the handoff path.
   assert.doesNotMatch(engine, /probeDownloadManagerReachable/)
   assert.doesNotMatch(engine, /127\.0\.0\.1.*10007/)

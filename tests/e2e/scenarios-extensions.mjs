@@ -1,11 +1,15 @@
 // Real-app E2E: generic extension download handoff using a fake MV3
 // extension that requests the "downloads" permission.
 //
-//   A. enabled + claims via onDeterminingFilename suggest(): placeholder
-//      "Handed to Example Download Catcher", no Lenore file, no late resume.
+//   A. enabled + cookie on the download origin + claims via
+//      onDeterminingFilename suggest(): placeholder "Handed to Example
+//      Download Catcher", no Lenore file, no late resume.
 //   A2. the same claim with Save As enabled: handoff still happens and no
 //      Save As dialog or built-in download starts.
-//   B. enabled but does not claim ("unclaimed" URL): timeout resumes in Lenore.
+//   A3. enabled + cookie + claims NDM-style via onCreated ->
+//      downloads.cancel/erase: still exactly one handed-off placeholder.
+//   B. enabled but does not claim ("unclaimed" URL): timeout resumes in Lenore
+//      (with the cookie still present).
 //   C. blob:/data: downloads stay in Lenore (extension never sees them).
 //   D. turning the extension off in the Extensions menu immediately restores
 //      Lenore's own download handling.
@@ -144,6 +148,12 @@ async function run(ctx) {
     )
 
     const tab = await openTab(s)
+    // Signed-in style download: a cookie on the download origin must not let
+    // Lenore skip the handoff window while the extension also triggers.
+    const cookie = await tab.eval(
+      "document.cookie = 'session_hint=1; path=/; Secure; SameSite=Lax'; document.cookie"
+    )
+    assert.ok(String(cookie).includes('session_hint=1'), 'download origin cookie set: ' + cookie)
     const marker = A.tag('h')
 
     // --- A. enabled extension claims the paused download via suggest() ------
@@ -207,6 +217,29 @@ async function run(ctx) {
       },
       { label: 'askWhereToSave disabled again', timeout: 8000 }
     )
+
+    // --- A3. NDM-style claim via onCreated -> downloads.cancel/erase --------
+    const cancelClaimName = 'cancel-claim-' + marker + '.bin'
+    await triggerDownload(tab, 'http', cancelClaimName)
+    const cancelHanded = await waitEntry(
+      s.shell,
+      cancelClaimName,
+      (e) => e.state === 'handed-off',
+      'handed-off placeholder for cancel/erase claim ' + cancelClaimName,
+      12000
+    )
+    assert.equal(cancelHanded.handedOffTo, EXTENSION_NAME)
+    await sleep(3600)
+    const cancelCol = await getDownloads(s.shell)
+    const cancelEntries = entriesFor(cancelCol, cancelClaimName)
+    assert.equal(
+      cancelEntries.length,
+      1,
+      'cancel/erase claim must leave exactly one handed-off entry: ' + JSON.stringify(cancelEntries)
+    )
+    assert.equal(cancelEntries[0].state, 'handed-off')
+    const cancelFiles = readdirSync(dlDir).filter((n) => n.includes(cancelClaimName))
+    assert.deepEqual(cancelFiles, [], 'cancel/erase claimed download must not be saved by Lenore')
 
     // --- B. enabled but unclaimed: timeout resumes in Lenore ----------------
     const unclaimedName = 'unclaimed-' + marker + '.bin'
