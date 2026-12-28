@@ -127,6 +127,7 @@ import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
 import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../shared/dns'
 import {
   normalizeWebsiteTheme,
+  prepaintWebsiteViewBackground,
   websiteThemeCss,
   websiteThemeToSource,
   websiteViewBackground
@@ -601,6 +602,8 @@ export class BrowserEngine {
    * the right of the rail (they would otherwise be clipped by the view bounds).
    */
   private sidebarOverlayFlyoutOpen = false
+  /** New page views still showing the temporary dark pre-paint base, by webContents id. */
+  private pendingViewBackgrounds = new Set<number>()
   /** Inserted color-scheme CSS key per page webContents id (forced website theme). */
   private websiteThemeCssKeys = new Map<number, string>()
   /** Bumped on every re-apply so a stale insertCSS result is discarded. */
@@ -3785,6 +3788,16 @@ export class BrowserEngine {
     }
   }
 
+  /** Whether the active Space draws the Light UI (dark unless explicitly light). */
+  private isLightUiMode(): boolean {
+    const store = storeManager.get()
+    const activeSpace = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+    const theme = activeSpace
+      ? themeWithWallpaper(activeSpace.theme, store.settings.homeWallpaper ?? null)
+      : null
+    return resolveUiMode(theme) === 'light'
+  }
+
   /** Current resolved theme tokens (root CSS vars + appearance) for the active Space. */
   getThemeTokens(): ThemeTokenPayload {
     const { theme, spaceId } = this.effectiveThemeForActiveSpace()
@@ -4881,14 +4894,17 @@ export class BrowserEngine {
         backgroundThrottling: true
       }
     })
-    // Light Chromium base unless the active Space forces Dark for websites
-    // (Auto follows prefers-color-scheme only; a dark base must never bleed
-    // through pages that rely on the UA canvas).
-    view.setBackgroundColor(
-      websiteViewBackground(normalizeWebsiteTheme(storeManager.get().settings.websiteTheme))
-    )
+    // Start a new view on the UI-matched base in dark mode so an Auto/Light
+    // website cannot flash white before its first frame; light UI keeps the
+    // normal Chromium base. The real website base is restored once the page
+    // paints, so transparent pages still use the normal UA canvas.
+    const websiteTheme = normalizeWebsiteTheme(storeManager.get().settings.websiteTheme)
+    const finalBackground = websiteViewBackground(websiteTheme)
+    const initialBackground = prepaintWebsiteViewBackground(this.isLightUiMode(), websiteTheme)
+    view.setBackgroundColor(initialBackground)
 
     const wc = view.webContents
+    if (initialBackground !== finalBackground) this.pendingViewBackgrounds.add(wc.id)
     // SEC-01: sandboxed page view running the webview preload.
     registerSenderRole(wc, 'page')
     // App-wide WebRTC IP handling policy (local/LAN candidates hidden).
@@ -4898,6 +4914,7 @@ export class BrowserEngine {
     this.applyWebsiteThemeToWebContents(wc)
     const wcId = wc.id
     wc.once('destroyed', () => {
+      this.pendingViewBackgrounds.delete(wcId)
       this.websiteThemeCssKeys.delete(wcId)
       this.websiteThemeCssGen.delete(wcId)
     })
@@ -5354,6 +5371,34 @@ export class BrowserEngine {
       return new URL(a).href === new URL(b).href
     } catch {
       return a === b
+    }
+  }
+
+  /**
+   * Page preload first-paint acknowledgement. Only the tab's main frame for its
+   * current document may clear the temporary dark pre-paint base, so a late
+   * signal from a superseded page cannot restore the website background early.
+   */
+  handleWebviewPagePainted(sender: WebContents, payload: unknown): void {
+    if (!sender || sender.isDestroyed()) return
+    if (!this.pendingViewBackgrounds.has(sender.id)) return
+    const href =
+      payload && typeof payload === 'object' && typeof (payload as { href?: unknown }).href === 'string'
+        ? (payload as { href: string }).href
+        : ''
+    const current = sender.getURL()
+    if (!href || !current || !this.sameUrl(href, current)) return
+    this.pendingViewBackgrounds.delete(sender.id)
+    const baseBackground = websiteViewBackground(
+      normalizeWebsiteTheme(storeManager.get().settings.websiteTheme)
+    )
+    for (const entry of this.views.values()) {
+      if (entry.view.webContents === sender) {
+        if (!entry.view.webContents.isDestroyed()) {
+          entry.view.setBackgroundColor(baseBackground)
+        }
+        break
+      }
     }
   }
 
@@ -13220,10 +13265,11 @@ export class BrowserEngine {
     // Light/Auto stay on Chromium's white base, only Dark goes dark.
     const baseBackground = websiteViewBackground(next)
     for (const entry of this.views.values()) {
-      if (!entry.view.webContents.isDestroyed()) {
+      const viewWc = entry.view.webContents
+      if (!viewWc.isDestroyed() && !this.pendingViewBackgrounds.has(viewWc.id)) {
         entry.view.setBackgroundColor(baseBackground)
       }
-      this.applyWebsiteThemeToWebContents(entry.view.webContents)
+      this.applyWebsiteThemeToWebContents(viewWc)
     }
     if (this.peekView && !this.peekView.webContents.isDestroyed()) {
       this.applyWebsiteThemeToWebContents(this.peekView.webContents)
