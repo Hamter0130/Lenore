@@ -2185,7 +2185,9 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     let raw = memoryClipboardRef.current
     if (!raw) {
       try {
-        raw = (await navigator.clipboard?.readText()) || null
+        // Replace navigator.clipboard.readText() (blocked in privileged windows)
+        // with a main-mediated channel that only returns validated card payloads.
+        raw = (await window.lenore.readCaseCardClipboard()) || null
       } catch {
         raw = null
       }

@@ -27,6 +27,7 @@ import { createVaultAuthController, type VaultAuthController } from './vaultAuth
 import { createVaultOverlayWindow, type VaultOverlayWindow } from './vaultOverlayWindow'
 import { createAutofillController, type AutofillController } from './autofillController'
 import { canonicalHttpsOrigin } from '../shared/vaultAutofill'
+import { parseStrictCaseCardClipboard } from '../shared/caseFiles'
 import { createVaultManager, type VaultManager } from './vault/manager'
 import { nodeVaultFs } from './vault/store'
 import { createElectronVaultClipboard } from './vault/electronClipboard'
@@ -1332,6 +1333,24 @@ function registerIpc(eng: BrowserEngine): void {
   handle('vault:export', () => {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
     return vaultManager.exportVault()
+  })
+  // Case Files cross-window card paste (fix 1): privileged windows cannot read
+  // the clipboard directly, so main reads it and returns ONLY a strictly
+  // validated Case Card payload. Refuses anything while the clipboard holds a
+  // secret copied from the vault, however formatted; bare URL paste is
+  // intentionally no longer accepted.
+  handle('lenore:read-case-card', async () => {
+    if (!vaultManager) return null
+    let raw: unknown
+    try {
+      // Electron 45's main-process clipboard API is async.
+      raw = await clipboard.readText()
+    } catch {
+      return null
+    }
+    if (typeof raw !== 'string' || raw.length === 0) return null
+    if (vaultManager.isCopiedSecret(raw)) return null
+    return parseStrictCaseCardClipboard(raw)
   })
   // Phase 6 autofill: one-way page and overlay channels (ipcMain.on, no
   // reply). Page senders are re-bound to the live tab by WebContents in main

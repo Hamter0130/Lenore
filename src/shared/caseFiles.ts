@@ -1518,3 +1518,189 @@ export function parseCaseCardClipboard(raw: string): ParsedCaseClipboard | null 
 export function buildCaseCardClipboard(card: CaseCard): string {
   return JSON.stringify({ lenoreCaseCard: card })
 }
+
+// ---- Strict clipboard card validation (main-mediated cross-window paste) ----
+
+export const CASE_CARD_CLIPBOARD_MAX_CHARS = CASE_LIMITS.cardContentLength + 4000
+
+const CASE_CARD_REQUIRED_KEYS = [
+  'id',
+  'type',
+  'title',
+  'content',
+  'x',
+  'y',
+  'rot',
+  'priority'
+] as const
+const CASE_CARD_OPTIONAL_KEYS = [
+  'expanded',
+  'assetId',
+  'assetName',
+  'assetMime',
+  'assetDataUrl',
+  'url',
+  'snapshotDataUrl',
+  'lastCapturedAt',
+  'refreshIntervalSec'
+] as const
+const CASE_CARD_ALLOWED_KEYS = new Set<string>([
+  ...CASE_CARD_REQUIRED_KEYS,
+  ...CASE_CARD_OPTIONAL_KEYS
+])
+
+function isPlainFiniteNumberInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
+}
+
+/**
+ * Strict validator for the main-mediated Case Card clipboard channel.
+ *
+ * Accepts ONLY the exact { "lenoreCaseCard": CaseCard } envelope with known
+ * fields of the right types and within the model limits (no bare URLs, no
+ * unknown fields, no coercion or truncation). Returns the canonical JSON
+ * string for a valid card, or null for anything else.
+ */
+export function parseStrictCaseCardClipboard(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  if (raw.length === 0 || raw.length > CASE_CARD_CLIPBOARD_MAX_CHARS) return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > CASE_CARD_CLIPBOARD_MAX_CHARS) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+  if (!isRecord(parsed)) return null
+  const topKeys = Object.keys(parsed)
+  if (topKeys.length !== 1 || topKeys[0] !== 'lenoreCaseCard') return null
+  const rawCard = parsed.lenoreCaseCard
+  if (!isRecord(rawCard)) return null
+  for (const key of Object.keys(rawCard)) {
+    if (!CASE_CARD_ALLOWED_KEYS.has(key)) return null
+  }
+  const has = (key: string): boolean => Object.prototype.hasOwnProperty.call(rawCard, key)
+  for (const key of CASE_CARD_REQUIRED_KEYS) {
+    if (!has(key)) return null
+  }
+
+  const id = rawCard.id
+  if (
+    typeof id !== 'string' ||
+    id.length === 0 ||
+    id.length > 80 ||
+    id.trim() !== id ||
+    /[\u0000-\u001f\u007f]/.test(id)
+  ) {
+    return null
+  }
+  const type = rawCard.type
+  if (!isCaseCardType(type)) return null
+  const title = rawCard.title
+  if (
+    typeof title !== 'string' ||
+    title.length > CASE_LIMITS.cardTitleLength ||
+    /[\r\n]/.test(title)
+  ) {
+    return null
+  }
+  const content = rawCard.content
+  if (typeof content !== 'string' || content.length > CASE_LIMITS.cardContentLength) return null
+  if (type === 'capture') {
+    if (content !== '') return null
+  } else if (type === 'image') {
+    if (content !== '' && normalizeCaseUrl(content) !== content) return null
+  } else if (type === 'link' || type === 'webpage') {
+    if (content !== '' && (content.length > 2048 || normalizeCaseUrl(content) !== content)) {
+      return null
+    }
+  }
+  const x = rawCard.x
+  if (!isPlainFiniteNumberInRange(x, -100000, 100000)) return null
+  const y = rawCard.y
+  if (!isPlainFiniteNumberInRange(y, -100000, 100000)) return null
+  const rot = rawCard.rot
+  if (!isPlainFiniteNumberInRange(rot, -12, 12)) return null
+  const priority = rawCard.priority
+  if (!isCasePriority(priority)) return null
+
+  const card: CaseCard = { id, type, title, content, x, y, rot, priority }
+
+  if (has('expanded')) {
+    if (type !== 'note' || rawCard.expanded !== true) return null
+    card.expanded = true
+  }
+
+  const assetKeys = ['assetId', 'assetName', 'assetMime', 'assetDataUrl']
+  if (assetKeys.some(has)) {
+    if (type !== 'image' && type !== 'pdf') return null
+    if (!has('assetId') || !isCaseAssetId(rawCard.assetId)) return null
+    card.assetId = rawCard.assetId
+    if (!has('assetName')) return null
+    const assetName = rawCard.assetName
+    if (
+      typeof assetName !== 'string' ||
+      assetName.length === 0 ||
+      assetName.length > 120 ||
+      assetName.trim() !== assetName ||
+      /[\r\n]/.test(assetName)
+    ) {
+      return null
+    }
+    card.assetName = assetName
+    if (!has('assetMime')) return null
+    const assetMime = rawCard.assetMime
+    if (
+      typeof assetMime !== 'string' ||
+      assetMime.length === 0 ||
+      assetMime.length > 80 ||
+      assetMime.trim() !== assetMime
+    ) {
+      return null
+    }
+    card.assetMime = assetMime
+    if (has('assetDataUrl')) {
+      if (type !== 'image') return null
+      const dataUrl = rawCard.assetDataUrl
+      const normalized = normalizeCaseAssetDataUrl(dataUrl)
+      if (typeof dataUrl !== 'string' || normalized !== dataUrl) return null
+      card.assetDataUrl = dataUrl
+    }
+  }
+
+  const captureKeys = ['url', 'snapshotDataUrl', 'lastCapturedAt', 'refreshIntervalSec']
+  if (captureKeys.some(has)) {
+    if (type !== 'capture') return null
+    if (has('url')) {
+      const url = rawCard.url
+      if (typeof url !== 'string' || normalizeCaseUrl(url) !== url) return null
+      card.url = url
+    }
+    if (has('snapshotDataUrl')) {
+      const snapshot = rawCard.snapshotDataUrl
+      const normalized = normalizeCaseAssetDataUrl(snapshot)
+      if (typeof snapshot !== 'string' || normalized !== snapshot) return null
+      card.snapshotDataUrl = snapshot
+    }
+    if (has('lastCapturedAt')) {
+      const capturedAt = rawCard.lastCapturedAt
+      if (typeof capturedAt !== 'number' || !Number.isFinite(capturedAt) || capturedAt <= 0) {
+        return null
+      }
+      card.lastCapturedAt = capturedAt
+    }
+    if (has('refreshIntervalSec')) {
+      const refresh = rawCard.refreshIntervalSec
+      if (
+        typeof refresh !== 'number' ||
+        !(CAPTURE_REFRESH_OPTIONS as readonly number[]).includes(refresh)
+      ) {
+        return null
+      }
+      card.refreshIntervalSec = refresh
+    }
+  }
+
+  return JSON.stringify({ lenoreCaseCard: card })
+}

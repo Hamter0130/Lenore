@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url'
 import type { WebContents } from 'electron'
 import { registerSenderRole, revokeSenderRole } from './senderGuard.ts'
+import { installPrivilegedPermissionHandlers } from './privilegedPermissions.ts'
 
 /**
  * SEC-01 Phase 2: navigation & attachment guards for privileged views.
@@ -215,10 +216,22 @@ export function createExtensionPopupUrlGuard(popupUrl: string): (rawUrl: string)
  */
 export function hardenPrivilegedWebContents(
   webContents: WebContents,
-  options: { role: PrivilegedRole; isAllowedUrl: (url: string) => boolean }
+  options: {
+    role: PrivilegedRole
+    isAllowedUrl: (url: string) => boolean
+    /** Deny every permission (auth/overlay) instead of clipboard reads only. */
+    denyAllPermissions?: boolean
+  }
 ): void {
   const { role, isAllowedUrl } = options
   registerSenderRole(webContents, role)
+
+  // Fix 1: privileged renderers have no permission UI, so install fail-closed
+  // session handlers. Space sessions owned by permissionManager are skipped.
+  const session = (webContents as unknown as { session?: unknown }).session
+  if (session) {
+    installPrivilegedPermissionHandlers(session, options.denyAllPermissions ? 'all' : 'clipboard')
+  }
 
   webContents.on('will-navigate', (event, url) => {
     if (isAllowedUrl(url)) return
@@ -293,7 +306,7 @@ export function hardenVaultOverlayWebContents(
 ): void {
   const { isAllowedUrl } = options
   const role: PrivilegedRole = 'vault-overlay'
-  hardenPrivilegedWebContents(webContents, { role, isAllowedUrl })
+  hardenPrivilegedWebContents(webContents, { role, isAllowedUrl, denyAllPermissions: true })
 
   webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
@@ -317,21 +330,4 @@ export function hardenVaultOverlayWebContents(
     )
   })
 
-  // No permission prompt can ever be granted from the overlay: notifications,
-  // clipboard reads, media, geolocation, etc. are all refused outright.
-  const anyWebContents = webContents as unknown as {
-    session?: {
-      setPermissionCheckHandler?: (handler: () => boolean) => void
-      setPermissionRequestHandler?: (
-        handler: (wc: unknown, permission: string, callback: (allowed: boolean) => void) => void
-      ) => void
-    }
-  }
-  const session = anyWebContents.session
-  if (session && typeof session.setPermissionCheckHandler === 'function') {
-    session.setPermissionCheckHandler(() => false)
-  }
-  if (session && typeof session.setPermissionRequestHandler === 'function') {
-    session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
-  }
 }

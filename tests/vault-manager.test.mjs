@@ -752,6 +752,36 @@ test('copy writes protected clipboard, reports only status and auto-clears on ti
   await timers.advance(5000)
 }))
 
+test('isCopiedSecret flags raw and reformatted copies of the copied vault secret', withTempDir(async (dir) => {
+  const setup = makeSetup(dir, { clipboardClearMs: 5000, autoLockMs: 60000 })
+  const { manager, clipboard, timers } = setup
+  await createUnlocked(setup)
+  const id = await addEntry(manager)
+
+  // Nothing copied yet: even the future secret is not flagged.
+  assert.equal(manager.isCopiedSecret(PASSWORD_A), false)
+  assert.equal(manager.isCopiedSecret(''), false)
+  assert.equal(manager.isCopiedSecret(null), false)
+
+  assert.equal((await manager.copy(id, 'password')).ok, true)
+  assert.equal(clipboard.text, PASSWORD_A)
+  assert.equal(manager.isCopiedSecret(PASSWORD_A), true)
+  assert.equal(manager.isCopiedSecret(' ' + PASSWORD_A + '\n'), true)
+  assert.equal(manager.isCopiedSecret(JSON.stringify({ lenoreCaseCard: { content: PASSWORD_A } })), true)
+  assert.equal(manager.isCopiedSecret(JSON.stringify({ around: 'prefix ' + PASSWORD_A })), true)
+  assert.equal(manager.isCopiedSecret(JSON.stringify(PASSWORD_A)), true)
+  assert.equal(manager.isCopiedSecret('FAKE-PASSWORD-B'), false)
+  assert.equal(manager.isCopiedSecret('unrelated clipboard text'), false)
+
+  // Still refused after the pending timer expires (secret was overwritten with
+  // a card that embeds it; the clipboard itself holds the secret formatted).
+  clipboard.text = JSON.stringify({ lenoreCaseCard: { content: PASSWORD_A } })
+  await timers.advance(5000)
+  assert.equal(manager.isCopiedSecret(JSON.stringify({ lenoreCaseCard: { content: PASSWORD_A } })), true)
+  assert.equal(manager.isCopiedSecret(JSON.stringify({ lenoreCaseCard: { content: 'safe' } })), false)
+  assert.equal(manager.isCopiedSecret(''), false)
+}))
+
 test('unverified clipboard exclusion sets and clears the clipboard warning', withTempDir(async (dir) => {
   const setup = makeSetup(dir, { clipboardPair: makeFakeClipboard({ rawMode: 'missing' }) })
   const { manager, clipboard } = setup

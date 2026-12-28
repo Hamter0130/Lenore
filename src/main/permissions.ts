@@ -1,4 +1,5 @@
 import { BrowserWindow, dialog, type Session, type WebContents } from 'electron'
+import { markManagedSession } from './privilegedPermissions'
 
 // ---------------------------------------------------------------------------
 // Site permission policy
@@ -146,6 +147,9 @@ class PermissionManager {
   install(ses: Session, partition: string): void {
     if (this.installed.has(partition)) return
     this.installed.add(partition)
+    // This session's permission handlers belong to the Space permission
+    // manager; privileged-view hardening must never overwrite them.
+    markManagedSession(ses)
 
     ses.setPermissionRequestHandler((wc, permission, callback, details) => {
       const detailObj = details as { mediaTypes?: string[]; requestingUrl?: string; securityOrigin?: string }

@@ -394,6 +394,8 @@ export class VaultManager {
   private autoLockTimer: TimerHandle | null = null
   private clipboardTimer: TimerHandle | null = null
   private pendingClipboard: PendingClipboard | null = null
+  /** Last secret copied to the clipboard; used to refuse Case Card reads while it is present. */
+  private lastCopiedSecret: string | null = null
   private clipboardWarning = false
   private activeAuthAbort: AbortController | null = null
   private pendingImport: PendingImport | null = null
@@ -502,7 +504,8 @@ export class VaultManager {
     } catch {
       // The auth window may already be gone.
     }
-    await this.clearClipboardIfOurs()
+    const cleared = await this.clearClipboardIfOurs()
+    if (cleared) this.lastCopiedSecret = null
   }
 
   private touchActivity(): void {
@@ -555,12 +558,34 @@ export class VaultManager {
 
   // --- clipboard -----------------------------------------------------------
 
-  private async clearClipboardTextIfMatches(text: string): Promise<void> {
+  private async clearClipboardTextIfMatches(text: string): Promise<boolean> {
     try {
       if ((await this.clipboard.readText()) === text) await this.clipboard.clear()
+      return true
     } catch {
       // Never clobber the user's clipboard when the contents cannot be read.
+      return false
     }
+  }
+
+  /**
+   * True while the clipboard holds (or is formatted around) a secret copied
+   * from the vault. The main-mediated Case Card paste channel refuses to
+   * return anything in that state, however the secret is formatted.
+   */
+  isCopiedSecret(raw: unknown): boolean {
+    if (typeof raw !== 'string' || raw.length === 0) return false
+    const candidates: string[] = []
+    if (this.pendingClipboard) candidates.push(this.pendingClipboard.text)
+    if (this.lastCopiedSecret) candidates.push(this.lastCopiedSecret)
+    for (const secret of candidates) {
+      if (!secret) continue
+      if (raw === secret || raw.includes(secret)) return true
+      if (raw.trim() === secret.trim()) return true
+      const escaped = JSON.stringify(secret).slice(1, -1)
+      if (escaped.length > 0 && escaped !== secret && raw.includes(escaped)) return true
+    }
+    return false
   }
 
   private scheduleClipboardClear(text: string): void {
@@ -582,15 +607,15 @@ export class VaultManager {
     await this.clearClipboardTextIfMatches(pending.text)
   }
 
-  private async clearClipboardIfOurs(): Promise<void> {
+  private async clearClipboardIfOurs(): Promise<boolean> {
     if (this.clipboardTimer !== null) {
       this.clearTimer(this.clipboardTimer)
       this.clipboardTimer = null
     }
     const pending = this.pendingClipboard
     this.pendingClipboard = null
-    if (!pending) return
-    await this.clearClipboardTextIfMatches(pending.text)
+    if (!pending) return true
+    return this.clearClipboardTextIfMatches(pending.text)
   }
 
   // --- rate limiting -------------------------------------------------------
@@ -1016,6 +1041,7 @@ export class VaultManager {
         await this.clearClipboardTextIfMatches(secret)
         return { ok: false, error: 'locked' }
       }
+      this.lastCopiedSecret = secret
       this.scheduleClipboardClear(secret)
       this.clipboardWarning = !verified.historyExcluded
       return {

@@ -145,6 +145,13 @@ export const shellBridge = {
   openLenoreMini: (url?: string, spaceId?: string): Promise<string> =>
     ipcRenderer.invoke('lenore:open-mini', { url, spaceId }),
 
+  /**
+   * Case Files cross-window paste: main reads the clipboard and returns only a
+   * strictly validated Case Card payload, or null (no raw clipboard access).
+   */
+  readCaseCardClipboard: (): Promise<string | null> =>
+    ipcRenderer.invoke('lenore:read-case-card'),
+
   // Peek & Lenore Mini
   openPeek: (url: string, sourceTabId?: string | null): Promise<void> =>
     ipcRenderer.invoke('lenore:open-peek', { url, sourceTabId }),

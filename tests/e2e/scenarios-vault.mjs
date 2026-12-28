@@ -761,10 +761,277 @@ async function exportImport(ctx) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 6b. Privileged windows cannot read the system clipboard. The shell, auth and
+//     overlay windows are denied clipboard-read through their session permission
+//     handlers; execCommand('paste'), synthetic paste events and IPC cannot read
+//     it either. The main-mediated Case Card channel accepts only a strict card
+//     payload and refuses anything while the clipboard holds a vault secret,
+//     however it is formatted. Space web pages keep their own permission flow.
+// ---------------------------------------------------------------------------
+async function evaluateOn(cdp, expression, userGesture = false) {
+  const r = await cdp.send('Runtime.evaluate', {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+    userGesture
+  })
+  if (r.exceptionDetails) {
+    throw new Error(
+      'evaluate failed: ' +
+        (r.exceptionDetails.exception?.description || r.exceptionDetails.text || 'unknown')
+    )
+  }
+  return r.result?.value
+}
+
+const CLIPBOARD_READ_EXPR = `navigator.clipboard.readText().then((v) => ({ ok: true, value: v })).catch((e) => ({ ok: false, name: e && e.name, message: e && e.message }))`
+const CLIPBOARD_READ_ITEMS_EXPR = `navigator.clipboard.read().then((items) => ({ ok: true, count: items.length })).catch((e) => ({ ok: false, name: e && e.name }))`
+const CLIPBOARD_PERMISSION_EXPR = `navigator.permissions.query({ name: 'clipboard-read' }).then((s) => s.state).catch((e) => 'ERR:' + (e && e.message))`
+const EXEC_PASTE_EXPR = `(() => {
+  const input = document.createElement('input');
+  input.id = '__lenore_paste_probe';
+  input.style.position = 'fixed';
+  input.style.opacity = '0';
+  document.body.appendChild(input);
+  input.focus();
+  let ok = false;
+  try { ok = document.execCommand('paste'); } catch { ok = false; }
+  const value = input.value;
+  input.remove();
+  return { ok, len: value.length, value };
+})()`
+const PASTE_EVENT_EXPR = `(() => {
+  let seen = 'NO_EVENT';
+  const listener = (e) => {
+    try {
+      seen = e.clipboardData ? e.clipboardData.getData('text/plain') : 'NO_CLIPBOARD_DATA';
+    } catch {
+      seen = 'CLIPBOARD_DATA_ERROR';
+    }
+  };
+  window.addEventListener('paste', listener, true);
+  const input = document.createElement('input');
+  input.style.position = 'fixed';
+  input.style.opacity = '0';
+  document.body.appendChild(input);
+  input.focus();
+  try {
+    input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true }));
+  } catch {
+    input.dispatchEvent(new Event('paste', { bubbles: true, cancelable: true }));
+  }
+  input.remove();
+  window.removeEventListener('paste', listener, true);
+  return seen;
+})()`
+
+async function assertClipboardReadBlocked(cdp, label) {
+  for (const gesture of [false, true]) {
+    const read = await evaluateOn(cdp, CLIPBOARD_READ_EXPR, gesture)
+    assert.equal(read.ok, false, label + ': clipboard.readText must be denied (gesture=' + gesture + '): ' + JSON.stringify(read))
+    assert.equal(read.value, undefined)
+  }
+  const items = await evaluateOn(cdp, CLIPBOARD_READ_ITEMS_EXPR, true)
+  assert.equal(items.ok, false, label + ': clipboard.read must be denied: ' + JSON.stringify(items))
+  const state = await evaluateOn(cdp, CLIPBOARD_PERMISSION_EXPR, false)
+  assert.notEqual(state, 'granted', label + ': clipboard-read permission must not be granted')
+  assert.equal(state, 'denied', label + ': clipboard-read permission state: ' + JSON.stringify(state))
+  const paste = await evaluateOn(cdp, EXEC_PASTE_EXPR, true)
+  assert.equal(paste.ok, false, label + ': execCommand paste must fail: ' + JSON.stringify(paste))
+  assert.equal(paste.len, 0, label + ': execCommand paste must not fill input: ' + JSON.stringify(paste))
+  const seen = await evaluateOn(cdp, PASTE_EVENT_EXPR, true)
+  assert.equal(seen, 'NO_CLIPBOARD_DATA', label + ': paste event must not expose clipboard text: ' + JSON.stringify(seen))
+}
+
+const VALID_CASE_CARD = {
+  id: 'c-e2e-card-1',
+  type: 'link',
+  title: 'E2E Card',
+  content: 'https://example.com/',
+  x: 120,
+  y: 90,
+  rot: 2,
+  priority: 'medium'
+}
+const SECRET_FORMATTED_CARD = {
+  id: 'c-secret-card-9',
+  type: 'sticky',
+  title: 'Secret shaped',
+  content: 'x',
+  x: 0,
+  y: 0,
+  rot: 0,
+  priority: 'low'
+}
+
+async function privilegedClipboard(ctx) {
+  const s = await H.startApp(ctx, 'privileged-clipboard', {
+    env: { LENORE_E2E_CLIPBOARD_CLEAR_MS: '30000' }
+  })
+  try {
+    await A.createVault(s.port, s.shell)
+    const secretPassword = 'FAKE-PASSWORD-PRIV-1'
+    assert.equal(
+      (await A.vaultSave(s.shell, {
+        title: 'Priv Entry',
+        url: 'https://localhost:8443/',
+        username: 'priv@example.test',
+        password: secretPassword
+      })).ok,
+      true
+    )
+    const formattedSecret = JSON.stringify({ lenoreCaseCard: SECRET_FORMATTED_CARD })
+    assert.equal(
+      (await A.vaultSave(s.shell, {
+        title: 'Card Shaped Secret',
+        url: 'https://localhost:8443/',
+        username: 'cardshape@example.test',
+        password: formattedSecret
+      })).ok,
+      true
+    )
+    const entry = await H.entryByUsername(s.shell, 'priv@example.test')
+    const cardEntry = await H.entryByUsername(s.shell, 'cardshape@example.test')
+    assert.ok(entry && cardEntry)
+
+    H.clipboardWriteText('PRE-EXISTING-PRIV-CLIP')
+    const copy = await A.vaultCopy(s.shell, entry.id, 'password')
+    assert.equal(copy.ok, true)
+    assert.equal((await H.clipboardRead()).text, secretPassword)
+
+    // Shell must not be able to read the copied secret by any route.
+    await assertClipboardReadBlocked(s.shell, 'shell')
+    const shellRead = await evaluateOn(
+      s.shell,
+      'window.lenore.readCaseCardClipboard().then((v) => v === null ? null : String(v).slice(0, 120))',
+      true
+    )
+    assert.equal(shellRead, null, 'card channel must refuse while clipboard holds a vault secret')
+
+    // A vault secret reformatted inside a valid card payload is still refused.
+    H.clipboardWriteText(
+      JSON.stringify({
+        lenoreCaseCard: {
+          id: 'c-formatted-secret',
+          type: 'note',
+          title: 'Reformatted',
+          content: 'prefix ' + secretPassword + ' suffix',
+          x: 1,
+          y: 2,
+          rot: 0,
+          priority: 'medium'
+        }
+      })
+    )
+    const formattedRead = await evaluateOn(
+      s.shell,
+      'window.lenore.readCaseCardClipboard().then((v) => v === null ? null : String(v).slice(0, 120))',
+      true
+    )
+    assert.equal(formattedRead, null, 'card channel must refuse a formatted copy of the vault secret')
+
+    // Even a vault secret that is itself a syntactically exact card payload is refused.
+    H.clipboardClear()
+    const cardShapeCopy = await A.vaultCopy(s.shell, cardEntry.id, 'password')
+    assert.equal(cardShapeCopy.ok, true)
+    assert.equal((await H.clipboardRead()).text, formattedSecret)
+    const cardShapeRead = await evaluateOn(
+      s.shell,
+      'window.lenore.readCaseCardClipboard().then((v) => v === null ? null : String(v).slice(0, 120))',
+      true
+    )
+    assert.equal(cardShapeRead, null, 'card channel must refuse a vault secret formatted as a card')
+
+    // Outside the vault, a valid card payload still cross-window pastes.
+    H.clipboardClear()
+    const emptyRead = await evaluateOn(s.shell, 'window.lenore.readCaseCardClipboard()', true)
+    assert.equal(emptyRead, null)
+    const validPayload = JSON.stringify({ lenoreCaseCard: VALID_CASE_CARD })
+    H.clipboardWriteText(validPayload)
+    const validRead = await evaluateOn(s.shell, 'window.lenore.readCaseCardClipboard()', true)
+    assert.equal(validRead, validPayload, 'valid card payload should be returned canonically')
+    assert.deepEqual(JSON.parse(validRead), { lenoreCaseCard: VALID_CASE_CARD })
+
+    // Bad payloads (including bare URLs, intentionally no longer supported) are refused.
+    for (const raw of [
+      'https://example.com/',
+      'just text',
+      JSON.stringify({ lenoreCaseCard: { ...VALID_CASE_CARD, extra: true } }),
+      JSON.stringify({ lenoreCaseCard: VALID_CASE_CARD, extra: true }),
+      JSON.stringify({ lenoreCaseCard: { ...VALID_CASE_CARD, id: '' } }),
+      JSON.stringify({ lenoreCaseCard: { ...VALID_CASE_CARD, x: 999999 } })
+    ]) {
+      H.clipboardWriteText(raw)
+      const out = await evaluateOn(s.shell, 'window.lenore.readCaseCardClipboard()', true)
+      assert.equal(out, null, 'invalid card payload must be refused: ' + raw.slice(0, 80))
+    }
+
+    // Auth window: deny-all permissions, no clipboard read.
+    H.clipboardWriteText(secretPassword)
+    const opened = await A.openAuth(s.shell, 'unlock')
+    assert.equal(opened.ok, true)
+    const auth = await A.connectAuthReady(s.port)
+    try {
+      await assertClipboardReadBlocked(auth, 'auth')
+      // Auth window has no vault bridge and cannot call the shell-only channel.
+      const authCall = await evaluateOn(
+        auth,
+        'typeof window.lenore',
+        false
+      )
+      assert.equal(authCall, 'undefined')
+      // Schedule cancel after the CDP reply so closing the auth window cannot
+      // close our socket while the evaluate call is still pending.
+      await auth.eval('setTimeout(() => { window.vaultAuth.cancel() }, 100); "scheduled"')
+    } finally {
+      auth.close()
+    }
+    await A.waitAuthClosed(s.port)
+
+    // Space web pages keep their own permission manager (not deny-all).
+    const tabId = await A.newTab(s.shell, 'https://localhost:8443/')
+    assert.ok(tabId)
+    const tab = await A.connectTab(s.port, 'localhost:8443')
+    try {
+      await waitFor(
+        async () =>
+          await tab.eval(
+            "location.href.includes('localhost:8443') && document.readyState === 'complete' && Boolean(navigator.clipboard)"
+          ),
+        { label: 'privileged-clipboard test page ready', timeout: 15000, interval: 100 }
+      )
+      const pageInfo = await tab.send('Runtime.evaluate', {
+        expression: `Promise.all([
+          navigator.permissions.query({ name: 'notifications' }).then((s) => 'state:' + s.state).catch((e) => 'ERR:' + (e && e.message)),
+          navigator.permissions.query({ name: 'clipboard-read' }).then((s) => 'state:' + s.state).catch((e) => 'ERR:' + (e && e.message)),
+          navigator.clipboard.writeText('PAGE-WRITE-OK').then(() => 'write:ok').catch((e) => 'write:ERR:' + (e && e.name))
+        ])`,
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: false
+      })
+      assert.equal(pageInfo.exceptionDetails, undefined, JSON.stringify(pageInfo.exceptionDetails))
+      const [notifications, clipRead, clipWrite] = pageInfo.result.value
+      // Web pages are not under the privileged deny-all handlers: their query
+      // still resolves through the Space permission manager and clipboard
+      // writes remain allowed by default.
+      assert.match(notifications, /^state:/)
+      assert.match(clipRead, /^state:/)
+      assert.equal(clipWrite, 'write:ok')
+    } finally {
+      tab.close()
+    }
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
 export const VAULT_SCENARIOS = [
   { name: 'locking-events', run: lockingEvents, watchdogMs: 240000 },
   { name: 'locking-inactivity', run: lockingInactivity, watchdogMs: 120000 },
   { name: 'crash-recovery', run: crashRecovery, watchdogMs: 300000 },
   { name: 'clipboard', run: clipboard, watchdogMs: 150000 },
+  { name: 'privileged-clipboard', run: privilegedClipboard, watchdogMs: 240000 },
   { name: 'export-import', run: exportImport, watchdogMs: 300000 }
 ]
