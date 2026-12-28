@@ -41,7 +41,13 @@ export type VaultAuthResult = { ok: true } | { ok: false; error: VaultAuthErrorC
 
 /** Delete-all result returned only to the auth window after master-password verification. */
 export type VaultDeleteAllAuthResult =
-  | { ok: true; deleted: number; backupFileName: string | null }
+  | {
+      ok: true
+      deleted: number
+      backupFileName: string | null
+      /** True when the atomic delete committed even though the vault locked. */
+      lockedAfterWrite?: boolean
+    }
   | { ok: false; error: VaultAuthErrorCode }
 
 export type VaultImportPickResult =

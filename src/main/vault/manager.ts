@@ -1226,14 +1226,39 @@ export class VaultManager {
             kdf: opened.kdf,
             payload: nextPayload,
             fs: this.fs,
-            now: this.nowDate()
+            now: this.nowDate(),
+            isCancelled: () =>
+              generation !== this.lockGeneration ||
+              this.unlocked !== state ||
+              controller.signal.aborted
           })
         } catch (error) {
+          if (isVaultError(error) && error.code === 'cancelled') {
+            // The primary was not replaced. Drop the fresh timestamped backup
+            // so a cancelled/locked delete-all leaves no stray copy behind.
+            try {
+              await this.fs.unlink(backup.path)
+            } catch {
+              // Best effort: the leftover copy is still encrypted.
+            }
+            return {
+              ok: false,
+              error: generation !== this.lockGeneration ? 'locked' : 'cancelled'
+            }
+          }
           if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
           return { ok: false, error: this.failAuth(error, generation) }
         }
+        // saveVault returns normally only after the atomic replace completed;
+        // a concurrent lock now means the delete committed before the vault
+        // locked, never a failed delete with the primary already replaced.
         if (generation !== this.lockGeneration || this.unlocked !== state) {
-          return { ok: false, error: 'locked' }
+          return {
+            ok: true,
+            deleted,
+            backupFileName: backup.fileName,
+            lockedAfterWrite: true
+          }
         }
         state.payload = nextPayload
         this.entriesRevision += 1
