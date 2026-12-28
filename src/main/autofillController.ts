@@ -80,7 +80,7 @@ export type AutofillClassifyResult =
 
 export type AutofillCommitResult =
   | { ok: true; action: 'saved' | 'updated' }
-  | { ok: false; error: 'locked' | 'invalid-input' | 'io-error' }
+  | { ok: false; error: 'locked' | 'invalid-input' | 'io-error' | 'never-saved' }
 
 export interface AutofillVaultPort {
   isLocked(): boolean
@@ -1546,7 +1546,8 @@ export function createAutofillController(
       void Promise.resolve(promise)
         .then((result) => {
           const stillCurrent = captures.get(capture.tabId) === capture
-          const canNotify = !result.ok && stillCurrent && !vault.isLocked()
+          const canNotify =
+            !result.ok && result.error !== 'never-saved' && stillCurrent && !vault.isLocked()
           dropCapture(capture)
           if (canNotify) showNotice(prompt.tabId, SAVE_FAILED_NOTICE)
         })

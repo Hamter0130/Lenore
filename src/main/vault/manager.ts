@@ -64,7 +64,8 @@ import {
 } from '../../shared/vaultAuth.ts'
 import {
   canonicalHttpsOrigin,
-  hostFromOrigin
+  hostFromOrigin,
+  isOriginNeverSaved
 } from '../../shared/vaultAutofill.ts'
 import type {
   VaultChangedEvent,
@@ -117,6 +118,8 @@ export interface VaultManagerOptions {
   pickExportPath?: (suggestedName: string) => Promise<string | null>
   /** Open dialog for plaintext password CSV import (main reads it once). */
   pickCsvPath?: () => Promise<string | null>
+  /** Current never-save origins; checked again at capture commit time. */
+  getNeverSaveOrigins?: () => string[]
 }
 
 interface UnlockedState {
@@ -248,7 +251,7 @@ export type VaultCaptureClassifyResult =
 
 export type VaultCaptureCommitResult =
   | { ok: true; action: 'saved' | 'updated' }
-  | { ok: false; error: 'locked' | 'invalid-input' | 'io-error' }
+  | { ok: false; error: 'locked' | 'invalid-input' | 'io-error' | 'never-saved' }
 
 interface ParsedCaptureFields {
   origin: string
@@ -479,6 +482,7 @@ export class VaultManager {
   private readonly pickImportPath?: () => Promise<string | null>
   private readonly pickExportPath?: (suggestedName: string) => Promise<string | null>
   private readonly pickCsvPath?: () => Promise<string | null>
+  private readonly getNeverSaveOrigins: () => string[]
 
   private unlocked: UnlockedState | null = null
   private lockGeneration = 0
@@ -521,6 +525,7 @@ export class VaultManager {
     this.pickImportPath = options.pickImportPath
     this.pickExportPath = options.pickExportPath
     this.pickCsvPath = options.pickCsvPath
+    this.getNeverSaveOrigins = options.getNeverSaveOrigins ?? (() => [])
   }
 
   // --- lifecycle -----------------------------------------------------------
@@ -1030,6 +1035,12 @@ export class VaultManager {
     return this.enqueue(async (): Promise<VaultCaptureCommitResult> => {
       const state = this.unlocked
       if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      // Never-save is also enforced here, at the authoritative write path, so
+      // an origin added to the list while the capture prompt was open cannot
+      // still be saved.
+      if (isOriginNeverSaved(this.getNeverSaveOrigins(), parsed.origin)) {
+        return { ok: false, error: 'never-saved' }
+      }
 
       const existing = state.payload.entries
         .filter((entry) => entry.origin === parsed.origin && entry.username === parsed.username)

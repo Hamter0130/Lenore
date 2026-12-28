@@ -281,6 +281,7 @@ function bootstrapApp(): void {
       fs: wrapVaultFs(nodeVaultFs),
       autoLockMs: vaultTiming.autoLockMs,
       clipboardClearMs: vaultTiming.clipboardClearMs,
+      getNeverSaveOrigins: () => storeManager.getVaultNeverSaveOrigins(),
       emit: (channel, payload) => {
         // Autofill overlay reacts to lock/change before the shell re-renders.
         try {

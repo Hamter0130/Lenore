@@ -2422,6 +2422,43 @@ test('vault modules stay Electron-free, network-free and silent (except the adap
   assert.doesNotMatch(shellBridge, /vault:reveal/)
 })
 
+test('commitCapture refuses an origin on the never-save list at write time', withTempDir(async (dir) => {
+  let origins = []
+  const clipboardPair = makeFakeClipboard()
+  const timers = makeFakeTimers()
+  const manager = createVaultManager({
+    dir,
+    clipboard: clipboardPair.port,
+    kdfFactory: () => makeFastKdf(),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    autoLockMs: 60000,
+    getNeverSaveOrigins: () => origins
+  })
+  assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+  // The origin is added to the never-save list after classification/prompt
+  // time; the authoritative write path must still refuse it.
+  origins = ['https://alpha.example.test']
+  assert.deepEqual(
+    await manager.commitCapture('https://alpha.example.test', 'alice', Buffer.from('FAKE-NEVER-PW')),
+    { ok: false, error: 'never-saved' }
+  )
+  assert.deepEqual((await manager.list()).entries, [])
+  assert.equal(
+    (await manager.classifyCapture('https://alpha.example.test', 'alice', Buffer.from('FAKE-NEVER-PW'))).ok,
+    true
+  )
+  // Other origins still save normally.
+  assert.deepEqual(
+    await manager.commitCapture('https://beta.example.test', 'bob', Buffer.from('FAKE-OTHER-PW')),
+    { ok: true, action: 'saved' }
+  )
+  assert.deepEqual(
+    (await manager.list()).entries.map((entry) => entry.username),
+    ['bob']
+  )
+}))
+
 test('save, remove and commitCapture abort before the atomic write when the vault locks mid-flight', withTempDir(async (dir) => {
   let gate = null
   let entered = null
