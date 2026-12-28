@@ -608,6 +608,30 @@ test('page preload autofill block is top-frame only, trusted-event gated and exp
   assert.doesNotMatch(vaultBlock, /console\.|localStorage|sessionStorage|indexedDB|document\.cookie/)
 })
 
+test('page preload field/form tokens fail closed without a Math.random fallback', () => {
+  const src = read('../src/preload/webViewPreload.ts')
+  const vaultAt = src.indexOf('Password-manager autofill (phase 6)')
+  const vaultBlock = src.slice(
+    vaultAt,
+    src.indexOf('Lenore Shields: fingerprinting protection', vaultAt)
+  )
+  // Tokens gate hints, capture and fill; a non-CSPRNG or predictable token
+  // would let page script guess them, so failure must abort instead.
+  assert.doesNotMatch(vaultBlock, /Math\.random/)
+  assert.match(vaultBlock, /function vaultRandomToken\(\): string \| null \{/)
+  assert.match(
+    vaultBlock,
+    /function vaultRandomToken\(\): string \| null \{[\s\S]*?try \{\s*crypto\.getRandomValues\(bytes\)\s*\} catch \{\s*return null\s*\}[\s\S]*?return out/
+  )
+  assert.match(vaultBlock, /function vaultScopeTokenFor\(scope: Element\): string \| null \{/)
+  assert.match(
+    vaultBlock,
+    /function vaultMetaFor\(el: HTMLInputElement\): \{ fieldToken: string; scopeToken: string \} \| null \{/
+  )
+  assert.match(vaultBlock, /const meta = vaultMetaFor\(target\)\s*if \(!meta\) return/)
+  assert.match(vaultBlock, /const meta = vaultMetaFor\(passwordEl\)\s*if \(!meta\) return null/)
+})
+
 test('main wires autofill lifecycle, one-way handlers and never-save metadata safely', () => {
   const main = read('../src/main/index.ts')
   assert.match(main, /createVaultOverlayWindow\(\{/)

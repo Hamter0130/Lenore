@@ -506,12 +506,14 @@ const VAULT_FORM_GONE_MS = 500
 const VAULT_FORM_GONE_POLL_MS = 100
 const VAULT_FORM_GONE_WATCH_MAX_MS = 15000
 
-function vaultRandomToken(): string {
+// Never fall back to a non-cryptographic PRNG: predictable tokens would let
+// page script guess the field/form handles that gate hints, capture and fill.
+function vaultRandomToken(): string | null {
   const bytes = new Uint8Array(16)
   try {
     crypto.getRandomValues(bytes)
   } catch {
-    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256)
+    return null
   }
   let out = ''
   for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
@@ -705,22 +707,22 @@ function vaultScopeOf(el: Element): Element {
   return document.body ?? document.documentElement
 }
 
-function vaultScopeTokenFor(scope: Element): string {
-  let token = vaultScopeTokens.get(scope)
-  if (!token) {
-    token = vaultRandomToken()
-    vaultScopeTokens.set(scope, token)
-  }
+function vaultScopeTokenFor(scope: Element): string | null {
+  const existing = vaultScopeTokens.get(scope)
+  if (existing) return existing
+  const token = vaultRandomToken()
+  if (!token) return null
+  vaultScopeTokens.set(scope, token)
   return token
 }
 
-function vaultMetaFor(el: HTMLInputElement): { fieldToken: string; scopeToken: string } {
+function vaultMetaFor(el: HTMLInputElement): { fieldToken: string; scopeToken: string } | null {
   let meta = vaultFieldMeta.get(el)
   if (!meta) {
-    meta = {
-      fieldToken: vaultRandomToken(),
-      scopeToken: vaultScopeTokenFor(vaultScopeOf(el))
-    }
+    const fieldToken = vaultRandomToken()
+    const scopeToken = vaultScopeTokenFor(vaultScopeOf(el))
+    if (!fieldToken || !scopeToken) return null
+    meta = { fieldToken, scopeToken }
     vaultFieldMeta.set(el, meta)
     vaultFieldTokens.set(meta.fieldToken, el)
     if (vaultFieldTokens.size > 256) {
@@ -800,6 +802,8 @@ function vaultReportFieldFocus(target: HTMLInputElement): void {
   const kind = vaultHintEligible(target)
   if (!kind) return
   if (!vaultHasRecentActivation()) return
+  const meta = vaultMetaFor(target)
+  if (!meta) return
   if (vaultFocused && vaultFocused.el !== target) {
     ipcRenderer.send('lenore-page:field', {
       action: 'blur',
@@ -807,7 +811,6 @@ function vaultReportFieldFocus(target: HTMLInputElement): void {
       fieldToken: vaultFocused.token
     })
   }
-  const meta = vaultMetaFor(target)
   vaultFocused = { el: target, token: meta.fieldToken, kind }
   vaultSuggestionDismissed = false
   vaultSuggestionArmed = false
@@ -1041,6 +1044,7 @@ function vaultSnapshotLogin(scope: Element): VaultLoginSnapshot | null {
     if (usernameChars > VAULT_MAX_USERNAME_CHARS) return null
   }
   const meta = vaultMetaFor(passwordEl)
+  if (!meta) return null
   return {
     username,
     password,
