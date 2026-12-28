@@ -1,6 +1,10 @@
-import { BrowserWindow } from 'electron'
+import { app, BrowserWindow } from 'electron'
 import { getAppIcon } from './appIcon'
-import { createVaultAuthUrlGuard, hardenVaultAuthWebContents } from './navigationGuard'
+import {
+  createVaultAuthUrlGuard,
+  hardenVaultAuthWebContents,
+  resolveDevRendererUrl
+} from './navigationGuard'
 import {
   VAULT_AUTH_PARTITION,
   isVaultAuthMode,
@@ -141,8 +145,9 @@ export function createVaultAuthController(deps: {
     mode = requestedMode
     created.setMenuBarVisibility(false)
 
+    const devRendererUrl = resolveDevRendererUrl(deps.devRendererUrl, app.isPackaged)
     hardenVaultAuthWebContents(created.webContents, {
-      isAllowedUrl: createVaultAuthUrlGuard(deps.authHtmlPath, deps.devRendererUrl)
+      isAllowedUrl: createVaultAuthUrlGuard(deps.authHtmlPath, devRendererUrl, { isPackaged: app.isPackaged })
     })
 
     created.on('closed', () => {
@@ -156,8 +161,8 @@ export function createVaultAuthController(deps: {
       if (!created.isDestroyed()) created.show()
     })
 
-    if (deps.devRendererUrl) {
-      const base = deps.devRendererUrl.replace(/\/+$/, '')
+    if (devRendererUrl) {
+      const base = devRendererUrl.replace(/\/+$/, '')
       void created
         .loadURL(
           `${base}/vault-auth.html?mode=${encodeURIComponent(requestedMode)}&skin=${skin}`

@@ -1,5 +1,9 @@
-import { BrowserWindow, type Rectangle, type WebContents } from 'electron'
-import { createVaultOverlayUrlGuard, hardenVaultOverlayWebContents } from './navigationGuard'
+import { app, BrowserWindow, type Rectangle, type WebContents } from 'electron'
+import {
+  createVaultOverlayUrlGuard,
+  hardenVaultOverlayWebContents,
+  resolveDevRendererUrl
+} from './navigationGuard'
 import {
   VAULT_OVERLAY_PARTITION,
   VAULT_OVERLAY_STATE_CHANNEL,
@@ -72,8 +76,9 @@ export function createVaultOverlayWindow(deps: {
 
   const loadDocument = (current: BrowserWindow): void => {
     const skin = loadedSkin
-    if (deps.devRendererUrl) {
-      const base = deps.devRendererUrl.replace(/\/+$/, '')
+    const devRendererUrl = resolveDevRendererUrl(deps.devRendererUrl, app.isPackaged)
+    if (devRendererUrl) {
+      const base = devRendererUrl.replace(/\/+$/, '')
       void current
         .loadURL(`${base}/vault-overlay.html?skin=${encodeURIComponent(skin)}`)
         .catch(() => {})
@@ -142,8 +147,9 @@ export function createVaultOverlayWindow(deps: {
     created.setMenuBarVisibility(false)
     created.setAlwaysOnTop(false)
 
+    const devRendererUrl = resolveDevRendererUrl(deps.devRendererUrl, app.isPackaged)
     hardenVaultOverlayWebContents(created.webContents, {
-      isAllowedUrl: createVaultOverlayUrlGuard(deps.overlayHtmlPath, deps.devRendererUrl)
+      isAllowedUrl: createVaultOverlayUrlGuard(deps.overlayHtmlPath, devRendererUrl, { isPackaged: app.isPackaged })
     })
 
     created.webContents.on('did-finish-load', () => {

@@ -55,6 +55,23 @@ export function describeUrlForLog(rawUrl: string): string {
   }
 }
 
+export interface RendererUrlGuardOptions {
+  /** Packaged builds must never trust ELECTRON_RENDERER_URL. */
+  isPackaged?: boolean
+}
+
+/**
+ * Resolve the Vite dev-server URL from ELECTRON_RENDERER_URL. Packaged builds
+ * always ignore it (returns undefined), so a stray/attacker-controlled
+ * environment variable cannot redirect privileged windows to remote content.
+ */
+export function resolveDevRendererUrl(raw: unknown, isPackaged: boolean): string | undefined {
+  if (isPackaged) return undefined
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 /**
  * Allowlist predicate for the bundled renderer document. Production allows
  * only the exact renderer `index.html` file (query/hash ignored, so
@@ -63,7 +80,8 @@ export function describeUrlForLog(rawUrl: string): string {
  */
 export function createRendererUrlGuard(
   rendererHtmlPath: string,
-  rendererUrl?: string
+  rendererUrl?: string,
+  options: RendererUrlGuardOptions = {}
 ): (rawUrl: string) => boolean {
   const fileUrl = pathToFileURL(rendererHtmlPath)
   const normalizePath = (pathname: string): string => {
@@ -78,9 +96,10 @@ export function createRendererUrlGuard(
   const allowedPath = normalizePath(fileUrl.pathname)
 
   let devOrigin: string | null = null
-  if (rendererUrl) {
+  const devUrl = resolveDevRendererUrl(rendererUrl, options.isPackaged === true)
+  if (devUrl) {
     try {
-      const dev = new URL(rendererUrl)
+      const dev = new URL(devUrl)
       if (dev.protocol === 'http:' || dev.protocol === 'https:') devOrigin = dev.origin
     } catch {
       devOrigin = null
@@ -113,14 +132,16 @@ export function createRendererUrlGuard(
  */
 export function createVaultAuthUrlGuard(
   authHtmlPath: string,
-  rendererUrl?: string
+  rendererUrl?: string,
+  options: RendererUrlGuardOptions = {}
 ): (rawUrl: string) => boolean {
-  const fileGuard = createRendererUrlGuard(authHtmlPath, undefined)
+  const fileGuard = createRendererUrlGuard(authHtmlPath, undefined, options)
 
   let devOrigin: string | null = null
-  if (rendererUrl) {
+  const devUrl = resolveDevRendererUrl(rendererUrl, options.isPackaged === true)
+  if (devUrl) {
     try {
-      const dev = new URL(rendererUrl)
+      const dev = new URL(devUrl)
       if (dev.protocol === 'http:' || dev.protocol === 'https:') devOrigin = dev.origin
     } catch {
       devOrigin = null
@@ -149,14 +170,16 @@ export function createVaultAuthUrlGuard(
  */
 export function createVaultOverlayUrlGuard(
   overlayHtmlPath: string,
-  rendererUrl?: string
+  rendererUrl?: string,
+  options: RendererUrlGuardOptions = {}
 ): (rawUrl: string) => boolean {
-  const fileGuard = createRendererUrlGuard(overlayHtmlPath, undefined)
+  const fileGuard = createRendererUrlGuard(overlayHtmlPath, undefined, options)
 
   let devOrigin: string | null = null
-  if (rendererUrl) {
+  const devUrl = resolveDevRendererUrl(rendererUrl, options.isPackaged === true)
+  if (devUrl) {
     try {
-      const dev = new URL(rendererUrl)
+      const dev = new URL(devUrl)
       if (dev.protocol === 'http:' || dev.protocol === 'https:') devOrigin = dev.origin
     } catch {
       devOrigin = null

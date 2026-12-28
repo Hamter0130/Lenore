@@ -196,7 +196,8 @@ import { registerSenderRole } from './senderGuard'
 import {
   createExtensionPopupUrlGuard,
   createRendererUrlGuard,
-  hardenPrivilegedWebContents
+  hardenPrivilegedWebContents,
+  resolveDevRendererUrl
 } from './navigationGuard'
 import { isTestCertificateTrusted } from '@lenore/test-support'
 import {
@@ -888,9 +889,10 @@ export class BrowserEngine {
   private isTrustedRendererUrl: (url: string) => boolean
 
   constructor(rendererUrl: string | undefined, rendererHtmlPath: string) {
-    this.rendererUrl = rendererUrl
+    // Packaged builds never trust ELECTRON_RENDERER_URL, even if main passed it.
+    this.rendererUrl = resolveDevRendererUrl(rendererUrl, app.isPackaged)
     this.rendererHtmlPath = rendererHtmlPath
-    this.isTrustedRendererUrl = createRendererUrlGuard(rendererHtmlPath, rendererUrl)
+    this.isTrustedRendererUrl = createRendererUrlGuard(rendererHtmlPath, this.rendererUrl, { isPackaged: app.isPackaged })
     adblockManager.setOnBlockedChange(() => this.scheduleStatsBroadcast())
     // Lenore Shields: per-tab fallback blocker counts, uBO bridge stats and
     // the active tab's poll feed all flow through the debounced stats tick.

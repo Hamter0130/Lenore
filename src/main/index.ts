@@ -22,7 +22,11 @@ import { storeManager } from './store'
 import { configureDrm } from './drm'
 import { IPC_ROLE_POLICIES } from './ipcPolicies'
 import { assertSenderRole, requireSenderRole, resolveSenderRole } from './senderGuard'
-import { createRendererUrlGuard, hardenPrivilegedWebContents } from './navigationGuard'
+import {
+  createRendererUrlGuard,
+  hardenPrivilegedWebContents,
+  resolveDevRendererUrl
+} from './navigationGuard'
 import { createVaultAuthController, type VaultAuthController } from './vaultAuthWindow'
 import { createVaultOverlayWindow, type VaultOverlayWindow } from './vaultOverlayWindow'
 import { createAutofillController, type AutofillController } from './autofillController'
@@ -206,7 +210,10 @@ function bootstrapApp(): void {
     // (loaded from file://, which sends Origin: null) and, during development,
     // the Vite dev server. Anything else gets the plain no-CORS response.
     const wallpaperCorsOrigins = new Set<string>(['null'])
-    const devRendererUrl = process.env['ELECTRON_RENDERER_URL']
+    const devRendererUrl = resolveDevRendererUrl(
+      process.env['ELECTRON_RENDERER_URL'],
+      app.isPackaged
+    )
     if (devRendererUrl) {
       try {
         wallpaperCorsOrigins.add(new URL(devRendererUrl).origin)
@@ -246,7 +253,7 @@ function bootstrapApp(): void {
     }
     mainWindow = createMainWindow()
     engine = new BrowserEngine(
-      process.env['ELECTRON_RENDERER_URL'],
+      resolveDevRendererUrl(process.env['ELECTRON_RENDERER_URL'], app.isPackaged),
       join(__dirname, '../renderer/index.html')
     )
     // Local-only password manager: main owns the keys, decrypted vault state,
@@ -313,7 +320,10 @@ function bootstrapApp(): void {
       getParentWindow: () => mainWindow,
       preloadPath: join(__dirname, '../preload/vaultAuthPreload.js'),
       authHtmlPath: join(__dirname, '../renderer/vault-auth.html'),
-      devRendererUrl: process.env['ELECTRON_RENDERER_URL'],
+      devRendererUrl: resolveDevRendererUrl(
+        process.env['ELECTRON_RENDERER_URL'],
+        app.isPackaged
+      ),
       getSkin: currentUiSkin,
       getVaultPresence: () =>
         vaultManager
@@ -332,7 +342,10 @@ function bootstrapApp(): void {
       getParentWindow: () => mainWindow,
       preloadPath: join(__dirname, '../preload/vaultOverlayPreload.js'),
       overlayHtmlPath: join(__dirname, '../renderer/vault-overlay.html'),
-      devRendererUrl: process.env['ELECTRON_RENDERER_URL'],
+      devRendererUrl: resolveDevRendererUrl(
+        process.env['ELECTRON_RENDERER_URL'],
+        app.isPackaged
+      ),
       getSkin: currentUiSkin
     })
     autofillController = createAutofillController({
@@ -645,10 +658,13 @@ function createMainWindow(): BrowserWindow {
   // SEC-01 Phase 2: the main browser window is the only `shell`-role sender,
   // and it may only ever navigate to the bundled renderer (or dev server URL).
   // Any other top-level navigation is blocked and revokes the shell role.
-  const devRendererUrl = process.env['ELECTRON_RENDERER_URL']
+  const devRendererUrl = resolveDevRendererUrl(
+    process.env['ELECTRON_RENDERER_URL'],
+    app.isPackaged
+  )
   hardenPrivilegedWebContents(win.webContents, {
     role: 'shell',
-    isAllowedUrl: createRendererUrlGuard(join(__dirname, '../renderer/index.html'), devRendererUrl)
+    isAllowedUrl: createRendererUrlGuard(join(__dirname, '../renderer/index.html'), devRendererUrl, { isPackaged: app.isPackaged })
   })
 
   // Geometry events fired while the window is still being constructed or
@@ -699,7 +715,7 @@ function createMainWindow(): BrowserWindow {
     }
   })
 
-  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  const devUrl = devRendererUrl
   if (devUrl) {
     void win.loadURL(devUrl)
   } else {
