@@ -22,10 +22,11 @@ import {
   restoreFromBackup,
   saveCsvCleanup,
   saveVault,
+  writeCsvCleanupBytes,
   type VaultFs
 } from './store.ts'
 import { createDefaultArgon2idSpec } from './kdf.ts'
-import { openEnvelopeWithKey } from './crypto.ts'
+import { openEnvelopeWithKey, sealCsvCleanupWithKey } from './crypto.ts'
 import {
   MAX_ENTRIES,
   MAX_ENVELOPE_BYTES,
@@ -1614,6 +1615,15 @@ export class VaultManager {
         return { ok: false, error: 'locked' }
       }
       this.touchActivity()
+      // Seal the cleanup sidecar before the write starts. If the vault locks
+      // once the final atomic replace is underway the in-memory key is zeroed,
+      // but these already-sealed bytes still decrypt under that key on unlock.
+      let sealedCleanup: Buffer | null = null
+      try {
+        sealedCleanup = sealCsvCleanupWithKey(csvCleanupRecord(cleanup), state.key)
+      } catch {
+        sealedCleanup = null
+      }
       let saved: { backupPromoted: boolean }
       try {
         saved = await saveVault({
@@ -1622,10 +1632,18 @@ export class VaultManager {
           kdf: state.kdf,
           payload: { entries: nextEntries },
           fs: this.fs,
-          now: this.nowDate()
+          now: this.nowDate(),
+          // Stop before the final atomic replace if the vault locks mid-import.
+          isCancelled: () =>
+            generation !== this.lockGeneration || this.unlocked !== state
         })
       } catch (error) {
-        if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+        if (generation !== this.lockGeneration || this.unlocked !== state) {
+          return { ok: false, error: 'locked' }
+        }
+        if (isVaultError(error) && error.code === 'cancelled') {
+          return { ok: false, error: 'locked' }
+        }
         if (
           isVaultError(error) &&
           (error.code === 'payload-invalid' || error.code === 'envelope-too-large')
@@ -1634,17 +1652,37 @@ export class VaultManager {
         }
         return { ok: false, error: 'io-error' }
       }
-      if (generation !== this.lockGeneration || this.unlocked !== state) {
-        return { ok: false, error: 'locked' }
+      // saveVault returns normally only after the atomic replace of the primary
+      // completed (a lock before it threw `cancelled` above). The import is now
+      // committed on disk, so a concurrent lock must be reported as a completed
+      // import that also locked the vault, never as a failure.
+      const stillUnlocked = generation === this.lockGeneration && this.unlocked === state
+      if (stillUnlocked) {
+        state.payload = { entries: nextEntries }
+        this.entriesRevision += 1
+        this.touchActivity()
+        this.clearPendingCsv()
+        this.csvCleanup = cleanup
       }
-      state.payload = { entries: nextEntries }
-      this.entriesRevision += 1
-      this.touchActivity()
-      this.clearPendingCsv()
-      this.csvCleanup = cleanup
-      await this.persistCleanupSidecar(state.key, cleanup)
+      try {
+        if (sealedCleanup) {
+          await writeCsvCleanupBytes({ dir: this.dir, bytes: sealedCleanup, fs: this.fs })
+        } else {
+          await clearCsvCleanup({ dir: this.dir, fs: this.fs })
+        }
+      } catch {
+        await clearCsvCleanup({ dir: this.dir, fs: this.fs })
+      }
       if (generation !== this.lockGeneration || this.unlocked !== state) {
-        return { ok: false, error: 'locked' }
+        return {
+          ok: true,
+          imported,
+          updated,
+          counts,
+          backupCreated: saved.backupPromoted,
+          csvChanged,
+          lockedAfterWrite: true
+        }
       }
       this.emitChanged()
       return {

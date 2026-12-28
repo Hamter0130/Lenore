@@ -337,16 +337,29 @@ export interface SaveCsvCleanupOptions extends StoreOptions {
  * leaves the previous sidecar intact and removes only our temp file.
  */
 export async function saveCsvCleanup(options: SaveCsvCleanupOptions): Promise<void> {
+  const bytes = sealCsvCleanupWithKey(options.cleanup, options.key)
+  await writeCsvCleanupBytes({ dir: options.dir, bytes, fs: resolveFs(options) })
+}
+
+/**
+ * Atomically persist cleanup sidecar bytes that were already sealed with the
+ * vault key. Used when the key may be zeroed by a concurrent lock before the
+ * write reaches disk (the sealed bytes stay decryptable under that key).
+ */
+export async function writeCsvCleanupBytes(options: {
+  dir: string
+  bytes: Uint8Array
+  fs?: VaultFs
+}): Promise<void> {
   const fs = resolveFs(options)
   const paths = vaultPaths(options.dir)
-  const bytes = sealCsvCleanupWithKey(options.cleanup, options.key)
   try {
     await fs.ensureDir(options.dir)
   } catch (error) {
     throw asIoError(error)
   }
   try {
-    await writeTmpAndSync(fs, paths.csvCleanupTmp, bytes)
+    await writeTmpAndSync(fs, paths.csvCleanupTmp, options.bytes)
     await fs.rename(paths.csvCleanupTmp, paths.csvCleanup)
     await fs.fsyncDir(options.dir)
   } catch (error) {
@@ -525,6 +538,12 @@ export interface SaveVaultOptions extends StoreOptions {
   /** KDF header to keep in the envelope (salt/params). Usually from openVault. */
   kdf: KdfSpec
   now?: Date
+  /**
+   * Optional cancellation predicate checked before the final atomic rename (and
+   * at earlier write checkpoints). When true, the temp file is removed and a
+   * `cancelled` VaultError is thrown without replacing the primary or backup.
+   */
+  isCancelled?: () => boolean
 }
 
 /**
@@ -544,6 +563,16 @@ export async function saveVault(
     now: options.now
   })
   const paths = vaultPaths(options.dir)
+  const cancelIfRequested = async (): Promise<void> => {
+    if (options.isCancelled?.() !== true) return
+    try {
+      await fs.unlink(paths.primaryTmp)
+    } catch {
+      // best effort; the primary was not replaced
+    }
+    throw new VaultError('cancelled', 'lock')
+  }
+  await cancelIfRequested()
   try {
     await fs.ensureDir(options.dir)
   } catch (error) {
@@ -552,10 +581,12 @@ export async function saveVault(
 
   try {
     await writeTmpAndSync(fs, paths.primaryTmp, envelopeBytes)
+    await cancelIfRequested()
   } catch (error) {
     throw isVaultError(error) ? error : asIoError(error)
   }
 
+  await cancelIfRequested()
   let backupPromoted = false
   let backupEligible = false
   let currentBytes: Buffer | null = null
@@ -571,6 +602,7 @@ export async function saveVault(
     throw asIoError(error)
   }
 
+  await cancelIfRequested()
   if (backupEligible && currentBytes) {
     let authenticated = false
     try {
@@ -590,6 +622,7 @@ export async function saveVault(
   }
 
   try {
+    await cancelIfRequested()
     await fs.rename(paths.primaryTmp, paths.primary)
     await fs.fsyncDir(options.dir)
   } catch (error) {

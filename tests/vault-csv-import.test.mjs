@@ -17,7 +17,7 @@ import {
 import { MAX_ENTRIES } from '../src/main/vault/limits.ts'
 import { openCsvCleanupWithKey } from '../src/main/vault/crypto.ts'
 import { createVaultManager } from '../src/main/vault/manager.ts'
-import { openPrimary } from '../src/main/vault/store.ts'
+import { nodeVaultFs, openPrimary } from '../src/main/vault/store.ts'
 import {
   assertNoPlaintextInDir,
   makeFastKdf,
@@ -237,6 +237,37 @@ test('classification marks new, duplicate, conflicting and capacity-skipped rows
   const capped = classifyCsvRows([], [row('https://c.test', 'u', 'p')], 0)
   assert.deepEqual(capped.map((d) => d.kind), ['skipped'])
 })
+
+function deferred() {
+  let resolve
+  const promise = new Promise((r) => {
+    resolve = r
+  })
+  return { promise, resolve }
+}
+
+function makeCsvHookedFs(hooks = {}) {
+  const fs = {}
+  for (const name of [
+    'ensureDir',
+    'pathExists',
+    'readFileBounded',
+    'copyFile',
+    'writeFile',
+    'fsyncFile',
+    'rename',
+    'fsyncDir',
+    'unlink'
+  ]) {
+    fs[name] = async (...args) => {
+      if (hooks.before) await hooks.before(name, args)
+      const result = await nodeVaultFs[name](...args)
+      if (hooks.after) await hooks.after(name, args, result)
+      return result
+    }
+  }
+  return fs
+}
 
 function makeCsvSetup(dir, csvPath, overrides = {}) {
   const events = []
@@ -578,6 +609,125 @@ test('manager keeps importing previewed rows when the CSV changes and reports it
     assert.equal(applied2.csvChanged, true)
     const after = await manager.list()
     assert.equal(after.entries.length, 1)
+  } finally {
+    removeDir(work)
+  }
+}))
+
+test('manager cancels a CSV import before the final write when the vault locks', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-lock-cancel-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const csvPath = join(work, 'lock-cancel.csv')
+    writeFileSync(
+      csvPath,
+      'name,url,username,password\nBeta,https://beta.example.test/login,bob,FAKE-BETA-PW\n'
+    )
+    let hold = false
+    let gate = null
+    let entered = null
+    const fs = makeCsvHookedFs({
+      before: async (name, args) => {
+        // Pause while saveVault authenticates the current primary, after the
+        // temp file exists but before backup promotion or the final rename.
+        if (hold && name === 'readFileBounded' && String(args[0]).endsWith('vault.json')) {
+          hold = false
+          entered.resolve()
+          await gate.promise
+        }
+      }
+    })
+    const { manager } = makeCsvSetup(vaultDir, csvPath, { fs })
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    await addExisting(manager)
+    const preview = await manager.csvPreview()
+    assert.equal(preview.picked, true)
+    const primaryBefore = readFileSync(join(vaultDir, 'vault.json'))
+
+    gate = deferred()
+    entered = deferred()
+    hold = true
+    const applying = manager.csvApply(preview.importId)
+    await entered.promise
+    await manager.lock('manual')
+    gate.resolve()
+    assert.deepEqual(await applying, { ok: false, error: 'locked' })
+    assert.deepEqual(
+      readFileSync(join(vaultDir, 'vault.json')),
+      primaryBefore,
+      'lock before the final write must leave the primary untouched'
+    )
+    assert.equal(existsSync(join(vaultDir, 'vault.json.tmp')), false)
+    assert.equal(existsSync(join(vaultDir, 'vault.csv-cleanup')), false)
+    assert.deepEqual(await manager.unlock(OLD_PASSWORD), { ok: true })
+    const list = await manager.list()
+    assert.deepEqual(
+      list.entries.map((e) => e.username),
+      ['alice']
+    )
+  } finally {
+    removeDir(work)
+  }
+}))
+
+test('manager reports success when the vault locks after the CSV import write', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-lock-after-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const csvPath = join(work, 'lock-after-write.csv')
+    writeFileSync(
+      csvPath,
+      'name,url,username,password\nBeta,https://beta.example.test/login,bob,FAKE-BETA-PW\n'
+    )
+    let hold = false
+    let gate = null
+    let entered = null
+    const fs = makeCsvHookedFs({
+      before: async (name, args) => {
+        if (hold && name === 'rename' && String(args[1]).endsWith('vault.json')) {
+          hold = false
+          entered.resolve()
+          await gate.promise
+        }
+      }
+    })
+    const { manager } = makeCsvSetup(vaultDir, csvPath, { fs })
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    await addExisting(manager)
+    const preview = await manager.csvPreview()
+    assert.equal(preview.picked, true)
+
+    gate = deferred()
+    entered = deferred()
+    hold = true
+    const applying = manager.csvApply(preview.importId)
+    await entered.promise
+    await manager.lock('manual')
+    gate.resolve()
+    assert.deepEqual(await applying, {
+      ok: true,
+      imported: 1,
+      updated: 0,
+      counts: { newCount: 1, duplicateCount: 0, conflictCount: 0, skippedCount: 0 },
+      backupCreated: true,
+      csvChanged: false,
+      lockedAfterWrite: true
+    })
+    assert.equal(manager.isLocked(), true)
+
+    // The atomic replace completed, so the imported row is on disk; the
+    // pre-sealed cleanup sidecar also survives the lock.
+    assert.deepEqual(await manager.unlock(OLD_PASSWORD), { ok: true })
+    const list = await manager.list()
+    assert.deepEqual(
+      list.entries.map((e) => e.username).sort(),
+      ['alice', 'bob']
+    )
+    assert.deepEqual(await manager.getCsvCleanup(), {
+      ok: true,
+      cleanup: { importId: preview.importId, fileName: 'lock-after-write.csv' }
+    })
+    assert.equal(existsSync(join(vaultDir, 'vault.csv-cleanup')), true)
   } finally {
     removeDir(work)
   }

@@ -124,6 +124,8 @@ export type VaultCsvApplyResult =
       backupCreated: boolean
       /** True when the CSV on disk no longer matched the previewed bytes. */
       csvChanged: boolean
+      /** True when the atomic vault write completed even though the vault locked. */
+      lockedAfterWrite?: boolean
     }
   | { ok: false; error: VaultCsvErrorCode }
 

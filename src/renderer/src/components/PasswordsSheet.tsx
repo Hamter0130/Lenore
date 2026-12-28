@@ -575,17 +575,23 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
         overwriteConflicts: csvOverwrite
       })
       if (res.ok) {
+        const lockedAfterWrite = res.lockedAfterWrite === true
         setCsvPreview(null)
         setCsvOverwrite(false)
         setCsvConfirmDelete(false)
-        setCsvResult({
-          importId: preview.importId,
-          fileName: preview.fileName,
-          imported: res.imported,
-          updated: res.updated,
-          counts: res.counts
-        })
-        setCsvCleanup({ importId: preview.importId, fileName: preview.fileName })
+        if (lockedAfterWrite) {
+          setCsvResult(null)
+          setCsvCleanup(null)
+        } else {
+          setCsvResult({
+            importId: preview.importId,
+            fileName: preview.fileName,
+            imported: res.imported,
+            updated: res.updated,
+            counts: res.counts
+          })
+          setCsvCleanup({ importId: preview.importId, fileName: preview.fileName })
+        }
         const parts = [
           `Imported ${res.imported} new ${res.imported === 1 ? 'entry' : 'entries'}.`
         ]
@@ -599,6 +605,9 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
           parts.push(
             'The CSV file changed since it was previewed, so only the previewed rows were imported.'
           )
+        }
+        if (lockedAfterWrite) {
+          parts.push('The vault locked before the import finished, but the entries were saved.')
         }
         note(parts.join(' '), 'ok', true)
         bump()

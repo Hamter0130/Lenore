@@ -146,6 +146,10 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
   assert.ok(src.includes('res.csvChanged'))
   assert.ok(src.includes('CSV file changed since it was previewed'))
   assert.ok(src.includes("res.error === 'stale-preview'"))
+  // A lock after the vault write is reported as a successful import that was
+  // already saved, not as a failed import.
+  assert.ok(src.includes('res.lockedAfterWrite'))
+  assert.ok(src.includes('entries were saved'))
   assert.ok(src.includes('Delete &quot;') || src.includes('from disk? This cannot be undone.'))
   assert.ok(src.includes('still needs this vault'))
   // Delete-all opens the password-confirmed auth window; the shell never
