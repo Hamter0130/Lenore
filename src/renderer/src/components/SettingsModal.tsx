@@ -14,6 +14,7 @@ import {
   History as HistoryIcon,
   Info,
   Keyboard,
+  KeyRound,
   Loader2,
   Maximize2,
   Minimize2,
@@ -63,6 +64,7 @@ import {
   normalizeSidebarStyle
 } from '../../../shared/sidebarStyle'
 import { useMemorySnapshot } from '../useMemorySnapshot'
+import { PasswordsSheet } from './PasswordsSheet'
 import { getThemeAccent } from '../themeAccent'
 import { themeBackdropFor } from '../themeBackdrop'
 import type {
@@ -140,6 +142,7 @@ interface SettingsModalProps {
   initialTab?: SettingsTab
   onClose: () => void
   onOpenThemeStudio?: () => void
+  onToast?: (text: string, kind?: 'ok' | 'error') => void
 }
 
 interface NavItem {
@@ -3385,7 +3388,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   snapshot,
   initialTab = 'general',
   onClose,
-  onOpenThemeStudio
+  onOpenThemeStudio,
+  onToast
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab)
   const { settings, stats } = snapshot
@@ -3439,6 +3443,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           id: 'privacy',
           label: 'Privacy & security',
           icon: <Shield className="w-4 h-4" />
+        },
+        {
+          id: 'passwords',
+          label: 'Passwords & autofill',
+          icon: <KeyRound className="w-4 h-4" />
         },
         {
           id: 'processes',
@@ -3503,6 +3512,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     privacy: {
       title: 'Privacy & security',
       subtitle: 'uBlock Origin, tracking protection and browsing data'
+    },
+    passwords: {
+      title: 'Passwords & autofill',
+      subtitle: 'Local vault, saved logins, autofill never-save sites and CSV cleanup'
     },
     processes: {
       title: 'Performance',
@@ -3656,6 +3669,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {tab === 'general' && <GeneralSection settings={settings} activeTab={activeTab} />}
             {tab === 'shortcuts' && <KeyboardShortcutsSection settings={settings} />}
             {tab === 'privacy' && <PrivacySection snapshot={snapshot} onClose={onClose} />}
+            {tab === 'passwords' && (
+              <div className="space-y-3" data-settings-passwords>
+                <Card className="overflow-hidden">
+                  <PasswordsSheet embedded onClose={onClose} onToast={onToast} />
+                </Card>
+                <p className="text-[11px] leading-relaxed text-zinc-400">
+                  Autofill offers saved logins on HTTPS sign-in fields while the vault is unlocked.
+                  Sites you chose &quot;Never&quot; for appear in the never-save list above so you can
+                  allow them again. Logins are only entered on the exact saved HTTPS site.
+                </p>
+              </div>
+            )}
             {tab === 'processes' && <PerformanceSection snapshot={snapshot} />}
             {tab === 'downloads' && <DownloadsSection snapshot={snapshot} />}
             {tab === 'extensions' && (

@@ -34,6 +34,8 @@ import { Sheet, SheetHeader } from './Sheet'
 interface PasswordsSheetProps {
   onClose: () => void
   onToast?: (text: string, kind?: 'ok' | 'error') => void
+  /** Render the manager inline (Settings > Passwords & autofill) without the floating sheet chrome. */
+  embedded?: boolean
 }
 
 interface EntryForm {
@@ -115,7 +117,11 @@ function messageForImportUrl(url: string): string | null {
  * password lives only in the open form state and is dropped on save, cancel,
  * close or lock.
  */
-export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast }) => {
+export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({
+  onClose,
+  onToast,
+  embedded = false
+}) => {
   const [status, setStatus] = useState<VaultStatus | null>(null)
   const [statusError, setStatusError] = useState(false)
   const [entries, setEntries] = useState<VaultEntryMetadata[]>([])
@@ -1238,17 +1244,11 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
     </div>
   )
 
-  return (
-    <Sheet variant="sheet" label="Passwords" onClose={onClose}>
-      <SheetHeader
-        icon={<KeyRound className="h-3.5 w-3.5 shrink-0 text-violet-300" />}
-        title="Passwords"
-        subtitle={status === null ? 'Local vault' : unlocked ? 'Unlocked' : 'Locked'}
-        onClose={onClose}
-      />
+  const body = (
       <div
         className="lenore-sheet-body pw-body"
         data-passwords-sheet
+        data-embedded={embedded ? 'true' : undefined}
         data-vault-state={status === null ? 'loading' : unlocked ? 'unlocked' : 'locked'}
       >
         {message && (
@@ -1287,6 +1287,19 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
           renderLocked()
         )}
       </div>
+  )
+
+  if (embedded) return body
+
+  return (
+    <Sheet variant="sheet" label="Passwords" onClose={onClose}>
+      <SheetHeader
+        icon={<KeyRound className="h-3.5 w-3.5 shrink-0 text-violet-300" />}
+        title="Passwords"
+        subtitle={status === null ? 'Local vault' : unlocked ? 'Unlocked' : 'Locked'}
+        onClose={onClose}
+      />
+      {body}
     </Sheet>
   )
 }

@@ -283,6 +283,25 @@ test('Passwords entry points are wired in both skins and every sidebar surface',
   assert.match(commandBar, /onOpenPasswords,/)
 })
 
+test('Passwords & autofill is available from the Settings menu', () => {
+  const types = read('../src/shared/types.ts')
+  assert.match(types, /\|\s*'passwords'/)
+  const settings = read('../src/renderer/src/components/SettingsModal.tsx')
+  assert.ok(settings.includes("import { PasswordsSheet } from './PasswordsSheet'"))
+  assert.ok(settings.includes("id: 'passwords'"))
+  assert.ok(settings.includes("label: 'Passwords & autofill'"))
+  assert.match(settings, /passwords:\s*\{\s*title: 'Passwords & autofill'/)
+  assert.ok(settings.includes("tab === 'passwords'"))
+  assert.ok(settings.includes('data-settings-passwords'))
+  assert.ok(settings.includes('<PasswordsSheet embedded onClose={onClose} onToast={onToast} />'))
+  const app = read('../src/renderer/src/App.tsx')
+  assert.match(app, /<SettingsModal[\s\S]*?onToast=\{showToast\}/)
+  const sheet = read('../src/renderer/src/components/PasswordsSheet.tsx')
+  assert.ok(sheet.includes('embedded?: boolean'))
+  assert.ok(sheet.includes('if (embedded) return body'))
+  assert.ok(sheet.includes('data-embedded={embedded'))
+})
+
 test('Passwords sheet has default and Journal skin styles', () => {
   const css = read('../src/renderer/src/index.css')
   for (const cls of [

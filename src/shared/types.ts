@@ -25,6 +25,7 @@ export type SettingsTab =
   | 'appearance'
   | 'general'
   | 'privacy'
+  | 'passwords'
   | 'processes'
   | 'downloads'
   | 'extensions'

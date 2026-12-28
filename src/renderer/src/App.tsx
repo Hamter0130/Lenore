@@ -1660,6 +1660,7 @@ const MainBrowserShell: React.FC = () => {
           snapshot={snapshot}
           initialTab={settingsTab}
           onClose={() => setSettingsTab(null)}
+          onToast={showToast}
           onOpenThemeStudio={() => {
             setSettingsTab(null)
             setThemeStudioOpen(true)
