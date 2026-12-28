@@ -396,6 +396,8 @@ export class VaultManager {
   private pendingClipboard: PendingClipboard | null = null
   /** Last secret copied to the clipboard; used to refuse Case Card reads while it is present. */
   private lastCopiedSecret: string | null = null
+  /** Secret currently being written to the clipboard (set BEFORE any write). */
+  private copyingSecret: string | null = null
   private clipboardWarning = false
   private activeAuthAbort: AbortController | null = null
   private pendingImport: PendingImport | null = null
@@ -576,6 +578,7 @@ export class VaultManager {
   isCopiedSecret(raw: unknown): boolean {
     if (typeof raw !== 'string' || raw.length === 0) return false
     const candidates: string[] = []
+    if (this.copyingSecret) candidates.push(this.copyingSecret)
     if (this.pendingClipboard) candidates.push(this.pendingClipboard.text)
     if (this.lastCopiedSecret) candidates.push(this.lastCopiedSecret)
     for (const secret of candidates) {
@@ -1029,18 +1032,36 @@ export class VaultManager {
       const secret = fieldInput === 'password' ? entry.password : entry.username
       if (secret.length === 0) return { ok: false, error: 'invalid-input' }
       this.touchActivity()
+      // Mark the copy sensitive BEFORE writing any clipboard bytes so the
+      // card paste channel is blocked for the entire write (including a card-
+      // shaped secret that would otherwise parse while the write is in flight).
+      this.copyingSecret = secret
+      this.lastCopiedSecret = secret
       let verified: { historyExcluded: boolean; textMatches: boolean }
       try {
         verified = await writeProtectedClipboard(this.clipboard, secret)
       } catch {
+        // The write may have landed before the failure. Keep the secret marked
+        // sensitive (fail closed) and schedule the normal auto-clear so a
+        // partial clipboard copy is still wiped if it matches.
+        this.copyingSecret = null
+        this.scheduleClipboardClear(secret)
         return { ok: false, error: 'io-error' }
       }
       if (generation !== this.lockGeneration || this.unlocked !== state) {
         // Locked while the clipboard write was in flight: clear it if it is
-        // still our secret and keep no timer/pending state.
-        await this.clearClipboardTextIfMatches(secret)
+        // still our secret and keep no timer/pending state. If clearing cannot
+        // be confirmed, keep the secret marked sensitive.
+        const cleared = await this.clearClipboardTextIfMatches(secret)
+        this.copyingSecret = null
+        if (cleared) {
+          if (this.lastCopiedSecret === secret) this.lastCopiedSecret = null
+        } else {
+          this.lastCopiedSecret = secret
+        }
         return { ok: false, error: 'locked' }
       }
+      this.copyingSecret = null
       this.lastCopiedSecret = secret
       this.scheduleClipboardClear(secret)
       this.clipboardWarning = !verified.historyExcluded

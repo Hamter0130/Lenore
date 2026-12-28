@@ -782,6 +782,57 @@ test('isCopiedSecret flags raw and reformatted copies of the copied vault secret
   assert.equal(manager.isCopiedSecret(''), false)
 }))
 
+test('copy marks the secret sensitive before writing and stays blocked after a partial failure', withTempDir(async (dir) => {
+  const pair = makeFakeClipboard()
+  const setup = makeSetup(dir, { clipboardPair: pair, clipboardClearMs: 5000, autoLockMs: 60000 })
+  const { manager, timers } = setup
+  await createUnlocked(setup)
+  const cardSecret = JSON.stringify({
+    lenoreCaseCard: {
+      id: 'card-race',
+      type: 'note',
+      title: 'Race',
+      content: PASSWORD_A,
+      x: 0,
+      y: 0,
+      rot: 0,
+      priority: 'low'
+    }
+  })
+  const id = await addEntry(manager, cardSecret)
+
+  // During the clipboard write, before it resolves, the copied secret must
+  // already be flagged sensitive so the card channel cannot return it.
+  const entered = deferred()
+  const gate = deferred()
+  pair.state.onWriteEntered = () => entered.resolve()
+  pair.state.writeGate = gate.promise
+  const copyPromise = manager.copy(id, 'password')
+  await entered.promise
+  assert.equal(pair.state.text, '', 'fake clipboard has not stored the secret yet')
+  assert.equal(manager.isCopiedSecret(cardSecret), true, 'card-shaped secret must be blocked mid-copy')
+  gate.resolve()
+  assert.equal((await copyPromise).ok, true)
+  assert.equal(pair.state.text, cardSecret)
+
+  // A partial write failure (text landed, then verification threw) must leave
+  // the card channel blocked rather than silently unmarked.
+  await manager.lock('manual')
+  await manager.unlock(OLD_PASSWORD)
+  const id2 = await addEntry(manager, cardSecret)
+  const originalWrite = pair.port.write
+  pair.port.write = async (payload) => {
+    await originalWrite(payload)
+    throw new Error('partial clipboard failure after write')
+  }
+  const failed = await manager.copy(id2, 'password')
+  assert.deepEqual(failed, { ok: false, error: 'io-error' })
+  assert.equal(pair.state.text, cardSecret, 'secret did land before the failure')
+  assert.equal(manager.isCopiedSecret(cardSecret), true, 'partial failure must stay blocked')
+  await timers.advance(5000)
+  assert.equal(manager.isCopiedSecret(cardSecret), true, 'still blocked after failure timer')
+}))
+
 test('unverified clipboard exclusion sets and clears the clipboard warning', withTempDir(async (dir) => {
   const setup = makeSetup(dir, { clipboardPair: makeFakeClipboard({ rawMode: 'missing' }) })
   const { manager, clipboard } = setup
