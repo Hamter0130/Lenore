@@ -382,6 +382,15 @@ test('manager preview/apply keeps existing entries by default, saves once with e
       conflictCount: 1,
       skippedCount: 1
     })
+    // The preview lists every parsed row's origin, username and decision so
+    // the user can see exactly what will be added, kept or overwritten before
+    // applying; passwords are never included.
+    assert.deepEqual(preview.rows, [
+      { origin: 'https://alpha.example.test', username: 'alice', status: 'duplicate' },
+      { origin: 'https://alpha.example.test', username: 'alice', status: 'conflict' },
+      { origin: 'https://beta.example.test', username: 'bob', status: 'new' }
+    ])
+    assert.equal('password' in preview.rows[0], false)
     const previewJson = JSON.stringify(preview)
     for (const secret of ['FAKE-OLD-PW', 'FAKE-NEW-CONFLICT', 'FAKE-BETA-PW']) {
       assert.equal(previewJson.includes(secret), false)

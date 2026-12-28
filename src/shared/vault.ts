@@ -72,9 +72,9 @@ export type VaultExportResult =
   | { ok: false; error: VaultShellErrorCode }
 
 // --- CSV password import (phase 8) ---------------------------------------
-// Main picks and parses the file; parsed rows (including passwords) stay in
-// main only. The shell receives counts and an opaque import id, never a path
-// or any row content.
+// Main picks and parses the file; parsed rows (including passwords and notes)
+// stay in main only. The shell receives per-row origins/usernames/status,
+// counts and an opaque import id, never a path, passwords or notes.
 
 export type VaultCsvFormat = 'chrome-edge' | 'firefox' | 'bitwarden'
 
@@ -103,6 +103,15 @@ export interface VaultCsvPreviewCounts {
   skippedCount: number
 }
 
+export type VaultCsvPreviewRowStatus = 'new' | 'duplicate' | 'conflict' | 'skipped'
+
+/** One parsed CSV row decision; never includes the password or notes. */
+export interface VaultCsvPreviewRow {
+  origin: string
+  username: string
+  status: VaultCsvPreviewRowStatus
+}
+
 export type VaultCsvPreviewResult =
   | { ok: true; picked: false }
   | {
@@ -112,6 +121,7 @@ export type VaultCsvPreviewResult =
       fileName: string
       format: VaultCsvFormat
       counts: VaultCsvPreviewCounts
+      rows: VaultCsvPreviewRow[]
     }
   | { ok: false; error: VaultCsvErrorCode }
 

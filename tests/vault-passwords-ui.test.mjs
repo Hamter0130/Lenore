@@ -130,9 +130,17 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
   assert.ok(src.includes('data-pw-never-list'))
   assert.ok(src.includes('Export encrypted vault'))
   assert.ok(src.includes('Export cancelled.'))
-  // CSV import previews counts only, keeps existing entries by default and
-  // asks for explicit confirmation before deleting the original CSV.
+  // CSV import preview lists each parsed row's origin, username and
+  // new/duplicate/conflict/skipped status (never passwords), keeps existing
+  // entries by default and asks for explicit confirmation before deleting the
+  // original CSV.
   assert.ok(src.includes('Import CSV'))
+  assert.ok(src.includes('data-pw-csv-rows'))
+  assert.ok(src.includes('data-pw-csv-row'))
+  assert.ok(src.includes('csvPreview.rows.map'))
+  assert.ok(src.includes('row.origin'))
+  assert.ok(src.includes('row.username'))
+  assert.ok(src.includes('csvPreviewRowStatusLabel'))
   assert.ok(src.includes('Replace conflicting passwords with CSV values (off keeps existing entries)'))
   assert.ok(src.includes('Delete CSV file'))
   assert.ok(src.includes('still contains plaintext'))

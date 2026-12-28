@@ -82,6 +82,7 @@ import type {
   VaultCsvDeleteResult,
   VaultCsvFormat,
   VaultCsvPreviewResult,
+  VaultCsvPreviewRow,
   VaultLockedEvent,
   VaultSaveResult
 } from '../../shared/vault.ts'
@@ -1485,8 +1486,9 @@ export class VaultManager {
   /**
    * Pick and parse a password-manager CSV export in main. The chosen file is
    * read once, bounded, and never copied or logged. Parsed rows (including
-   * passwords) stay in main memory keyed by an opaque importId; the shell only
-   * receives the format label, file name and classification counts.
+   * passwords and notes) stay in main memory keyed by an opaque importId; the
+   * shell only receives the format label, file name, classification counts
+   * and per-row origin/username/status.
    */
   csvPreview(): Promise<VaultCsvPreviewResult> {
     const generation = this.lockGeneration
@@ -1523,6 +1525,11 @@ export class VaultManager {
       if (!parsed.ok) return { ok: false, error: parsed.error }
       const decisions = classifyCsvRows(state.payload.entries, parsed.rows, MAX_ENTRIES)
       const counts = countCsvDecisions(decisions, parsed.skippedCount)
+      const rows: VaultCsvPreviewRow[] = decisions.map((decision) => ({
+        origin: decision.row.origin,
+        username: decision.row.username,
+        status: decision.kind
+      }))
       const importId = this.makeId()
       if (
         typeof importId !== 'string' ||
@@ -1550,7 +1557,8 @@ export class VaultManager {
         importId,
         fileName,
         format: parsed.format,
-        counts
+        counts,
+        rows
       }
     })
   }

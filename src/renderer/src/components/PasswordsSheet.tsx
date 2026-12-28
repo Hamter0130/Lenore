@@ -19,6 +19,7 @@ import type {
   VaultCopyField,
   VaultCsvFormat,
   VaultCsvPreviewCounts,
+  VaultCsvPreviewRow,
   VaultEntryMetadata,
   VaultGenerateInput,
   VaultLockReason,
@@ -95,6 +96,19 @@ function csvFormatLabel(format: VaultCsvFormat): string {
   return 'Bitwarden'
 }
 
+function csvPreviewRowStatusLabel(status: VaultCsvPreviewRow['status']): string {
+  switch (status) {
+    case 'new':
+      return 'New'
+    case 'duplicate':
+      return 'Duplicate'
+    case 'conflict':
+      return 'Conflict'
+    case 'skipped':
+      return 'Skipped'
+  }
+}
+
 function messageForImportUrl(url: string): string | null {
   if (url.length === 0) return 'Enter a full https:// address, like https://example.com/login.'
   let parsed: URL
@@ -141,6 +155,7 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({
     fileName: string
     format: VaultCsvFormat
     counts: VaultCsvPreviewCounts
+    rows: VaultCsvPreviewRow[]
   } | null>(null)
   const [csvOverwrite, setCsvOverwrite] = useState(false)
   const [csvResult, setCsvResult] = useState<{
@@ -556,7 +571,8 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({
             importId: res.importId,
             fileName: res.fileName,
             format: res.format,
-            counts: res.counts
+            counts: res.counts,
+            rows: res.rows
           })
           setCsvOverwrite(false)
           setCsvResult(null)
@@ -1047,6 +1063,30 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({
                 <li data-pw-csv-conflict>Conflicting: {csvPreview.counts.conflictCount}</li>
                 <li data-pw-csv-skipped>Skipped: {csvPreview.counts.skippedCount}</li>
               </ul>
+              {csvPreview.rows.length > 0 && (
+                <ul
+                  className="pw-csv-rows"
+                  data-pw-csv-rows
+                  aria-label="CSV preview rows (status, origin, username)"
+                >
+                  {csvPreview.rows.map((row, index) => (
+                    <li
+                      key={index}
+                      className="pw-csv-row"
+                      data-pw-csv-row
+                      data-status={row.status}
+                    >
+                      <span className="pw-csv-row-status">
+                        {csvPreviewRowStatusLabel(row.status)}
+                      </span>
+                      <span className="pw-csv-row-origin">{row.origin}</span>
+                      <span className="pw-csv-row-username">
+                        {row.username || '(empty username)'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
               <label className="pw-csv-option">
                 <input
                   type="checkbox"
