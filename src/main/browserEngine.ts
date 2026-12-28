@@ -198,8 +198,10 @@ import {
 import {
   DownloadHandoff,
   isHandoffEligibleUrl,
+  shouldOfferDownloadHandoff,
   type PendingDownloadClaim
 } from './downloadHandoff'
+import { DownloadSpeedMeter } from './downloadSpeed'
 import { registerSenderRole } from './senderGuard'
 import {
   createExtensionPopupUrlGuard,
@@ -1794,6 +1796,11 @@ export class BrowserEngine {
       this.downloadItems.set(entry.id, item)
       const staging = target.staging
       if (staging) this.downloadStagingDirs.set(entry.id, staging)
+      // Browser DownloadItems do not report a speed themselves (this path is
+      // also used for re-issued downloads after an unclaimed handoff), so
+      // derive a smoothed bytes/sec value from progress samples.
+      const speedMeter = new DownloadSpeedMeter()
+      speedMeter.reset(Math.max(0, item.getReceivedBytes()), Date.now())
       storeManager.scheduleSave()
       this.broadcastSnapshot()
 
@@ -1802,6 +1809,7 @@ export class BrowserEngine {
         this.downloadItems.delete(entry.id)
         entry.activeSegments = 0
         entry.speedBps = 0
+        speedMeter.pause()
         entry.receivedBytes = Math.max(0, item.getReceivedBytes())
         entry.totalBytes = Math.max(0, item.getTotalBytes())
         let settled: 'completed' | 'cancelled' | 'interrupted' = state
@@ -1869,7 +1877,9 @@ export class BrowserEngine {
       }
 
       item.on('updated', (_e, state) => {
-        entry.receivedBytes = Math.max(0, item.getReceivedBytes())
+        const now = Date.now()
+        const receivedBytes = Math.max(0, item.getReceivedBytes())
+        entry.receivedBytes = receivedBytes
         entry.totalBytes = Math.max(0, item.getTotalBytes())
         if (state === 'interrupted') {
           // Electron 45 does not reliably emit 'done' for an interrupted
@@ -1888,11 +1898,19 @@ export class BrowserEngine {
             entry.state = 'paused'
             entry.speedBps = 0
             entry.activeSegments = 0
-          } else if (entry.state !== 'progressing') {
-            // Resumed after a pause/interruption.
-            entry.state = 'progressing'
-            entry.endedAt = undefined
-            entry.error = undefined
+            speedMeter.pause()
+          } else {
+            const resumed = entry.state !== 'progressing'
+            if (resumed) {
+              // Resumed after a pause/interruption.
+              entry.state = 'progressing'
+              entry.endedAt = undefined
+              entry.error = undefined
+              speedMeter.reset(receivedBytes, now)
+              entry.speedBps = 0
+            } else {
+              entry.speedBps = speedMeter.sample(receivedBytes, now)
+            }
           }
           this.scheduleStatsBroadcast()
         }
@@ -1949,14 +1967,23 @@ export class BrowserEngine {
     // Consumed once here so both accelerator triage and handoff skip a
     // re-issued download, whichever finishes first.
     const reissuedDownload = this.consumeReissueMarker(ses, url)
+    // The handoff decision is independent of askWhereToSave: when a downloads
+    // extension is enabled the item pauses before any save target is chosen,
+    // so the Save As dialog can only open once the claim window ends unclaimed.
+    const handoffCandidates =
+      !forceDialog && !extInitiated && !reissuedDownload && isHandoffEligibleUrl(url)
+        ? this.extensionsWithDownloadsPermission(ses)
+        : []
     if (
-      !forceDialog &&
-      !store.settings.askWhereToSave &&
-      !extInitiated &&
-      !reissuedDownload &&
-      isHandoffEligibleUrl(url)
+      shouldOfferDownloadHandoff({
+        url,
+        forceDialog,
+        extensionInitiated: extInitiated,
+        reissued: reissuedDownload,
+        hasDownloadsExtension: handoffCandidates.length > 0
+      })
     ) {
-      const targets = this.extensionsWithDownloadsPermission(ses)
+      const targets = handoffCandidates
       if (targets.length > 0) {
         const handoffFilename = (filenameHint || item.getFilename() || '').trim() || 'download'
         const handoffSpaceId = this.spaceIdForSession(ses)

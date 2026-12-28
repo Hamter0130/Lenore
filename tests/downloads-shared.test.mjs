@@ -10,9 +10,92 @@ import {
   handedOffLabel
 } from '../src/shared/downloads.ts'
 import { IPC_ROLE_POLICIES } from '../src/main/ipcPolicies.ts'
+import { DownloadSpeedMeter } from '../src/main/downloadSpeed.ts'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (rel) => readFileSync(join(root, rel), 'utf8')
+
+test('DownloadSpeedMeter derives live KB/s and MB/s from DownloadItem progress samples', () => {
+  const meter = new DownloadSpeedMeter({ smoothing: 0.5 })
+  meter.reset(0, 0)
+  assert.equal(meter.sample(0, 1000), 0, 'no bytes yet is 0 B/s')
+  assert.equal(meter.sample(102400, 2000), 102400, '100 KB over 1 s is 102400 B/s')
+  assert.equal(meter.sample(512000, 3000), 256000, 'smoothed with the next 400 KB sample')
+  assert.equal(meter.sample(512000, 3000), 256000, 'zero elapsed time keeps the last speed')
+  assert.equal(meter.sample(1572864, 4000), 658432, 'smooths the next 1 MB sample')
+  assert.ok(meter.sample(3670016, 5000) > 1024 * 1024, 'multi-MB/s stays in MB/s range')
+  // Pausing clears the window; the first sample after resume starts a fresh baseline.
+  meter.pause()
+  assert.equal(meter.sample(5000000, 6000), 0)
+  assert.equal(meter.sample(5102400, 7000), 102400)
+  // A shrinking byte count (reissue/truncation) resets instead of going negative.
+  assert.equal(meter.sample(1000, 8000), 0)
+  assert.equal(meter.sample(2048, 9000), 1048)
+  // Bad inputs never produce NaN.
+  const safe = new DownloadSpeedMeter()
+  safe.reset(Number.NaN, Number.NaN)
+  assert.ok(Number.isFinite(safe.sample(Number.NaN, 1000)))
+  assert.ok(Number.isFinite(safe.sample(1024, Number.NaN)))
+})
+
+test('browser DownloadItem progress feeds speedBps and the Downloads popup displays it', () => {
+  const engine = read('src/main/browserEngine.ts')
+  assert.match(engine, /import { DownloadSpeedMeter } from '\.\/downloadSpeed'/)
+  const updatedStart = engine.indexOf("item.on('updated'")
+  const updatedEnd = engine.indexOf("item.once('done'", updatedStart)
+  assert.ok(updatedStart > 0 && updatedEnd > updatedStart, 'runDownloadItem updated/done listeners exist')
+  const progressHandler = engine.slice(updatedStart, updatedEnd)
+  assert.match(progressHandler, /entry\.speedBps = speedMeter\.sample\(receivedBytes, now\)/)
+  assert.match(progressHandler, /speedMeter\.reset\(receivedBytes, now\)/)
+  assert.match(progressHandler, /speedMeter\.pause\(\)/)
+  // Re-issued/resumed downloads go through the same browser path.
+  const handoffStart = engine.indexOf('private handleWillDownload(')
+  const handoffEnd = engine.indexOf('private async sessionHasCookies(', handoffStart)
+  const handoffSection = engine.slice(handoffStart, handoffEnd)
+  assert.match(handoffSection, /const reissuedDownload = this\.consumeReissueMarker\(ses, url\)/)
+  assert.match(handoffSection, /skipEngine[\s\S]{0,160}reissuedDownload/)
+  assert.match(handoffSection, /reissueViaDownloadItem\(ses, url\)/)
+  const popover = read('src/renderer/src/components/DownloadsPopover.tsx')
+  assert.match(popover, /d\.state === 'progressing' && d\.speedBps && d\.speedBps > 0/)
+  assert.match(popover, /metaParts\.push\(`\$\{formatBytes\(d\.speedBps\)\}\/s`\)/)
+  const settings = read('src/renderer/src/components/SettingsModal.tsx')
+  assert.match(settings, /d\.state === 'progressing' && d\.speedBps && d\.speedBps > 0/)
+  assert.match(settings, /metaParts\.push\(`\$\{formatBytes\(d\.speedBps\)\}\/s`\)/)
+})
+
+test('handoff pauses before any Save As prompt or built-in entry and claims never start Lenore', () => {
+  const engine = read('src/main/browserEngine.ts')
+  const start = engine.indexOf('private handleWillDownload(')
+  const end = engine.indexOf('private async sessionHasCookies(', start)
+  assert.ok(start > 0 && end > start, 'handleWillDownload section exists')
+  const section = engine.slice(start, end)
+  // Save As is not allowed to bypass the extension claim window.
+  assert.doesNotMatch(section, /store\.settings\.askWhereToSave/)
+  assert.match(section, /shouldOfferDownloadHandoff\(\{/)
+  assert.match(section, /this\.extensionsWithDownloadsPermission\(ses\)/)
+  // The item pauses before Lenore chooses any save target or creates an
+  // entry, so no Save As prompt can open during the claim window.
+  const pauseAt = section.indexOf('item.pause()')
+  const blockEnd = section.indexOf('startLenoreDownload()', pauseAt)
+  assert.ok(pauseAt > 0 && blockEnd > pauseAt, 'handoff block pauses before falling through to Lenore')
+  const handoffBlock = section.slice(pauseAt, section.length)
+  assert.doesNotMatch(handoffBlock, /assignDownloadTarget\(|setSaveDialogOptions\(/)
+  // A claim cancels the paused item and records only the handed-off placeholder:
+  // no Save As prompt and no second (built-in) download is started.
+  const claim = section.slice(section.indexOf('onClaim:'), section.indexOf('onResume:'))
+  assert.match(claim, /item\.cancel\(\)/)
+  assert.match(claim, /recordHandedOffDownload\(\{/)
+  assert.doesNotMatch(claim, /startLenoreDownload\(|assignDownloadTarget\(|setSaveDialogOptions\(/)
+  // Unclaimed downloads are re-issued into the normal Lenore path, where Save As
+  // (if enabled) opens only after the timeout and the browser speed meter runs.
+  const resumeStart = section.indexOf('const resumeInLenore =')
+  const resumeEnd = section.indexOf('try {\n            // Settled while paused', resumeStart)
+  assert.ok(resumeStart > 0 && resumeEnd > resumeStart, 'resumeInLenore section exists')
+  const resume = section.slice(resumeStart, resumeEnd)
+  assert.match(resume, /item\.cancel\(\)/)
+  assert.match(resume, /reissueViaDownloadItem\(ses, url\)/)
+  assert.doesNotMatch(resume, /assignDownloadTarget\(|setSaveDialogOptions\(/)
+})
 
 test('capDownloadsKeepingHandedOff never drops handed-off placeholders', () => {
   const entries = [

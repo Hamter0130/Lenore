@@ -7,7 +7,8 @@ import {
   DownloadHandoff,
   handoffDownloadId,
   handoffKey,
-  isHandoffEligibleUrl
+  isHandoffEligibleUrl,
+  shouldOfferDownloadHandoff
 } from '../src/main/downloadHandoff.ts'
 
 function fakeScheduler() {
@@ -69,6 +70,35 @@ test('isHandoffEligibleUrl allows only plain http(s) URLs (blob:/data: bypass)',
   for (const bad of [undefined, null, 42, {}, '']) {
     assert.equal(isHandoffEligibleUrl(bad), false, String(bad))
   }
+})
+
+test('a downloads extension opens the handoff window even when Save As is enabled', () => {
+  const base = {
+    url: 'https://example.test/file.zip',
+    forceDialog: false,
+    extensionInitiated: false,
+    reissued: false,
+    hasDownloadsExtension: true
+  }
+  assert.equal(shouldOfferDownloadHandoff(base), true)
+  // The Save As preference is deliberately not an input: with a downloads
+  // extension the item pauses for the claim window first, in both modes.
+  assert.equal(shouldOfferDownloadHandoff({ ...base, askWhereToSave: true }), true)
+  assert.equal(shouldOfferDownloadHandoff({ ...base, askWhereToSave: false }), true)
+  // No downloads extension (or extension disabled) means Lenore handles it.
+  assert.equal(shouldOfferDownloadHandoff({ ...base, hasDownloadsExtension: false }), false)
+  // Ineligible schemes and Lenore-only download paths never enter handoff.
+  assert.equal(shouldOfferDownloadHandoff({ ...base, forceDialog: true }), false)
+  assert.equal(shouldOfferDownloadHandoff({ ...base, extensionInitiated: true }), false)
+  assert.equal(shouldOfferDownloadHandoff({ ...base, reissued: true }), false)
+  assert.equal(
+    shouldOfferDownloadHandoff({ ...base, url: 'blob:https://example.test/1234-abcd' }),
+    false
+  )
+  assert.equal(
+    shouldOfferDownloadHandoff({ ...base, url: 'data:application/octet-stream;base64,AAAA' }),
+    false
+  )
 })
 
 test('handoffKey is keyed by session + URL + filename', () => {

@@ -3,6 +3,8 @@
 //
 //   A. enabled + claims via onDeterminingFilename suggest(): placeholder
 //      "Handed to Example Download Catcher", no Lenore file, no late resume.
+//   A2. the same claim with Save As enabled: handoff still happens and no
+//      Save As dialog or built-in download starts.
 //   B. enabled but does not claim ("unclaimed" URL): timeout resumes in Lenore.
 //   C. blob:/data: downloads stay in Lenore (extension never sees them).
 //   D. turning the extension off in the Extensions menu immediately restores
@@ -166,6 +168,45 @@ async function run(ctx) {
     assert.equal(caughtEntries[0].handedOffTo, EXTENSION_NAME)
     const caughtFiles = readdirSync(dlDir).filter((n) => n.includes(caughtName))
     assert.deepEqual(caughtFiles, [], 'claimed download must not be saved by Lenore')
+
+    // --- A2. Save As enabled: extension still claims the paused item --------
+    await shellCall(s.shell, 'window.lenore.updateSettings(' + JSON.stringify({ askWhereToSave: true }) + ')')
+    await waitFor(
+      async () => {
+        const snap = await getSnapshot(s.shell)
+        return Boolean(snap.settings && snap.settings.askWhereToSave === true)
+      },
+      { label: 'askWhereToSave enabled', timeout: 8000 }
+    )
+    const saveAsName = 'caught-saveas-' + marker + '.bin'
+    await triggerDownload(tab, 'http', saveAsName)
+    const saveAsHanded = await waitEntry(
+      s.shell,
+      saveAsName,
+      (e) => e.state === 'handed-off',
+      'handed-off placeholder with Save As enabled for ' + saveAsName,
+      12000
+    )
+    assert.equal(saveAsHanded.handedOffTo, EXTENSION_NAME)
+    await sleep(600)
+    const saveAsCol = await getDownloads(s.shell)
+    const saveAsEntries = entriesFor(saveAsCol, saveAsName)
+    assert.equal(
+      saveAsEntries.length,
+      1,
+      'Save As enabled must not create a second built-in download: ' + JSON.stringify(saveAsEntries)
+    )
+    assert.equal(saveAsEntries[0].state, 'handed-off')
+    const saveAsFiles = readdirSync(dlDir).filter((n) => n.includes(saveAsName))
+    assert.deepEqual(saveAsFiles, [], 'claimed Save As download must not be saved by Lenore')
+    await shellCall(s.shell, 'window.lenore.updateSettings(' + JSON.stringify({ askWhereToSave: false }) + ')')
+    await waitFor(
+      async () => {
+        const snap = await getSnapshot(s.shell)
+        return Boolean(snap.settings && snap.settings.askWhereToSave === false)
+      },
+      { label: 'askWhereToSave disabled again', timeout: 8000 }
+    )
 
     // --- B. enabled but unclaimed: timeout resumes in Lenore ----------------
     const unclaimedName = 'unclaimed-' + marker + '.bin'

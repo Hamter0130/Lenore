@@ -26,6 +26,27 @@ export function isHandoffEligibleUrl(url: unknown): boolean {
   return /^https?:\/\//i.test(url.trim())
 }
 
+/**
+ * Whether a will-download item must pause for the extension handoff window
+ * before Lenore chooses a save target or creates a built-in download entry.
+ *
+ * Deliberately independent of the askWhereToSave setting: when a downloads
+ * extension is enabled the Save As dialog may only open after the extension
+ * window ends unclaimed. Save-image-as (forceDialog), downloads initiated by
+ * an extension itself and Lenore's own re-issued items stay in Lenore.
+ */
+export function shouldOfferDownloadHandoff(input: {
+  url: string
+  forceDialog?: boolean
+  extensionInitiated?: boolean
+  reissued?: boolean
+  hasDownloadsExtension: boolean
+}): boolean {
+  if (input.forceDialog || input.extensionInitiated || input.reissued) return false
+  if (!input.hasDownloadsExtension) return false
+  return isHandoffEligibleUrl(input.url)
+}
+
 /** Key for a pending handoff: session + URL + filename. */
 export function handoffKey(sessionId: string, url: string, filename: string): string {
   return `${sessionId}\u0000${url}\u0000${filename}`
