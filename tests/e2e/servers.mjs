@@ -201,6 +201,14 @@ const SEARCH_LIKE_BODY = `<header><span class="logo"></span><strong>Lenore Video
       <button type="submit" id="go-btn">Go</button>
     </form>
   </div>
+  <div class="card" id="filter-card">
+    <h1>Filter fields</h1>
+    <form id="filter-form" action="/filter" method="get" novalidate>
+      <div class="field"><input id="field-inputmode" name="filter_text" type="text" placeholder="Find" aria-label="Find" inputmode="search" autocomplete="off"></div>
+      <div class="field"><input id="field-role-hint" name="filter_words" type="text" placeholder="Type to filter" aria-label="Filter" role="searchbox" autocomplete="off"></div>
+      <button type="submit" id="filter-btn">Apply</button>
+    </form>
+  </div>
   <div class="card" id="login-card">
     <h1>Sign in</h1>
     <p class="sub">Same page login form.</p>
@@ -213,7 +221,7 @@ const SEARCH_LIKE_BODY = `<header><span class="logo"></span><strong>Lenore Video
 </main>`
 
 const SEARCH_LIKE_SCRIPT = `
-  ['search-form', 'site-search-form', 'login-form', 'bare-query-form'].forEach(function (id) {
+  ['search-form', 'site-search-form', 'login-form', 'bare-query-form', 'filter-form'].forEach(function (id) {
     var form = document.getElementById(id);
     if (form) form.addEventListener('submit', function (e) { e.preventDefault(); });
   });

@@ -548,7 +548,14 @@ async function searchField(ctx) {
 
     // type=search, search-named form input and formless search input.
     await A.clickSelector(tab, 'h1')
-    for (const sel of ['#search-mobile', '#site-search', '#quick-search', '#field-q']) {
+    for (const sel of [
+      '#search-mobile',
+      '#site-search',
+      '#quick-search',
+      '#field-q',
+      '#field-inputmode',
+      '#field-role-hint'
+    ]) {
       await A.focusByClick(tab, sel)
       await H.expectNoOverlay(s.tracker, 700)
       await A.clickSelector(tab, 'h1')

@@ -607,6 +607,9 @@ function vaultIsSearchControl(el: Element): boolean {
       if ((el.getAttribute('name') || '').trim().toLowerCase() === 'q') return true
       if (el.type === 'search') return true
       if ((el.getAttribute('enterkeyhint') || '').toLowerCase() === 'search') return true
+      if ((el.getAttribute('inputmode') || '').trim().toLowerCase() === 'search') return true
+      const role = (el.getAttribute('role') || '').trim().toLowerCase()
+      if (role === 'searchbox' || role === 'search') return true
       if (el.form && vaultFormLooksLikeSearch(el.form)) return true
       if (el.labels) {
         for (const label of el.labels) {

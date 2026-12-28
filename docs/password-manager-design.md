@@ -393,7 +393,13 @@ window; nothing is drawn inside the page.
    target is a visible, editable, enabled username/email/tel or password field of an HTTPS top
    document. It suppresses the hint when the field's form/container has two or more password fields,
    when the password field has `autocomplete="new-password"`, or when the field is inside a closed
-   shadow root. Otherwise it sends `lenore-page:field {action:'focus', kind, fieldToken, rect}`
+   shadow root. Search controls are never treated as login fields for hints, the locked offer or
+   login capture: fields inside `<search>` or `role="search"`/`role="searchbox"` landmarks, search
+   forms/buttons, `type="search"`, `enterkeyhint="search"`, `inputmode="search"`,
+   `role="searchbox"`/`role="search"`, `name="q"`, and ids/names/classes/labels/placeholders/titles
+   containing search/query tokens are excluded. This is still attribute- and label-based: a search
+   box with none of those signals cannot be told apart from a login field without page-specific
+   logic. Otherwise it sends `lenore-page:field {action:'focus', kind, fieldToken, rect}`
    (viewport rect only, no values). Scroll and resize send `lenore-page:suggest-dismiss {reason}`;
    blur, focus moves and dismissals send `blur`/`dismiss` for the same token.
 2. **Main resolution.** Main looks up the sender as a live tab, requires the tab to be active and
