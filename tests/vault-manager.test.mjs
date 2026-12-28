@@ -833,6 +833,37 @@ test('copy marks the secret sensitive before writing and stays blocked after a p
   assert.equal(manager.isCopiedSecret(cardSecret), true, 'still blocked after failure timer')
 }))
 
+test('isCopiedSecret checks decoded JSON values so escaped forms of the secret are refused', withTempDir(async (dir) => {
+  const setup = makeSetup(dir, { clipboardClearMs: 5000, autoLockMs: 60000 })
+  const { manager } = setup
+  await createUnlocked(setup)
+  const id = await addEntry(manager)
+  assert.equal((await manager.copy(id, 'password')).ok, true)
+
+  const unicodeEscape = (s) =>
+    [...s].map((ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')).join('')
+  const escapedCard = (contentJson) =>
+    '{"lenoreCaseCard":{"id":"c1","type":"note","title":"t","content":' +
+    contentJson +
+    ',"x":0,"y":0,"rot":0,"priority":"low"}}'
+
+  // Fully \uXXXX-escaped secret inside an otherwise valid strict card payload.
+  const fullyEscaped = escapedCard('"' + unicodeEscape(PASSWORD_A) + '"')
+  assert.notEqual(fullyEscaped, JSON.stringify({ lenoreCaseCard: { content: PASSWORD_A } }))
+  assert.equal(fullyEscaped.includes(PASSWORD_A), false)
+  assert.equal(manager.isCopiedSecret(fullyEscaped), true, 'unicode-escaped secret must be refused')
+
+  // Mixed escaping (only some characters escaped) plus JSON string line breaks.
+  const mixed = escapedCard('"FAKE-PASS\\u0057ORD-A"')
+  assert.equal(manager.isCopiedSecret(mixed), true, 'partially escaped secret must be refused')
+
+  // A JSON card whose decoded content is unrelated stays allowed.
+  const safeCard = escapedCard('"nothing secret here"')
+  assert.equal(manager.isCopiedSecret(safeCard), false)
+  // Non-JSON escaped text is harmless and not falsely flagged.
+  assert.equal(manager.isCopiedSecret(unicodeEscape(PASSWORD_A)), false)
+}))
+
 test('unverified clipboard exclusion sets and clears the clipboard warning', withTempDir(async (dir) => {
   const setup = makeSetup(dir, { clipboardPair: makeFakeClipboard({ rawMode: 'missing' }) })
   const { manager, clipboard } = setup

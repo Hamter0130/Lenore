@@ -570,10 +570,50 @@ export class VaultManager {
     }
   }
 
+  private matchesCopiedSecretText(raw: string, secret: string): boolean {
+    if (raw === secret || raw.includes(secret)) return true
+    if (raw.trim() === secret.trim()) return true
+    const escaped = JSON.stringify(secret).slice(1, -1)
+    return escaped.length > 0 && escaped !== secret && raw.includes(escaped)
+  }
+
+  /**
+   * String values decoded from a JSON clipboard payload (e.g. \uXXXX escapes
+   * in a Case Card). Card paste decodes the payload before use, so the raw
+   * text alone is not enough to spot a copied secret.
+   */
+  private decodedJsonStrings(raw: string): string[] {
+    const trimmed = raw.trim()
+    if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[' && trimmed[0] !== '"')) return []
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      return []
+    }
+    const out: string[] = []
+    const visit = (value: unknown, depth: number): void => {
+      if (depth > 16) return
+      if (typeof value === 'string') {
+        out.push(value)
+      } else if (Array.isArray(value)) {
+        for (const item of value) visit(item, depth + 1)
+      } else if (value && typeof value === 'object') {
+        for (const [key, item] of Object.entries(value)) {
+          out.push(key)
+          visit(item, depth + 1)
+        }
+      }
+    }
+    visit(parsed, 0)
+    return out
+  }
+
   /**
    * True while the clipboard holds (or is formatted around) a secret copied
    * from the vault. The main-mediated Case Card paste channel refuses to
-   * return anything in that state, however the secret is formatted.
+   * return anything in that state, however the secret is formatted (raw,
+   * whitespace-wrapped, or JSON-escaped and decoded by the card parser).
    */
   isCopiedSecret(raw: unknown): boolean {
     if (typeof raw !== 'string' || raw.length === 0) return false
@@ -581,12 +621,14 @@ export class VaultManager {
     if (this.copyingSecret) candidates.push(this.copyingSecret)
     if (this.pendingClipboard) candidates.push(this.pendingClipboard.text)
     if (this.lastCopiedSecret) candidates.push(this.lastCopiedSecret)
+    if (candidates.length === 0) return false
+    const decoded = this.decodedJsonStrings(raw)
     for (const secret of candidates) {
       if (!secret) continue
-      if (raw === secret || raw.includes(secret)) return true
-      if (raw.trim() === secret.trim()) return true
-      const escaped = JSON.stringify(secret).slice(1, -1)
-      if (escaped.length > 0 && escaped !== secret && raw.includes(escaped)) return true
+      if (this.matchesCopiedSecretText(raw, secret)) return true
+      for (const value of decoded) {
+        if (this.matchesCopiedSecretText(value, secret)) return true
+      }
     }
     return false
   }
