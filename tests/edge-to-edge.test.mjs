@@ -14,6 +14,7 @@ import {
   TOPBAR_STRIP_HEIGHT,
   edgeHidesSidebar,
   edgeHidesToolbar,
+  edgeNeedsReactiveShell,
   edgeSidebarAutoHide,
   edgeSidebarFloating,
   edgeToEdgeEnabled,
@@ -106,6 +107,36 @@ test('edge-aware sidebar auto-hide / floating derivation', () => {
   assert.equal(edgeSidebarAutoHide({ ...base, sidebarMode: 'floating' }), false)
 })
 
+test('reactive shell is needed only when hide-toolbar can cover the whole shell', () => {
+  assert.equal(typeof edgeNeedsReactiveShell, 'function')
+  const base = { sidebarAutoHide: false, sidebarMode: 'docked', tabLayout: 'sidebar', edgeToEdge: 'off' }
+  // Modes that leave some shell chrome visible never cover the shell.
+  assert.equal(edgeNeedsReactiveShell(null), false)
+  assert.equal(edgeNeedsReactiveShell(undefined), false)
+  assert.equal(edgeNeedsReactiveShell(base), false)
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'hide-sidebar' }), false)
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'hide-sidebar', sidebarAutoHide: true }), false)
+  assert.equal(edgeNeedsReactiveShell({ ...base, sidebarAutoHide: true }), false)
+  // Hide toolbar with a docked sidebar that always stays visible: the page
+  // view sits beside the sidebar, so the shell is never fully covered.
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'hide-toolbar' }), false)
+  // Hide toolbar + auto-hidden docked sidebar: the page view covers the shell.
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'hide-toolbar', sidebarAutoHide: true }), true)
+  // Floating sidebar is an overlay: the page view still covers the shell.
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'hide-toolbar', sidebarMode: 'floating' }), true)
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'hide-toolbar', sidebarMode: 'floating', sidebarAutoHide: true }), true)
+  // Horizontal layouts have no sidebar at all.
+  for (const tabLayout of ['topbar', 'notch']) {
+    assert.equal(edgeNeedsReactiveShell({ ...base, tabLayout, edgeToEdge: 'hide-toolbar' }), true, tabLayout)
+    assert.equal(edgeNeedsReactiveShell({ ...base, tabLayout, edgeToEdge: 'hide-toolbar', sidebarAutoHide: true }), true, tabLayout)
+    assert.equal(edgeNeedsReactiveShell({ ...base, tabLayout, edgeToEdge: 'hide-both' }), true, tabLayout)
+  }
+  // Hide both always hides the toolbar, and the sidebar is floating/auto-hidden.
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'hide-both' }), true)
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'hide-both', sidebarMode: 'floating' }), true)
+  assert.equal(edgeNeedsReactiveShell({ ...base, edgeToEdge: 'nope' }), false)
+})
+
 test('shell wiring: top-edge event, zero-gap root, collapsible real header', () => {
   const app = read('../src/renderer/src/App.tsx')
   // Top-edge hover subscription from the main-process edge watcher.
@@ -147,6 +178,35 @@ test('main-process wiring: unified edge watcher, canonical sessions, normalized 
   assert.ok(!eng.includes('persist:${id}'), 'createSpace uses the shared canonical helper')
   assert.ok(!eng.includes('persist:${spaceId}'), 'Arc import uses the shared canonical helper')
   assert.match(eng, /return workspaceSessionPartition\(space\.id\)/)
+})
+
+test('main-process keeps the shell reactive only while Edge-to-Edge needs it', () => {
+  const eng = read('../src/main/browserEngine.ts')
+  // The helper is imported from the shared module.
+  assert.match(eng, /edgeNeedsReactiveShell,[\s\S]{0,200}from '\.\.\/shared\/edgeToEdge'/)
+  // syncEdgeWatcher recomputes the shell throttling on every edge-affecting
+  // settings change, before the early return when no watcher is needed.
+  assert.match(
+    eng,
+    /private syncEdgeWatcher\(\): void \{\s*this\.stopEdgeWatcher\(\)\s*const settings = storeManager\.get\(\)\.settings\s*(?:\/\/[^\n]*\n\s*)*this\.syncShellBackgroundThrottling\(\)\s*(?:\/\/[^\n]*\n\s*)*const watchSidebar = edgeSidebarAutoHide\(settings\)\s*(?:\/\/[^\n]*\n\s*)*const watchToolbar = edgeHidesToolbar\(settings\.edgeToEdge\)\s*if \(!watchSidebar && !watchToolbar\) return/
+  )
+  // Needs the mode (and not minimized) -> default throttling disabled;
+  // otherwise restored to true.
+  assert.match(
+    eng,
+    /private syncShellBackgroundThrottling\(\): void \{[\s\S]*?edgeNeedsReactiveShell\(storeManager\.get\(\)\.settings\)[\s\S]*?!this\.mainWin\.isMinimized\(\)[\s\S]*?this\.restoreShellBackgroundThrottling\(\)[\s\S]*?setBackgroundThrottling\(false\)/
+  )
+  // Minimizing re-throttles the shell; restoring re-applies the mode decision.
+  assert.match(eng, /mainWin\.on\('minimize', this\.handleWindowMinimize\)/)
+  assert.match(eng, /private handleWindowMinimize = \(\): void => \{\s*this\.syncShellBackgroundThrottling\(\)\s*\}/)
+  assert.match(eng, /private handleWindowRestore = \(\): void => \{\s*this\.syncShellBackgroundThrottling\(\)/)
+  assert.match(eng, /removeListener\('minimize', this\.handleWindowMinimize\)/)
+  assert.match(
+    eng,
+    /private restoreShellBackgroundThrottling\(\): void \{[\s\S]*?if \(!this\.shellReactive\) return[\s\S]*?this\.shellReactive = false[\s\S]*?setBackgroundThrottling\(true\)/
+  )
+  // Shutdown restores the default instead of leaving throttling disabled.
+  assert.match(eng, /destroy\(\): void \{[\s\S]*?this\.stopEdgeWatcher\(\)\s*this\.restoreShellBackgroundThrottling\(\)/)
 })
 
 test('settings + stylesheet wiring', () => {
