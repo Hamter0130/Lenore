@@ -196,6 +196,34 @@ then tells the user that **older exported `.lenorevault` files still use the old
   be authenticated and must explicitly confirm before anything replaces it. Import never merges into
   an existing vault.
 
+### 4.5.1 Plaintext CSV password import
+
+- **Scope:** the unlocked Passwords sheet adds **Import CSV…**. Supported unmodified exports are
+  Chrome/Edge (`name,url,username,password[,note]`), Firefox (`url,username,password` plus the
+  standard extra Firefox columns) and Bitwarden (`name,login_uri,login_username,login_password`
+  plus standard extra Bitwarden columns). Any unknown, missing or duplicate header column stops
+  the whole file with `unrecognized-columns`/`missing-columns`; no partial import is attempted.
+- **Main-process parsing:** main opens the picker and reads the chosen file once with a 2 MB byte
+  cap, 5000-row cap, 64-column cap and 16 KiB per-field cap. Parsing handles RFC-4180 quotes,
+  escaped quotes, embedded CR/LF, a UTF-8 BOM and non-English text; invalid UTF-8 or malformed CSV
+  is rejected. Row-level problems (non-HTTPS or malformed URLs, URLs with embedded credentials,
+  empty passwords, wrong column counts, unknown Bitwarden item types, oversized fields, capacity
+  overflow) are counted as skipped. Only `https:` URLs are accepted.
+- **Preview and apply:** parsed rows and passwords remain in main memory keyed by an opaque
+  `importId`; the shell receives only `fileName`, detected format and counts for new, duplicate,
+  conflicting and skipped rows. Duplicate/conflict detection uses the canonical origin + username
+  key and known-password sets (existing vault entries plus earlier rows in the same file). Apply
+  recomputes decisions, keeps existing conflicting entries by default (an unchecked-by-default
+  option opts into replacing conflicting passwords), and saves all changes in one atomic
+  `saveVault` call so the previous authenticated primary ciphertext becomes the encrypted backup.
+  If the vault locks before apply starts, nothing is written and the result is `locked`;
+  a lock during the atomic write returns `locked` and the locked session discards the pending
+  preview and decrypted state. Cancel discards the pending preview without writing.
+- **Cleanup:** Lenore never copies, moves or modifies the CSV and never logs its contents. After
+  import the sheet reminds the user to delete the original plaintext export; deletion is offered
+  only after explicit confirmation, runs in main against the exact picked path held by main (the
+  shell never supplies a path), and is refused if the path resolves inside the vault directory.
+
 ### 4.6 Backup replacement rule
 
 `vault.bak.json` is only ever replaced by encrypted bytes that passed full authentication with
@@ -236,6 +264,10 @@ overlay, `vault-overlay`; page preloads may call only the one-way channels in §
 | `vault:generate` | shell | `{length, upper, lower, digits, symbols}` | `crypto.randomBytes` unbiased selection, bounds-checked. |
 | `vault:copy` | shell | `{id, field:'password'\|'username'}` | Clipboard write with exclusion formats + verification + conditional auto-clear; returns `{clearedInMs, historyExcluded}`; never returns the secret. |
 | `vault:export` | shell | – | Save dialog, writes current encrypted envelope copy. |
+| `vault:csv-preview` | shell | - | Main open dialog, bounded read and strict parse; returns `fileName`, format and counts (or `unrecognized-columns`/`missing-columns`); never rows or passwords. |
+| `vault:csv-import` | shell | `{importId, overwriteConflicts?}` | Recomputes decisions and applies in one atomic save with encrypted backup; default keeps existing conflicts; `locked` if vault locked. |
+| `vault:csv-cancel` | shell | `{importId?}` | Discards the pending preview without touching the vault or CSV. |
+| `vault:csv-delete` | shell | `{importId, confirm}` | Deletes the exact main-held CSV path only when `confirm === true` and the path is outside the vault directory. |
 | ~~`vault:matches-tab`~~ | – | – | Removed by the Phase 6 revision (§6); the shell never asks for matches. |
 | ~~`vault:autofill`~~ | – | – | Removed by the Phase 6 revision (§6); fills are driven only by main from an overlay click. |
 | `vault:lock` | shell | – | Manual lock. |

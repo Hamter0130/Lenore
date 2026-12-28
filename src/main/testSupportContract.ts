@@ -31,6 +31,8 @@ export interface TestSupport {
   pickImportPathOverride(): string | null
   /** Export dialog path override for real-app tests (null in production). */
   pickExportPathOverride(suggestedName: string): string | null
+  /** CSV import dialog path override for real-app tests (null in production). */
+  pickCsvPathOverride(): string | null
   /** Register callbacks driven by the test launcher control channel (no-op in production). */
   registerTestControl(handlers: TestControlHandlers): void
   /** Wrap the real vault filesystem with fault/crash injection (identity in production). */

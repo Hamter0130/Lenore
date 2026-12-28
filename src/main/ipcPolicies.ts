@@ -283,6 +283,10 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'vault:generate': SHELL,
   'vault:copy': SHELL,
   'vault:export': SHELL,
+  'vault:csv-preview': SHELL,
+  'vault:csv-import': SHELL,
+  'vault:csv-cancel': SHELL,
+  'vault:csv-delete': SHELL,
   'vault:remove-never-origin': SHELL,
   'vault:lock': SHELL,
 

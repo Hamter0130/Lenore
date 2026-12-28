@@ -44,6 +44,10 @@ import type {
   VaultChangedEvent,
   VaultCopyField,
   VaultCopyResult,
+  VaultCsvApplyResult,
+  VaultCsvCancelResult,
+  VaultCsvDeleteResult,
+  VaultCsvPreviewResult,
   VaultDeleteResult,
   VaultExportResult,
   VaultGenerateInput,
@@ -307,6 +311,20 @@ export const shellBridge = {
     ipcRenderer.invoke('vault:copy', { id, field }),
   /** Encrypted export (phase 5): main asks for a save path and writes ciphertext only. */
   vaultExport: (): Promise<VaultExportResult> => ipcRenderer.invoke('vault:export'),
+  /** CSV import: main picks/parses the file; the shell gets counts only, never rows or passwords. */
+  vaultCsvPreview: (): Promise<VaultCsvPreviewResult> => ipcRenderer.invoke('vault:csv-preview'),
+  vaultCsvImport: (
+    importId: string,
+    options?: { overwriteConflicts?: boolean }
+  ): Promise<VaultCsvApplyResult> =>
+    ipcRenderer.invoke('vault:csv-import', {
+      importId,
+      overwriteConflicts: options?.overwriteConflicts === true
+    }),
+  vaultCsvCancel: (importId?: string): Promise<VaultCsvCancelResult> =>
+    ipcRenderer.invoke('vault:csv-cancel', importId ? { importId } : {}),
+  vaultCsvDelete: (importId: string, confirm: boolean): Promise<VaultCsvDeleteResult> =>
+    ipcRenderer.invoke('vault:csv-delete', { importId, confirm: confirm === true }),
   /** Remove one origin from the never-save list (plaintext metadata, phase 6). */
   vaultRemoveNeverOrigin: (origin: string): Promise<VaultNeverSaveResult> =>
     ipcRenderer.invoke('vault:remove-never-origin', { origin }),

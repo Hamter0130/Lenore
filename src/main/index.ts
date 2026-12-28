@@ -39,6 +39,7 @@ import { vaultDirFor } from './vault/store'
 import {
   installTestHooks,
   isTestBuild,
+  pickCsvPathOverride,
   pickExportPathOverride,
   pickImportPathOverride,
   registerTestControl,
@@ -301,6 +302,20 @@ function bootstrapApp(): void {
           properties: ['openFile'],
           filters: [
             { name: 'Lenore encrypted vault', extensions: ['lenorevault'] },
+            { name: 'All files', extensions: ['*'] }
+          ]
+        })
+        if (result.canceled || result.filePaths.length === 0) return null
+        return result.filePaths[0] ?? null
+      },
+      pickCsvPath: async () => {
+        const override = pickCsvPathOverride()
+        if (override !== null) return override
+        const result = await dialog.showOpenDialog({
+          title: 'Import passwords from CSV',
+          properties: ['openFile'],
+          filters: [
+            { name: 'Password CSV', extensions: ['csv'] },
             { name: 'All files', extensions: ['*'] }
           ]
         })
@@ -1363,6 +1378,29 @@ function registerIpc(eng: BrowserEngine): void {
   handle('vault:export', () => {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
     return vaultManager.exportVault()
+  })
+  // CSV import: main picks and parses the file; parsed rows and passwords
+  // stay in main. The shell receives counts and an opaque importId only, and
+  // deletion runs solely on that token after explicit confirmation.
+  handle('vault:csv-preview', () => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.csvPreview()
+  })
+  handle('vault:csv-import', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const p = asObject(payload)
+    return vaultManager.csvApply(p.importId, {
+      overwriteConflicts: p.overwriteConflicts === true
+    })
+  })
+  handle('vault:csv-cancel', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.csvCancel(asObject(payload).importId)
+  })
+  handle('vault:csv-delete', (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const p = asObject(payload)
+    return vaultManager.csvDelete(p.importId, p.confirm === true)
   })
   // Case Files cross-window copy/paste (fix 1): cards travel through a main
   // process in-memory buffer, never the system clipboard. Copy validates and

@@ -12028,6 +12028,30 @@ select.lenore-field option {
   gap: 5px;
 }
 
+.pw-csv-counts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 8px;
+  font-size: 10.5px;
+  color: rgba(244, 244, 245, 0.72);
+}
+
+.pw-csv-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: rgba(244, 244, 245, 0.78);
+}
+
+.pw-csv-option input {
+  margin-top: 2px;
+}
+
 .pw-danger {
   border-color: rgba(251, 113, 133, 0.4) !important;
   color: #fecdd3 !important;

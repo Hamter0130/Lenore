@@ -1,0 +1,513 @@
+// CSV password-import tests: strict parser/classifier, limits and the manager
+// preview/apply/cancel/delete flow. Fake data and temp folders only.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import {
+  classifyCsvRows,
+  countCsvDecisions,
+  MAX_CSV_BYTES,
+  MAX_CSV_COLUMNS,
+  MAX_CSV_FIELD_CHARS,
+  MAX_CSV_ROWS,
+  parsePasswordCsv
+} from '../src/main/vault/csvImport.ts'
+import { MAX_ENTRIES } from '../src/main/vault/limits.ts'
+import { createVaultManager } from '../src/main/vault/manager.ts'
+import {
+  assertNoPlaintextInDir,
+  makeFastKdf,
+  makeTempDir,
+  OLD_PASSWORD,
+  readDirFiles,
+  removeDir,
+  tryOpenBackupPayload,
+  tryOpenPrimaryPayload
+} from './vault-test-helpers.mjs'
+
+const enc = (text) => new TextEncoder().encode(text)
+const parse = (text) => parsePasswordCsv(enc(text))
+
+function withTempDir(fn) {
+  return async () => {
+    const dir = makeTempDir('lenore-csv-test-')
+    try {
+      await fn(dir)
+    } finally {
+      removeDir(dir)
+    }
+  }
+}
+
+test('parser accepts Chrome/Edge, Firefox and Bitwarden exports with quotes, BOM and unicode', () => {
+  const chrome = '\uFEFF' + [
+    'name,url,username,password,note',
+    '"Bänk, Login",https://bank.example.test/login,älice,"p,a""ss",note one',
+    '"Line\nBreak",https://lines.example.test/sign-in,bob,secret-two,',
+    'Insecure,http://plain.example.test/,carol,secret-three,',
+    'NoPass,https://nopass.example.test/,dave,,',
+    'Short,https://short.example.test/,eve'
+  ].join('\r\n')
+  const res = parse(chrome)
+  assert.equal(res.ok, true)
+  assert.equal(res.format, 'chrome-edge')
+  assert.equal(res.rows.length, 2)
+  assert.equal(res.skippedCount, 3)
+  assert.deepEqual(res.rows[0], {
+    title: 'Bänk, Login',
+    url: 'https://bank.example.test/login',
+    origin: 'https://bank.example.test',
+    username: 'älice',
+    password: 'p,a"ss',
+    notes: 'note one'
+  })
+  assert.equal(res.rows[1].title, 'Line\nBreak')
+  assert.equal(res.rows[1].origin, 'https://lines.example.test')
+
+  const firefox = [
+    'url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged',
+    'https://ff.example.test/login,user1,pw1,,,guid-1,1,2,3'
+  ].join('\n')
+  const ff = parse(firefox)
+  assert.equal(ff.ok, true)
+  assert.equal(ff.format, 'firefox')
+  assert.equal(ff.rows.length, 1)
+  assert.equal(ff.rows[0].title, 'ff.example.test')
+  assert.equal(ff.rows[0].notes, '')
+
+  const bitwarden = [
+    'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp',
+    ',0,login,Work,"multi\nline",,0,"http://bad.example.test\nhttps://good.example.test/login",worker,bw-pw,',
+    ',0,note,NotALogin,,,0,https://note.example.test/,u,p,',
+    ',0,login,OnlyHttp,"",,0,http://only.example.test/,u,p,'
+  ].join('\n')
+  const bw = parse(bitwarden)
+  assert.equal(bw.ok, true)
+  assert.equal(bw.format, 'bitwarden')
+  assert.equal(bw.rows.length, 1)
+  assert.equal(bw.skippedCount, 2)
+  assert.equal(bw.rows[0].title, 'Work')
+  assert.equal(bw.rows[0].url, 'https://good.example.test/login')
+  assert.equal(bw.rows[0].notes, 'multi\nline')
+  assert.equal(bw.rows[0].password, 'bw-pw')
+})
+
+test('parser stops on unrecognized/duplicate/missing columns and malformed CSV', () => {
+  assert.deepEqual(parse('name,url,username,password,extra\nA,https://a.test,u,p,x'), {
+    ok: false,
+    error: 'unrecognized-columns'
+  })
+  assert.deepEqual(parse('name,url,username,password\nA,https://a.test,u,p'), {
+    ok: true,
+    format: 'chrome-edge',
+    rows: [
+      {
+        title: 'A',
+        url: 'https://a.test',
+        origin: 'https://a.test',
+        username: 'u',
+        password: 'p',
+        notes: ''
+      }
+    ],
+    skippedCount: 0
+  })
+  assert.deepEqual(parse('name,url,username\nA,https://a.test,u'), {
+    ok: false,
+    error: 'missing-columns'
+  })
+  assert.deepEqual(parse('name,url,username,password,password\nA,https://a.test,u,p,q'), {
+    ok: false,
+    error: 'unrecognized-columns'
+  })
+  assert.deepEqual(parse(''), { ok: false, error: 'empty-file' })
+  assert.deepEqual(parse(' \n \n'), { ok: false, error: 'empty-file' })
+  assert.deepEqual(parse('name,url,username,password\n"A,https://a.test,u,p'), {
+    ok: false,
+    error: 'malformed-csv'
+  })
+  assert.deepEqual(parse('name,url,username,password\n"A"x,https://a.test,u,p'), {
+    ok: false,
+    error: 'malformed-csv'
+  })
+  assert.deepEqual(parse('"na"me,url,username,password\nA,https://a.test,u,p'), {
+    ok: false,
+    error: 'malformed-csv'
+  })
+  assert.deepEqual(parsePasswordCsv(new Uint8Array([0xff, 0xfe, 0x00])), {
+    ok: false,
+    error: 'invalid-encoding'
+  })
+})
+
+test('parser enforces byte, row, column and field limits', () => {
+  assert.deepEqual(parsePasswordCsv(new Uint8Array(MAX_CSV_BYTES + 1)), {
+    ok: false,
+    error: 'too-large'
+  })
+  const header = 'name,url,username,password\n'
+  const row = 'A,https://a.test,u,p\n'
+  assert.deepEqual(parse(header + row.repeat(MAX_CSV_ROWS + 1)), {
+    ok: false,
+    error: 'too-many-rows'
+  })
+  const manyColumns = Array.from({ length: MAX_CSV_COLUMNS + 1 }, (_, i) => 'c' + i).join(',')
+  assert.deepEqual(parse(manyColumns + '\nx'), { ok: false, error: 'too-many-columns' })
+  const longValue = 'x'.repeat(MAX_CSV_FIELD_CHARS + 1)
+  assert.deepEqual(parse(header + 'A,https://a.test,u,' + longValue), {
+    ok: false,
+    error: 'field-too-long'
+  })
+})
+
+test('classification marks new, duplicate, conflicting and capacity-skipped rows', () => {
+  const existing = [
+    {
+      id: 'e1',
+      origin: 'https://a.test',
+      username: 'alice',
+      password: 'old',
+      updatedAt: '2026-01-01T00:00:00.000Z'
+    }
+  ]
+  const row = (origin, username, password) => ({
+    title: 'T',
+    url: origin + '/',
+    origin,
+    username,
+    password,
+    notes: ''
+  })
+  const decisions = classifyCsvRows(
+    existing,
+    [
+      row('https://a.test', 'alice', 'old'),
+      row('https://a.test', 'alice', 'new'),
+      row('https://a.test', 'alice', 'new'),
+      row('https://b.test', 'bob', 'pw'),
+      row('https://b.test', 'bob', 'pw2')
+    ],
+    MAX_ENTRIES
+  )
+  assert.deepEqual(
+    decisions.map((d) => d.kind),
+    ['duplicate', 'conflict', 'duplicate', 'new', 'conflict']
+  )
+  assert.equal(decisions[1].existingEntryId, 'e1')
+  assert.equal(decisions[4].existingEntryId, undefined)
+  assert.deepEqual(countCsvDecisions(decisions, 2), {
+    newCount: 1,
+    duplicateCount: 2,
+    conflictCount: 2,
+    skippedCount: 2
+  })
+  const capped = classifyCsvRows([], [row('https://c.test', 'u', 'p')], 0)
+  assert.deepEqual(capped.map((d) => d.kind), ['skipped'])
+})
+
+function makeCsvSetup(dir, csvPath, overrides = {}) {
+  const events = []
+  const manager = createVaultManager({
+    dir,
+    setTimer: (fn, ms) => {
+      const timer = setTimeout(fn, ms)
+      timer.unref?.()
+      return timer
+    },
+    clearTimer: (timer) => clearTimeout(timer),
+    clipboard: {
+      async write() {},
+      async readText() {
+        return ''
+      },
+      async readRaw() {
+        return null
+      },
+      async clear() {}
+    },
+    kdfFactory: () => makeFastKdf(),
+    emit: (channel, payload) => events.push({ channel, payload }),
+    pickCsvPath: async () => (typeof csvPath === 'function' ? csvPath() : csvPath),
+    ...overrides
+  })
+  return { manager, events }
+}
+
+async function addExisting(manager) {
+  const res = await manager.save({
+    title: 'Alpha',
+    url: 'https://alpha.example.test/login',
+    username: 'alice',
+    password: 'FAKE-OLD-PW',
+    notes: 'existing'
+  })
+  assert.equal(res.ok, true, JSON.stringify(res))
+  return res.id
+}
+
+test('manager preview/apply keeps existing entries by default, saves once with encrypted backup, and deletes only after confirmation', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-files-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const csvDir = join(work, 'export')
+    const csvPath = join(csvDir, 'passwords-fake.csv')
+    await import('node:fs').then(({ mkdirSync }) => mkdirSync(csvDir, { recursive: true }))
+    const csvText = [
+      'name,url,username,password,note',
+      'Alpha,https://alpha.example.test/login,alice,FAKE-OLD-PW,dupe',
+      'Alpha,https://alpha.example.test/login,alice,FAKE-NEW-CONFLICT,conflict',
+      'Beta,https://beta.example.test/login,bob,FAKE-BETA-PW,new one',
+      'Bad,http://insecure.example.test/,carol,FAKE-INSECURE-PW,skip'
+    ].join('\n')
+    writeFileSync(csvPath, csvText)
+
+    const locked = makeCsvSetup(vaultDir, csvPath)
+    assert.deepEqual(await locked.manager.csvPreview(), { ok: false, error: 'locked' })
+
+    const { manager, events } = makeCsvSetup(vaultDir, csvPath)
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    await addExisting(manager)
+
+    const beforeFiles = readDirFiles(vaultDir)
+    const preview = await manager.csvPreview()
+    assert.equal(preview.ok, true)
+    assert.equal(preview.picked, true)
+    assert.equal(preview.fileName, 'passwords-fake.csv')
+    assert.equal(preview.format, 'chrome-edge')
+    assert.deepEqual(preview.counts, {
+      newCount: 1,
+      duplicateCount: 1,
+      conflictCount: 1,
+      skippedCount: 1
+    })
+    const previewJson = JSON.stringify(preview)
+    for (const secret of ['FAKE-OLD-PW', 'FAKE-NEW-CONFLICT', 'FAKE-BETA-PW']) {
+      assert.equal(previewJson.includes(secret), false)
+    }
+    // Previewing never writes the vault or copies/touches the CSV.
+    assert.deepEqual(readDirFiles(vaultDir), beforeFiles)
+    assert.equal(readFileSync(csvPath, 'utf8'), csvText)
+
+    const eventsBefore = events.length
+    const applied = await manager.csvApply(preview.importId)
+    assert.deepEqual(applied, {
+      ok: true,
+      imported: 1,
+      updated: 0,
+      counts: {
+        newCount: 1,
+        duplicateCount: 1,
+        conflictCount: 1,
+        skippedCount: 1
+      },
+      backupCreated: true
+    })
+    const appliedJson = JSON.stringify(applied)
+    for (const secret of ['FAKE-OLD-PW', 'FAKE-NEW-CONFLICT', 'FAKE-BETA-PW']) {
+      assert.equal(appliedJson.includes(secret), false)
+    }
+    assert.equal(events.slice(eventsBefore).some((e) => e.channel === 'vault:locked'), false)
+
+    const primary = await tryOpenPrimaryPayload(vaultDir, OLD_PASSWORD)
+    const backup = await tryOpenBackupPayload(vaultDir, OLD_PASSWORD)
+    assert.ok(primary && backup)
+    assert.equal(primary.entries.length, 2)
+    assert.equal(backup.entries.length, 1)
+    const alpha = primary.entries.find((e) => e.origin === 'https://alpha.example.test')
+    assert.equal(alpha.password, 'FAKE-OLD-PW')
+    const beta = primary.entries.find((e) => e.origin === 'https://beta.example.test')
+    assert.equal(beta.password, 'FAKE-BETA-PW')
+    assert.equal(beta.title, 'Beta')
+    assert.equal(backup.entries[0].password, 'FAKE-OLD-PW')
+    assertNoPlaintextInDir(vaultDir, ['FAKE-OLD-PW', 'FAKE-NEW-CONFLICT', 'FAKE-BETA-PW'])
+    assert.equal(readFileSync(csvPath, 'utf8'), csvText)
+
+    // The pending preview is consumed; applying twice fails safely.
+    assert.deepEqual(await manager.csvApply(preview.importId), {
+      ok: false,
+      error: 'invalid-input'
+    })
+
+    // Deletion requires the token and explicit confirmation.
+    assert.deepEqual(await manager.csvDelete(preview.importId, false), {
+      ok: false,
+      error: 'confirmation-required'
+    })
+    assert.equal(existsSync(csvPath), true)
+    assert.deepEqual(await manager.csvDelete('wrong-token', true), {
+      ok: false,
+      error: 'invalid-input'
+    })
+    assert.equal(existsSync(csvPath), true)
+    assert.deepEqual(await manager.csvDelete(preview.importId, true), {
+      ok: true,
+      deleted: true,
+      fileName: 'passwords-fake.csv'
+    })
+    assert.equal(existsSync(csvPath), false)
+    assert.deepEqual(await manager.csvDelete(preview.importId, true), {
+      ok: false,
+      error: 'invalid-input'
+    })
+  } finally {
+    removeDir(work)
+  }
+}))
+
+test('manager overwriteConflicts updates only with explicit opt-in and keeps an encrypted backup', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-files-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const csvPath = join(work, 'conflict.csv')
+    writeFileSync(
+      csvPath,
+      [
+        'url,username,password,httpRealm,formActionOrigin,guid,timeCreated,timeLastUsed,timePasswordChanged',
+        'https://alpha.example.test/login,alice,FAKE-NEW-PW,,,,,,',
+        'https://alpha.example.test/login,alice,FAKE-OLD-PW,,,,,,',
+        'https://alpha.example.test/login,alice,FAKE-SECOND-PW,,,,,,'
+      ].join('\n')
+    )
+    const { manager } = makeCsvSetup(vaultDir, csvPath)
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    await addExisting(manager)
+
+    const preview = await manager.csvPreview()
+    assert.equal(preview.ok, true)
+    assert.deepEqual(preview.counts, {
+      newCount: 0,
+      duplicateCount: 1,
+      conflictCount: 2,
+      skippedCount: 0
+    })
+    const applied = await manager.csvApply(preview.importId, { overwriteConflicts: true })
+    assert.equal(applied.ok, true)
+    assert.equal(applied.imported, 0)
+    assert.equal(applied.updated, 1)
+    assert.equal(applied.backupCreated, true)
+    const primary = await tryOpenPrimaryPayload(vaultDir, OLD_PASSWORD)
+    const backup = await tryOpenBackupPayload(vaultDir, OLD_PASSWORD)
+    assert.equal(primary.entries.length, 1)
+    assert.equal(primary.entries[0].password, 'FAKE-SECOND-PW')
+    assert.equal(backup.entries[0].password, 'FAKE-OLD-PW')
+    assertNoPlaintextInDir(vaultDir, ['FAKE-NEW-PW', 'FAKE-SECOND-PW'])
+  } finally {
+    removeDir(work)
+  }
+}))
+
+test('manager handles no-op duplicates, cancel, lock and invalid files safely', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-files-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const csvPath = join(work, 'dupes.csv')
+    writeFileSync(
+      csvPath,
+      'name,url,username,password,note\nAlpha,https://alpha.example.test/login,alice,FAKE-OLD-PW,\n'
+    )
+    let pick = csvPath
+    const manager = createVaultManager({
+      dir: vaultDir,
+      setTimer: (fn, ms) => {
+        const timer = setTimeout(fn, ms)
+        timer.unref?.()
+        return timer
+      },
+      clearTimer: (timer) => clearTimeout(timer),
+      clipboard: {
+        async write() {},
+        async readText() {
+          return ''
+        },
+        async readRaw() {
+          return null
+        },
+        async clear() {}
+      },
+      kdfFactory: () => makeFastKdf(),
+      pickCsvPath: async () => pick
+    })
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    await addExisting(manager)
+
+    // Only duplicates: no vault write, no backup change, file kept.
+    const before = readDirFiles(vaultDir)
+    const preview = await manager.csvPreview()
+    assert.equal(preview.ok, true)
+    assert.deepEqual(preview.counts, {
+      newCount: 0,
+      duplicateCount: 1,
+      conflictCount: 0,
+      skippedCount: 0
+    })
+    const noop = await manager.csvApply(preview.importId)
+    assert.deepEqual(noop, {
+      ok: true,
+      imported: 0,
+      updated: 0,
+      counts: { newCount: 0, duplicateCount: 1, conflictCount: 0, skippedCount: 0 },
+      backupCreated: false
+    })
+    assert.deepEqual(readDirFiles(vaultDir), before)
+    assert.equal(existsSync(csvPath), true)
+
+    // Picker cancel.
+    pick = null
+    assert.deepEqual(await manager.csvPreview(), { ok: true, picked: false })
+
+    // Preview then cancel discards the pending import.
+    pick = csvPath
+    const cancelledPreview = await manager.csvPreview()
+    assert.equal(cancelledPreview.picked, true)
+    assert.deepEqual(await manager.csvCancel(cancelledPreview.importId), { ok: true })
+    assert.deepEqual(await manager.csvApply(cancelledPreview.importId), {
+      ok: false,
+      error: 'invalid-input'
+    })
+
+    // Lock during/after preview invalidates the pending import.
+    const lockedPreview = await manager.csvPreview()
+    assert.equal(lockedPreview.picked, true)
+    await manager.lock('manual')
+    assert.deepEqual(await manager.csvApply(lockedPreview.importId), {
+      ok: false,
+      error: 'locked'
+    })
+    assert.deepEqual(await manager.csvPreview(), { ok: false, error: 'locked' })
+
+    // Unlock again for parser failure cases.
+    assert.deepEqual(await manager.unlock(OLD_PASSWORD), { ok: true })
+    const badColumns = join(work, 'bad-columns.csv')
+    writeFileSync(badColumns, 'name,url,username,password,unknown\nA,https://a.test,u,p,x')
+    pick = badColumns
+    assert.deepEqual(await manager.csvPreview(), {
+      ok: false,
+      error: 'unrecognized-columns'
+    })
+    const missing = join(work, 'missing.csv')
+    pick = missing
+    assert.deepEqual(await manager.csvPreview(), { ok: false, error: 'unavailable' })
+    const tooBig = join(work, 'big.csv')
+    writeFileSync(tooBig, Buffer.alloc(MAX_CSV_BYTES + 10, 0x61))
+    pick = tooBig
+    assert.deepEqual(await manager.csvPreview(), { ok: false, error: 'too-large' })
+    pick = ''
+    assert.deepEqual(await manager.csvPreview(), { ok: false, error: 'invalid-input' })
+
+    // A CSV inside the vault directory can be imported but never deleted.
+    const inside = join(vaultDir, 'inside.csv')
+    writeFileSync(inside, 'name,url,username,password\nGamma,https://gamma.example.test,u,p\n')
+    pick = inside
+    const insidePreview = await manager.csvPreview()
+    assert.equal(insidePreview.picked, true)
+    assert.equal((await manager.csvApply(insidePreview.importId)).ok, true)
+    assert.deepEqual(await manager.csvDelete(insidePreview.importId, true), {
+      ok: false,
+      error: 'invalid-input'
+    })
+    assert.equal(existsSync(inside), true)
+  } finally {
+    removeDir(work)
+  }
+}))

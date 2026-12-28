@@ -19,6 +19,8 @@ export const pickImportPathOverride: TestSupport['pickImportPathOverride'] = () 
 
 export const pickExportPathOverride: TestSupport['pickExportPathOverride'] = () => null
 
+export const pickCsvPathOverride: TestSupport['pickCsvPathOverride'] = () => null
+
 export const registerTestControl: TestSupport['registerTestControl'] = () => {
   // Intentionally empty: production builds have no test control channel.
 }

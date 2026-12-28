@@ -10,18 +10,25 @@ import {
   Search,
   ShieldAlert,
   Trash2,
+  Upload,
   User,
   Wand2
 } from 'lucide-react'
 import type { VaultStatus } from '../../../shared/vaultAuth'
 import type {
   VaultCopyField,
+  VaultCsvFormat,
+  VaultCsvPreviewCounts,
   VaultEntryMetadata,
   VaultGenerateInput,
   VaultLockReason,
   VaultSaveInput
 } from '../../../shared/vault'
-import { messageForVaultAuthError, messageForVaultShellError } from '../vaultErrors'
+import {
+  messageForVaultAuthError,
+  messageForVaultCsvError,
+  messageForVaultShellError
+} from '../vaultErrors'
 import { Sheet, SheetHeader } from './Sheet'
 
 interface PasswordsSheetProps {
@@ -80,6 +87,12 @@ function lockReasonText(reason: VaultLockReason): string {
   }
 }
 
+function csvFormatLabel(format: VaultCsvFormat): string {
+  if (format === 'chrome-edge') return 'Chrome / Edge'
+  if (format === 'firefox') return 'Firefox'
+  return 'Bitwarden'
+}
+
 function messageForImportUrl(url: string): string | null {
   if (url.length === 0) return 'Enter a full https:// address, like https://example.com/login.'
   let parsed: URL
@@ -117,6 +130,21 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
   const [genOpen, setGenOpen] = useState(false)
   const [generator, setGenerator] = useState<GeneratorOptions>(DEFAULT_GENERATOR)
   const [confirmDelete, setConfirmDelete] = useState<VaultEntryMetadata | null>(null)
+  const [csvPreview, setCsvPreview] = useState<{
+    importId: string
+    fileName: string
+    format: VaultCsvFormat
+    counts: VaultCsvPreviewCounts
+  } | null>(null)
+  const [csvOverwrite, setCsvOverwrite] = useState(false)
+  const [csvResult, setCsvResult] = useState<{
+    importId: string
+    fileName: string
+    imported: number
+    updated: number
+    counts: VaultCsvPreviewCounts
+  } | null>(null)
+  const [csvConfirmDelete, setCsvConfirmDelete] = useState(false)
 
   const bump = useCallback(() => setTick((t) => t + 1), [])
 
@@ -126,6 +154,10 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
     setGenOpen(false)
     setConfirmDelete(null)
     setListError(null)
+    setCsvPreview(null)
+    setCsvOverwrite(false)
+    setCsvResult(null)
+    setCsvConfirmDelete(false)
   }, [])
 
   const note = useCallback(
@@ -140,6 +172,15 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
     (code: Parameters<typeof messageForVaultShellError>[0]): void => {
       if (code === 'locked') clearSensitive()
       note(messageForVaultShellError(code), 'error')
+      if (code === 'locked') bump()
+    },
+    [bump, clearSensitive, note]
+  )
+
+  const handleCsvError = useCallback(
+    (code: Parameters<typeof messageForVaultCsvError>[0]): void => {
+      if (code === 'locked') clearSensitive()
+      note(messageForVaultCsvError(code), 'error')
       if (code === 'locked') bump()
     },
     [bump, clearSensitive, note]
@@ -181,6 +222,10 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
               setForm(null)
               setGenOpen(false)
               setConfirmDelete(null)
+              setCsvPreview(null)
+              setCsvOverwrite(false)
+              setCsvResult(null)
+              setCsvConfirmDelete(false)
               return
             }
             setListBusy(true)
@@ -463,6 +508,117 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
       }
     } catch {
       note('The vault could not be exported. Nothing was written.', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCsvPreview = async (): Promise<void> => {
+    if (busy) return
+    setBusy(true)
+    setMessage(null)
+    setCsvConfirmDelete(false)
+    try {
+      const res = await window.lenore.vaultCsvPreview()
+      if (res.ok) {
+        if (!res.picked) {
+          note('CSV import cancelled.')
+        } else {
+          setCsvPreview({
+            importId: res.importId,
+            fileName: res.fileName,
+            format: res.format,
+            counts: res.counts
+          })
+          setCsvOverwrite(false)
+          setCsvResult(null)
+          note('CSV preview ready. Existing entries are kept unless you choose to replace conflicts.')
+        }
+      } else {
+        handleCsvError(res.error)
+      }
+    } catch {
+      note('The CSV file could not be read. Nothing was changed.', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCsvImport = async (): Promise<void> => {
+    if (!csvPreview || busy) return
+    const preview = csvPreview
+    setBusy(true)
+    try {
+      const res = await window.lenore.vaultCsvImport(preview.importId, {
+        overwriteConflicts: csvOverwrite
+      })
+      if (res.ok) {
+        setCsvPreview(null)
+        setCsvOverwrite(false)
+        setCsvConfirmDelete(false)
+        setCsvResult({
+          importId: preview.importId,
+          fileName: preview.fileName,
+          imported: res.imported,
+          updated: res.updated,
+          counts: res.counts
+        })
+        const parts = [
+          `Imported ${res.imported} new ${res.imported === 1 ? 'entry' : 'entries'}.`
+        ]
+        if (res.updated > 0) {
+          parts.push(`Updated ${res.updated} conflicting ${res.updated === 1 ? 'entry' : 'entries'}.`)
+        }
+        if (res.counts.conflictCount > 0 && res.updated === 0) {
+          parts.push('Existing conflicting entries were kept.')
+        }
+        note(parts.join(' '), 'ok', true)
+        bump()
+      } else {
+        if (res.error === 'locked' || res.error === 'invalid-input') {
+          setCsvPreview(null)
+          setCsvOverwrite(false)
+        }
+        handleCsvError(res.error)
+      }
+    } catch {
+      note('The CSV import failed. Nothing was changed.', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCsvCancel = async (): Promise<void> => {
+    if (!csvPreview || busy) return
+    const preview = csvPreview
+    setBusy(true)
+    try {
+      await window.lenore.vaultCsvCancel(preview.importId)
+    } catch {
+      // The manager also drops the preview when the vault locks.
+    } finally {
+      setCsvPreview(null)
+      setCsvOverwrite(false)
+      setBusy(false)
+      note('CSV import cancelled. Nothing was changed.')
+    }
+  }
+
+  const handleCsvDelete = async (): Promise<void> => {
+    if (!csvResult || busy) return
+    const target = csvResult
+    setBusy(true)
+    try {
+      const res = await window.lenore.vaultCsvDelete(target.importId, true)
+      if (res.ok) {
+        setCsvResult(null)
+        setCsvConfirmDelete(false)
+        note(res.deleted ? 'CSV file deleted.' : 'The CSV file was already gone.')
+      } else {
+        handleCsvError(res.error)
+      }
+    } catch {
+      note('The CSV file could not be deleted. Nothing was changed.', 'error')
     } finally {
       setBusy(false)
     }
@@ -787,6 +943,14 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
             <button
               type="button"
               className="lenore-btn lenore-btn--sm"
+              onClick={() => void handleCsvPreview()}
+              disabled={busy}
+            >
+              <Upload className="h-3 w-3" /> Import CSV…
+            </button>
+            <button
+              type="button"
+              className="lenore-btn lenore-btn--sm"
               onClick={() => void handleExport()}
               disabled={busy}
             >
@@ -809,6 +973,103 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
               <Lock className="h-3 w-3" /> Lock now
             </button>
           </div>
+
+          {csvPreview && (
+            <div className="pw-confirm pw-csv" data-pw-csv-preview>
+              <p className="pw-confirm-text">
+                CSV preview: {csvPreview.fileName} ({csvFormatLabel(csvPreview.format)})
+              </p>
+              <ul className="pw-csv-counts" aria-label="CSV import preview counts">
+                <li data-pw-csv-new>New: {csvPreview.counts.newCount}</li>
+                <li data-pw-csv-duplicate>Duplicate: {csvPreview.counts.duplicateCount}</li>
+                <li data-pw-csv-conflict>Conflicting: {csvPreview.counts.conflictCount}</li>
+                <li data-pw-csv-skipped>Skipped: {csvPreview.counts.skippedCount}</li>
+              </ul>
+              <label className="pw-csv-option">
+                <input
+                  type="checkbox"
+                  checked={csvOverwrite}
+                  onChange={(e) => setCsvOverwrite(e.target.checked)}
+                  disabled={busy}
+                />
+                Replace conflicting passwords with CSV values (off keeps existing entries)
+              </label>
+              <p className="pw-hint">
+                Passwords are never shown or copied here. Lenore reads the CSV once in the main
+                process and never copies it. Delete the original export file after importing.
+              </p>
+              <div className="pw-confirm-actions">
+                <button
+                  type="button"
+                  className="lenore-btn lenore-btn--sm pw-danger"
+                  onClick={() => void handleCsvImport()}
+                  disabled={busy}
+                >
+                  Import entries
+                </button>
+                <button
+                  type="button"
+                  className="lenore-btn lenore-btn--sm"
+                  onClick={() => void handleCsvCancel()}
+                  disabled={busy}
+                >
+                  Cancel CSV import
+                </button>
+              </div>
+            </div>
+          )}
+
+          {csvResult && (
+            <div className="pw-confirm pw-csv" data-pw-csv-cleanup>
+              <p className="pw-confirm-text">
+                Imported {csvResult.imported} new {csvResult.imported === 1 ? 'entry' : 'entries'}
+                {csvResult.updated > 0
+                  ? ` and updated ${csvResult.updated} conflicting ${csvResult.updated === 1 ? 'entry' : 'entries'}`
+                  : ''}
+                .
+              </p>
+              <p className="pw-hint">
+                The original CSV file "{csvResult.fileName}" still contains plaintext passwords.
+                Lenore did not copy or change it. Delete it from disk when you are done.
+              </p>
+              {!csvConfirmDelete ? (
+                <div className="pw-confirm-actions">
+                  <button
+                    type="button"
+                    className="lenore-btn lenore-btn--sm"
+                    onClick={() => setCsvConfirmDelete(true)}
+                    disabled={busy}
+                  >
+                    Delete CSV file…
+                  </button>
+                </div>
+              ) : (
+                <div role="alertdialog" aria-label="Delete CSV file">
+                  <p className="pw-confirm-text">
+                    Delete "{csvResult.fileName}" from disk? This cannot be undone.
+                  </p>
+                  <div className="pw-confirm-actions">
+                    <button
+                      type="button"
+                      className="lenore-btn lenore-btn--sm pw-danger"
+                      onClick={() => void handleCsvDelete()}
+                      disabled={busy}
+                    >
+                      Delete CSV file
+                    </button>
+                    <button
+                      type="button"
+                      className="lenore-btn lenore-btn--sm"
+                      onClick={() => setCsvConfirmDelete(false)}
+                      disabled={busy}
+                    >
+                      Keep file
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {confirmDelete && (
             <div className="pw-confirm" role="alertdialog" aria-label="Delete entry">

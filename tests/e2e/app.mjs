@@ -205,6 +205,23 @@ export const vaultCopy = (shell, id, field) =>
 export const vaultDelete = (shell, id) =>
   shellCall(shell, 'window.lenore.vaultDelete(' + JSON.stringify(id) + ')')
 export const vaultExport = (shell) => shellCall(shell, 'window.lenore.vaultExport()')
+export const vaultCsvPreview = (shell) => shellCall(shell, 'window.lenore.vaultCsvPreview()')
+export const vaultCsvImport = (shell, importId, options) =>
+  shellCall(
+    shell,
+    'window.lenore.vaultCsvImport(' +
+      JSON.stringify(importId) +
+      ',' +
+      JSON.stringify(options || {}) +
+      ')'
+  )
+export const vaultCsvCancel = (shell, importId) =>
+  shellCall(shell, 'window.lenore.vaultCsvCancel(' + JSON.stringify(importId) + ')')
+export const vaultCsvDelete = (shell, importId, confirm) =>
+  shellCall(
+    shell,
+    'window.lenore.vaultCsvDelete(' + JSON.stringify(importId) + ',' + JSON.stringify(confirm) + ')'
+  )
 export const vaultLockCall = (shell) => shellCall(shell, 'window.lenore.vaultLock()')
 export const vaultGetForEdit = (shell, id) =>
   shellCall(shell, 'window.lenore.vaultGetForEdit(' + JSON.stringify(id) + ')')

@@ -1057,11 +1057,169 @@ async function privilegedClipboard(ctx) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 8. CSV password import: strict format gate, preview counts only, locked
+//    rejection, atomic apply with encrypted backup, and confirm-only delete.
+// ---------------------------------------------------------------------------
+async function csvImport(ctx) {
+  const csvDir = join(A.PROFILE_ROOT, 'csv-import')
+  mkdirSync(csvDir, { recursive: true })
+  const csvPath = join(csvDir, 'fake-passwords.csv')
+  const needles = [
+    'FAKE-PASSWORD-OLD-1',
+    'FAKE-PASSWORD-NEW-2',
+    'FAKE-PASSWORD-NEW-CONFLICT-1',
+    'FAKE-PASSWORD-SKIP-3',
+    'FAKE-PASSWORD-BAD-4'
+  ]
+  const s = await H.startApp(ctx, 'csv-import', {
+    env: { LENORE_E2E_CSV_IMPORT_PATH: csvPath }
+  })
+  try {
+    await A.createVault(s.port, s.shell)
+    const saved = await A.vaultSave(s.shell, {
+      title: 'Alpha CSV',
+      url: 'https://localhost:8443/login',
+      username: 'alice@example.test',
+      password: 'FAKE-PASSWORD-OLD-1',
+      notes: 'existing csv test entry'
+    })
+    assert.equal(saved.ok, true, 'save result: ' + JSON.stringify(saved))
+
+    // Locked vault refuses CSV preview before any picker/read.
+    await A.lockVault(s.shell)
+    assert.deepEqual(await A.vaultCsvPreview(s.shell), { ok: false, error: 'locked' })
+    await A.unlockVault(s.port, s.shell)
+
+    // Unrecognized columns stop the whole file and change nothing.
+    writeFileSync(
+      csvPath,
+      [
+        'name,url,username,password,mystery',
+        'Bad,https://localhost:8443/,bad@example.test,FAKE-PASSWORD-BAD-4,extra'
+      ].join('\n')
+    )
+    assert.deepEqual(await A.vaultCsvPreview(s.shell), {
+      ok: false,
+      error: 'unrecognized-columns'
+    })
+    assert.deepEqual(
+      (await H.entries(s.shell)).map((e) => e.username),
+      ['alice@example.test']
+    )
+
+    const csvText = [
+      'name,url,username,password,note',
+      'Alpha CSV,https://localhost:8443/login,alice@example.test,FAKE-PASSWORD-OLD-1,dupe row',
+      'Alpha CSV,https://localhost:8443/login,alice@example.test,FAKE-PASSWORD-NEW-CONFLICT-1,conflict row',
+      'Bob CSV,https://localhost:8443/app,bob@example.test,FAKE-PASSWORD-NEW-2,"multi\nline note"',
+      'Insecure,http://localhost:8443/,skip@example.test,FAKE-PASSWORD-SKIP-3,skipped row'
+    ].join('\n')
+    writeFileSync(csvPath, csvText)
+    const primaryBefore = A.readVaultFile(s.prof.profile, 'vault.json')
+
+    const preview = await A.vaultCsvPreview(s.shell)
+    assert.equal(preview.ok, true, 'preview result: ' + JSON.stringify(preview))
+    assert.equal(preview.picked, true)
+    assert.equal(preview.fileName, 'fake-passwords.csv')
+    assert.equal(preview.format, 'chrome-edge')
+    assert.deepEqual(preview.counts, {
+      newCount: 1,
+      duplicateCount: 1,
+      conflictCount: 1,
+      skippedCount: 1
+    })
+    H.assertNoNeedles(JSON.stringify(preview), needles, 'csv preview result')
+    assert.deepEqual(
+      A.readVaultFile(s.prof.profile, 'vault.json'),
+      primaryBefore,
+      'preview must not write the vault'
+    )
+    assert.equal(readFileSync(csvPath, 'utf8'), csvText, 'preview must not touch the CSV')
+
+    // Lock during preview invalidates the import without writing.
+    await A.lockVault(s.shell)
+    assert.deepEqual(await A.vaultCsvImport(s.shell, preview.importId), {
+      ok: false,
+      error: 'locked'
+    })
+    assert.deepEqual(
+      A.readVaultFile(s.prof.profile, 'vault.json'),
+      primaryBefore,
+      'locked apply must not write the vault'
+    )
+    await A.unlockVault(s.port, s.shell)
+
+    // Apply again: default keeps existing conflicting entry, imports only new.
+    const preview2 = await A.vaultCsvPreview(s.shell)
+    assert.equal(preview2.picked, true, 'second preview: ' + JSON.stringify(preview2))
+    const applied = await A.vaultCsvImport(s.shell, preview2.importId)
+    assert.equal(applied.ok, true, 'apply result: ' + JSON.stringify(applied))
+    assert.equal(applied.imported, 1)
+    assert.equal(applied.updated, 0)
+    assert.equal(applied.backupCreated, true)
+    assert.deepEqual(applied.counts, preview2.counts)
+    H.assertNoNeedles(JSON.stringify(applied), needles, 'csv apply result')
+
+    // Primary changed; encrypted backup is the previous primary ciphertext.
+    assert.notDeepEqual(A.readVaultFile(s.prof.profile, 'vault.json'), primaryBefore)
+    assert.deepEqual(
+      A.readVaultFile(s.prof.profile, 'vault.bak.json'),
+      primaryBefore,
+      'backup should hold the previous encrypted vault'
+    )
+    H.assertNoNeedlesInDir(A.vaultDirForProfile(s.prof.profile), needles, 'csv vault files')
+    H.assertNoNeedles(await s.shell.eval('document.documentElement.outerHTML'), needles, 'csv shell DOM')
+    H.assertNoNeedles(s.app.getLog(), needles, 'csv app log')
+    assert.equal(readFileSync(csvPath, 'utf8'), csvText, 'import must not change the CSV')
+
+    const list = await H.entries(s.shell)
+    assert.deepEqual(
+      list.map((e) => e.username).sort(),
+      ['alice@example.test', 'bob@example.test']
+    )
+    const alice = list.find((e) => e.username === 'alice@example.test')
+    const bob = list.find((e) => e.username === 'bob@example.test')
+    H.clipboardClear()
+    assert.equal((await A.vaultCopy(s.shell, alice.id, 'password')).ok, true)
+    assert.equal(
+      (await H.clipboardRead()).text,
+      'FAKE-PASSWORD-OLD-1',
+      'existing conflicting password should be kept by default'
+    )
+    H.clipboardClear()
+    assert.equal((await A.vaultCopy(s.shell, bob.id, 'password')).ok, true)
+    assert.equal((await H.clipboardRead()).text, 'FAKE-PASSWORD-NEW-2')
+    H.clipboardClear()
+
+    // Deletion requires both the import token and explicit confirmation.
+    assert.deepEqual(await A.vaultCsvDelete(s.shell, preview2.importId, false), {
+      ok: false,
+      error: 'confirmation-required'
+    })
+    assert.equal(existsSync(csvPath), true)
+    assert.deepEqual(await A.vaultCsvDelete(s.shell, 'wrong-import-token', true), {
+      ok: false,
+      error: 'invalid-input'
+    })
+    assert.equal(existsSync(csvPath), true)
+    assert.deepEqual(await A.vaultCsvDelete(s.shell, preview2.importId, true), {
+      ok: true,
+      deleted: true,
+      fileName: 'fake-passwords.csv'
+    })
+    assert.equal(existsSync(csvPath), false)
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
 export const VAULT_SCENARIOS = [
   { name: 'locking-events', run: lockingEvents, watchdogMs: 240000 },
   { name: 'locking-inactivity', run: lockingInactivity, watchdogMs: 120000 },
   { name: 'crash-recovery', run: crashRecovery, watchdogMs: 300000 },
   { name: 'clipboard', run: clipboard, watchdogMs: 150000 },
   { name: 'privileged-clipboard', run: privilegedClipboard, watchdogMs: 240000 },
-  { name: 'export-import', run: exportImport, watchdogMs: 300000 }
+  { name: 'export-import', run: exportImport, watchdogMs: 300000 },
+  { name: 'csv-import', run: csvImport, watchdogMs: 240000 }
 ]

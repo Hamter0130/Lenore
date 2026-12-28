@@ -71,6 +71,65 @@ export type VaultExportResult =
   | { ok: true; exported: true; fileName: string }
   | { ok: false; error: VaultShellErrorCode }
 
+// --- CSV password import (phase 8) ---------------------------------------
+// Main picks and parses the file; parsed rows (including passwords) stay in
+// main only. The shell receives counts and an opaque import id, never a path
+// or any row content.
+
+export type VaultCsvFormat = 'chrome-edge' | 'firefox' | 'bitwarden'
+
+export type VaultCsvErrorCode =
+  | 'locked'
+  | 'invalid-input'
+  | 'io-error'
+  | 'unavailable'
+  | 'too-large'
+  | 'too-many-rows'
+  | 'field-too-long'
+  | 'too-many-columns'
+  | 'invalid-encoding'
+  | 'empty-file'
+  | 'malformed-csv'
+  | 'unrecognized-columns'
+  | 'missing-columns'
+  | 'confirmation-required'
+
+export interface VaultCsvPreviewCounts {
+  newCount: number
+  duplicateCount: number
+  conflictCount: number
+  skippedCount: number
+}
+
+export type VaultCsvPreviewResult =
+  | { ok: true; picked: false }
+  | {
+      ok: true
+      picked: true
+      importId: string
+      fileName: string
+      format: VaultCsvFormat
+      counts: VaultCsvPreviewCounts
+    }
+  | { ok: false; error: VaultCsvErrorCode }
+
+export type VaultCsvApplyResult =
+  | {
+      ok: true
+      imported: number
+      updated: number
+      counts: VaultCsvPreviewCounts
+      backupCreated: boolean
+    }
+  | { ok: false; error: VaultCsvErrorCode }
+
+export type VaultCsvCancelResult = { ok: true } | { ok: false; error: VaultCsvErrorCode }
+
+export type VaultCsvDeleteResult =
+  | { ok: true; deleted: true; fileName: string }
+  | { ok: true; deleted: false }
+  | { ok: false; error: VaultCsvErrorCode }
+
 export type VaultLockReason =
   | 'manual'
   | 'inactivity'

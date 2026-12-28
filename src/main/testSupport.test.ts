@@ -17,7 +17,8 @@ export const TEST_BUILD_MARKERS = [
   'LENORE_E2E_IMPORT_PATH',
   'LENORE_E2E_EXPORT_PATH',
   'LENORE_E2E_VAULT_FAULT',
-  'LENORE_E2E_POWER_CONTROL'
+  'LENORE_E2E_POWER_CONTROL',
+  'LENORE_E2E_CSV_IMPORT_PATH'
 ] as const
 
 export const isTestBuild: TestSupport['isTestBuild'] = true
@@ -81,6 +82,11 @@ export const pickExportPathOverride: TestSupport['pickExportPathOverride'] = (
     // Not an existing directory: treat the value as the target file path.
   }
   return value
+}
+
+export const pickCsvPathOverride: TestSupport['pickCsvPathOverride'] = () => {
+  const value = process.env[TEST_BUILD_MARKERS[8]]
+  return value && value.trim().length > 0 ? value : null
 }
 
 // --- Power-event control channel (appended JSON lines in a control file) ----

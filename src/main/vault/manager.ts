@@ -23,6 +23,7 @@ import {
 import { createDefaultArgon2idSpec } from './kdf.ts'
 import { openEnvelopeWithKey } from './crypto.ts'
 import {
+  MAX_ENTRIES,
   MAX_ENVELOPE_BYTES,
   MAX_ID_CHARS,
   MAX_NOTES_CHARS,
@@ -36,6 +37,13 @@ import {
   type VaultPayload
 } from './limits.ts'
 import { GeneratorInputError, generatePassword } from './generator.ts'
+import {
+  classifyCsvRows,
+  countCsvDecisions,
+  MAX_CSV_BYTES,
+  parsePasswordCsv,
+  type CsvImportRow
+} from './csvImport.ts'
 import { writeProtectedClipboard, type VaultClipboardPort } from './clipboard.ts'
 import {
   VAULT_DEFAULT_AUTO_LOCK_MS,
@@ -58,6 +66,11 @@ import type {
   VaultGetForEditResult,
   VaultListResult,
   VaultLockReason,
+  VaultCsvApplyResult,
+  VaultCsvCancelResult,
+  VaultCsvDeleteResult,
+  VaultCsvFormat,
+  VaultCsvPreviewResult,
   VaultLockedEvent,
   VaultSaveResult
 } from '../../shared/vault.ts'
@@ -92,6 +105,8 @@ export interface VaultManagerOptions {
   pickImportPath?: () => Promise<string | null>
   /** Save dialog for encrypted export; receives the suggested file name. */
   pickExportPath?: (suggestedName: string) => Promise<string | null>
+  /** Open dialog for plaintext password CSV import (main reads it once). */
+  pickCsvPath?: () => Promise<string | null>
 }
 
 interface UnlockedState {
@@ -107,6 +122,21 @@ interface PendingClipboard {
 interface PendingImport {
   fileName: string
   bytes: Buffer
+}
+
+interface PendingCsvImport {
+  id: string
+  path: string
+  fileName: string
+  format: VaultCsvFormat
+  rows: CsvImportRow[]
+  skippedCount: number
+}
+
+interface CsvCleanup {
+  id: string
+  path: string
+  fileName: string
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -387,6 +417,7 @@ export class VaultManager {
   private readonly closeAuthWindow?: () => void
   private readonly pickImportPath?: () => Promise<string | null>
   private readonly pickExportPath?: (suggestedName: string) => Promise<string | null>
+  private readonly pickCsvPath?: () => Promise<string | null>
 
   private unlocked: UnlockedState | null = null
   private lockGeneration = 0
@@ -401,6 +432,8 @@ export class VaultManager {
   private clipboardWarning = false
   private activeAuthAbort: AbortController | null = null
   private pendingImport: PendingImport | null = null
+  private pendingCsv: PendingCsvImport | null = null
+  private csvCleanup: CsvCleanup | null = null
   private failedAuthAttempts = 0
   private throttleUntil = 0
   private entriesRevision = 0
@@ -426,6 +459,7 @@ export class VaultManager {
     this.closeAuthWindow = options.closeAuthWindow
     this.pickImportPath = options.pickImportPath
     this.pickExportPath = options.pickExportPath
+    this.pickCsvPath = options.pickCsvPath
   }
 
   // --- lifecycle -----------------------------------------------------------
@@ -482,10 +516,23 @@ export class VaultManager {
     controller?.abort()
   }
 
+  private clearPendingCsv(): void {
+    if (this.pendingCsv) {
+      this.pendingCsv.rows.length = 0
+      this.pendingCsv = null
+    }
+  }
+
+  private clearCsvState(): void {
+    this.clearPendingCsv()
+    this.csvCleanup = null
+  }
+
   /** Cancel the in-flight auth operation and any picked import file. */
   cancelAuth(): void {
     this.cancelActiveAuth()
     this.pendingImport = null
+    this.clearPendingCsv()
   }
 
   /**
@@ -499,6 +546,7 @@ export class VaultManager {
     this.clearUnlocked()
     this.cancelActiveAuth()
     this.pendingImport = null
+    this.clearCsvState()
     this.clipboardWarning = false
     this.emitLocked(reason)
     try {
@@ -1192,6 +1240,273 @@ export class VaultManager {
       if (generation === this.lockGeneration && this.unlocked === state) this.touchActivity()
       return { ok: true, exported: true, fileName: basename(target) }
     })
+  }
+
+
+  // --- plaintext CSV password import (phase 8) -----------------------------
+
+  /**
+   * Pick and parse a password-manager CSV export in main. The chosen file is
+   * read once, bounded, and never copied or logged. Parsed rows (including
+   * passwords) stay in main memory keyed by an opaque importId; the shell only
+   * receives the format label, file name and classification counts.
+   */
+  csvPreview(): Promise<VaultCsvPreviewResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultCsvPreviewResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      if (!this.pickCsvPath) return { ok: false, error: 'unavailable' }
+      this.touchActivity()
+      let chosen: string | null
+      try {
+        chosen = await this.pickCsvPath()
+      } catch {
+        return { ok: false, error: 'unavailable' }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+      if (chosen === null) return { ok: true, picked: false }
+      if (typeof chosen !== 'string' || chosen.trim().length === 0) {
+        return { ok: false, error: 'invalid-input' }
+      }
+      let read: Awaited<ReturnType<VaultFs['readFileBounded']>>
+      try {
+        read = await this.fs.readFileBounded(chosen, MAX_CSV_BYTES)
+      } catch {
+        return { ok: false, error: 'io-error' }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+      if (read.tooLarge) return { ok: false, error: 'too-large' }
+      if (!read.exists || !read.bytes) return { ok: false, error: 'unavailable' }
+      const parsed = parsePasswordCsv(read.bytes)
+      if (!parsed.ok) return { ok: false, error: parsed.error }
+      const decisions = classifyCsvRows(state.payload.entries, parsed.rows, MAX_ENTRIES)
+      const counts = countCsvDecisions(decisions, parsed.skippedCount)
+      const importId = this.makeId()
+      if (
+        typeof importId !== 'string' ||
+        importId.length === 0 ||
+        countChars(importId) > MAX_ID_CHARS
+      ) {
+        return { ok: false, error: 'invalid-input' }
+      }
+      const fileName = basename(chosen)
+      this.clearPendingCsv()
+      this.pendingCsv = {
+        id: importId,
+        path: chosen,
+        fileName,
+        format: parsed.format,
+        rows: parsed.rows,
+        skippedCount: parsed.skippedCount
+      }
+      this.touchActivity()
+      return {
+        ok: true,
+        picked: true,
+        importId,
+        fileName,
+        format: parsed.format,
+        counts
+      }
+    })
+  }
+
+  /**
+   * Apply the pending CSV preview in one atomic saveVault call. Existing
+   * entries are kept by default; conflicts are only overwritten when the
+   * caller explicitly opts in. saveVault promotes the previous authenticated
+   * primary ciphertext to the encrypted backup. A lock invalidates the
+   * preview and returns locked without touching the vault.
+   */
+  csvApply(
+    importIdInput: unknown,
+    options: { overwriteConflicts?: unknown } = {}
+  ): Promise<VaultCsvApplyResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultCsvApplyResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      const pending = this.pendingCsv
+      if (
+        !pending ||
+        typeof importIdInput !== 'string' ||
+        importIdInput.length === 0 ||
+        importIdInput !== pending.id
+      ) {
+        return { ok: false, error: 'invalid-input' }
+      }
+      const overwrite = isRecord(options) && options.overwriteConflicts === true
+      const decisions = classifyCsvRows(state.payload.entries, pending.rows, MAX_ENTRIES)
+      const counts = countCsvDecisions(decisions, pending.skippedCount)
+      const nowIso = this.nowIso()
+      const nextEntries = state.payload.entries.slice()
+      const indexById = new Map<string, number>()
+      nextEntries.forEach((entry, index) => indexById.set(entry.id, index))
+      const usedIds = new Set(nextEntries.map((entry) => entry.id))
+      const batchIndexByKey = new Map<string, number>()
+      const updatedExistingIds = new Set<string>()
+      let imported = 0
+
+      const allocateId = (): string | null => {
+        for (let attempt = 0; attempt < 16; attempt++) {
+          const candidate = this.makeId()
+          if (
+            typeof candidate !== 'string' ||
+            candidate.length === 0 ||
+            countChars(candidate) > MAX_ID_CHARS
+          ) {
+            return null
+          }
+          if (!usedIds.has(candidate)) {
+            usedIds.add(candidate)
+            return candidate
+          }
+        }
+        return null
+      }
+      const keyFor = (origin: string, username: string): string =>
+        JSON.stringify([origin, username])
+
+      for (const decision of decisions) {
+        if (decision.kind === 'new') {
+          const id = allocateId()
+          if (id === null) return { ok: false, error: 'invalid-input' }
+          const created: VaultEntry = {
+            id,
+            title: decision.row.title,
+            url: decision.row.url,
+            origin: decision.row.origin,
+            username: decision.row.username,
+            password: decision.row.password,
+            notes: decision.row.notes,
+            createdAt: nowIso,
+            updatedAt: nowIso
+          }
+          nextEntries.push(created)
+          const index = nextEntries.length - 1
+          indexById.set(id, index)
+          batchIndexByKey.set(keyFor(created.origin, created.username), index)
+          imported++
+        } else if (decision.kind === 'conflict' && overwrite) {
+          let targetIndex: number | undefined
+          if (decision.existingEntryId) {
+            targetIndex = indexById.get(decision.existingEntryId)
+            if (targetIndex === undefined) continue
+          } else {
+            targetIndex = batchIndexByKey.get(
+              keyFor(decision.row.origin, decision.row.username)
+            )
+            if (targetIndex === undefined) continue
+          }
+          const current = nextEntries[targetIndex]
+          if (!current || current.password === decision.row.password) continue
+          nextEntries[targetIndex] = {
+            ...current,
+            password: decision.row.password,
+            updatedAt: nowIso
+          }
+          if (decision.existingEntryId) updatedExistingIds.add(decision.existingEntryId)
+        }
+      }
+      const updated = updatedExistingIds.size
+      const cleanup: CsvCleanup = {
+        id: pending.id,
+        path: pending.path,
+        fileName: pending.fileName
+      }
+      if (imported === 0 && updated === 0) {
+        this.clearPendingCsv()
+        this.csvCleanup = cleanup
+        this.touchActivity()
+        return { ok: true, imported: 0, updated: 0, counts, backupCreated: false }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+      this.touchActivity()
+      let saved: { backupPromoted: boolean }
+      try {
+        saved = await saveVault({
+          dir: this.dir,
+          key: state.key,
+          kdf: state.kdf,
+          payload: { entries: nextEntries },
+          fs: this.fs,
+          now: this.nowDate()
+        })
+      } catch (error) {
+        if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+        if (
+          isVaultError(error) &&
+          (error.code === 'payload-invalid' || error.code === 'envelope-too-large')
+        ) {
+          return { ok: false, error: 'invalid-input' }
+        }
+        return { ok: false, error: 'io-error' }
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
+      state.payload = { entries: nextEntries }
+      this.entriesRevision += 1
+      this.touchActivity()
+      this.clearPendingCsv()
+      this.csvCleanup = cleanup
+      this.emitChanged()
+      return {
+        ok: true,
+        imported,
+        updated,
+        counts,
+        backupCreated: saved.backupPromoted
+      }
+    })
+  }
+
+  /** Discard a pending preview without changing the vault. Lock also clears it. */
+  csvCancel(importIdInput?: unknown): Promise<VaultCsvCancelResult> {
+    const pending = this.pendingCsv
+    if (
+      pending &&
+      (importIdInput === undefined || importIdInput === null || importIdInput === pending.id)
+    ) {
+      this.clearPendingCsv()
+    }
+    return Promise.resolve({ ok: true })
+  }
+
+  /**
+   * Delete the exact CSV file picked for the most recent preview/import, and
+   * only after explicit confirmation. The shell never supplies a path; the
+   * operation is refused when no token matches or when the target is inside
+   * the vault directory.
+   */
+  async csvDelete(importIdInput: unknown, confirmInput: unknown): Promise<VaultCsvDeleteResult> {
+    const cleanup = this.csvCleanup
+    if (
+      !cleanup ||
+      typeof importIdInput !== 'string' ||
+      importIdInput.length === 0 ||
+      importIdInput !== cleanup.id
+    ) {
+      return { ok: false, error: 'invalid-input' }
+    }
+    if (confirmInput !== true) return { ok: false, error: 'confirmation-required' }
+    if (await pathInsideDirResolved(cleanup.path, this.dir)) {
+      return { ok: false, error: 'invalid-input' }
+    }
+    try {
+      await this.fs.unlink(cleanup.path)
+    } catch {
+      return { ok: false, error: 'io-error' }
+    }
+    if (this.csvCleanup === cleanup) this.csvCleanup = null
+    return { ok: true, deleted: true, fileName: cleanup.fileName }
   }
 
   // --- auth operations -----------------------------------------------------

@@ -88,6 +88,13 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
   assert.ok(src.includes('data-pw-never-list'))
   assert.ok(src.includes('Export encrypted vault'))
   assert.ok(src.includes('Export cancelled.'))
+  // CSV import previews counts only, keeps existing entries by default and
+  // asks for explicit confirmation before deleting the original CSV.
+  assert.ok(src.includes('Import CSV'))
+  assert.ok(src.includes('Replace conflicting passwords with CSV values (off keeps existing entries)'))
+  assert.ok(src.includes('Delete CSV file'))
+  assert.ok(src.includes('still contains plaintext'))
+  assert.ok(src.includes('Delete &quot;') || src.includes('from disk? This cannot be undone.'))
   assert.ok(src.includes('still needs this vault'))
   assert.doesNotMatch(src, /window\.vaultAuth/)
   // Password field is masked and never autofilled by the browser.
@@ -105,6 +112,10 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
     'vaultGenerate',
     'vaultCopy',
     'vaultExport',
+    'vaultCsvPreview',
+    'vaultCsvImport',
+    'vaultCsvCancel',
+    'vaultCsvDelete',
     'vaultRemoveNeverOrigin',
     'vaultLock',
     'onVaultChanged',
