@@ -172,6 +172,7 @@ import {
   EDGE_KEEP_OPEN_SLACK_PX as EDGE_TOOLBAR_KEEP_OPEN_SLACK_PX,
   EDGE_REVEAL_PX as EDGE_TOOLBAR_REVEAL_PX,
   edgeHidesToolbar,
+  edgeNeedsReactiveShell,
   edgeSidebarAutoHide,
   edgeSidebarFloating,
   edgeToolbarChromeHeight,
@@ -560,6 +561,11 @@ export class BrowserEngine {
   /** Top-edge hover: reveals the hidden top chrome in Edge-to-Edge hide-toolbar / hide-both. */
   private toolbarEdgeHovered = false
   private toolbarEdgeLeaveTimestamp = 0
+  /**
+   * True while the shell webContents has background throttling disabled
+   * because an Edge-to-Edge mode leaves it fully covered by a page view.
+   */
+  private shellReactive = false
   private htmlFullscreenTabId: string | null = null
   private peekHtmlFullscreen = false
   private sidebarOverlayView: WebContentsView | null = null
@@ -1141,6 +1147,8 @@ export class BrowserEngine {
     mainWin.on('leave-full-screen', this.handleWindowLeaveFullScreen)
     // Un-minimizing puts the sidebar back on screen: resume memory sampling.
     mainWin.on('restore', this.handleWindowRestore)
+    // A minimized window never needs the reactive shell; drop it right away.
+    mainWin.on('minimize', this.handleWindowMinimize)
     // A shell reload / crash recovery drops every DOM menu: release the page
     // and dismiss any open tab / tab-group menu overlay.
     mainWin.webContents.on('did-finish-load', () => {
@@ -1241,6 +1249,7 @@ export class BrowserEngine {
       this.mainWin.removeListener('resize', this.handleWindowResize)
       this.mainWin.removeListener('leave-full-screen', this.handleWindowLeaveFullScreen)
       this.mainWin.removeListener('restore', this.handleWindowRestore)
+      this.mainWin.removeListener('minimize', this.handleWindowMinimize)
     }
     if (this.maintenanceTimer) {
       clearInterval(this.maintenanceTimer)
@@ -1272,6 +1281,7 @@ export class BrowserEngine {
     this.extensionPopupBroadcastTimer = null
     shieldManager.setLivePolling(false)
     this.stopEdgeWatcher()
+    this.restoreShellBackgroundThrottling()
     this.endSplitDrag()
     this.cancelTabDrag()
     for (const entry of this.views.values()) {
@@ -4627,9 +4637,15 @@ export class BrowserEngine {
 
   /** Restoring from minimized brings the sidebar (and its memory monitor) back. */
   private handleWindowRestore = (): void => {
+    this.syncShellBackgroundThrottling()
     this.syncFloatingSidebar()
     this.syncMemorySampler()
     this.notifyAutofillLayout()
+  }
+
+  /** Minimizing does not need the shell to react; let Chromium throttle it. */
+  private handleWindowMinimize = (): void => {
+    this.syncShellBackgroundThrottling()
   }
 
   private handleWindowLeaveFullScreen = (): void => {
@@ -5919,6 +5935,8 @@ export class BrowserEngine {
   private syncEdgeWatcher(): void {
     this.stopEdgeWatcher()
     const settings = storeManager.get().settings
+    // Keep the shell rendering only while a mode can leave it fully covered.
+    this.syncShellBackgroundThrottling()
     // Left edge: the sidebar layout auto-hides on its own setting or when
     // Edge-to-Edge hides the sidebar. Horizontal layouts have no sidebar.
     const watchSidebar = edgeSidebarAutoHide(settings)
@@ -5927,6 +5945,44 @@ export class BrowserEngine {
     if (!watchSidebar && !watchToolbar) return
     this.edgeWatcherTimer = setInterval(() => this.pollCursorEdge(), 120)
     this.edgeWatcherTimer.unref?.()
+  }
+
+  /**
+   * Chromium marks the shell document hidden and throttles its frames/timers
+   * once an Edge-to-Edge page view covers the whole shell, which deadlocks the
+   * hover reveal (the CSS width transition and ResizeObserver never run, so
+   * setContentBounds is never called and the page view stays full-window).
+   * Disable background throttling for the shell only while a mode needs the
+   * hidden shell to react; restore the default otherwise. A minimized window
+   * never needs it (the edge watcher skips while minimized), so the shell is
+   * still frozen and its timers stay throttled there, just like before.
+   */
+  private syncShellBackgroundThrottling(): void {
+    const needsReactiveShell =
+      edgeNeedsReactiveShell(storeManager.get().settings) &&
+      Boolean(this.mainWin && !this.mainWin.isDestroyed() && !this.mainWin.isMinimized())
+    if (!needsReactiveShell) {
+      this.restoreShellBackgroundThrottling()
+      return
+    }
+    if (this.shellReactive) return
+    try {
+      this.mainWin!.webContents.setBackgroundThrottling(false)
+      this.shellReactive = true
+    } catch {
+      // Window is shutting down; throttling stays enabled.
+    }
+  }
+
+  private restoreShellBackgroundThrottling(): void {
+    if (!this.shellReactive) return
+    this.shellReactive = false
+    if (!this.mainWin || this.mainWin.isDestroyed()) return
+    try {
+      this.mainWin.webContents.setBackgroundThrottling(true)
+    } catch {
+      // Window is shutting down; throttling goes away with it.
+    }
   }
 
   private stopEdgeWatcher(): void {

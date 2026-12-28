@@ -86,6 +86,37 @@ export function edgeSidebarAutoHide(
 }
 
 /**
+ * Whether the shell must stay reactive even when a page view covers all of it.
+ *
+ * Chromium marks a renderer document hidden and throttles its frames/timers
+ * once an Edge-to-Edge page view covers the entire shell. When hiding the
+ * toolbar leaves no visible shell chrome, the hover reveal (CSS width
+ * transition -> ResizeObserver -> setContentBounds) would never run, so the
+ * page view would stay full-window and the sidebar reveal would deadlock.
+ * This is true only for those modes: hide-toolbar with an auto-hidden docked
+ * sidebar, a floating sidebar, or a horizontal (sidebar-less) tab layout, and
+ * hide-both. Off, hide-sidebar, and hide-toolbar with a permanently visible
+ * docked sidebar keep some shell chrome on screen and need no exception.
+ */
+export function edgeNeedsReactiveShell(
+  settings:
+    | {
+        sidebarAutoHide?: boolean
+        sidebarMode?: 'docked' | 'floating'
+        edgeToEdge?: unknown
+        tabLayout?: EdgeTabLayout
+      }
+    | null
+    | undefined
+): boolean {
+  if (!settings) return false
+  if (!edgeHidesToolbar(settings.edgeToEdge)) return false
+  const verticalSidebar = (settings.tabLayout ?? 'sidebar') === 'sidebar'
+  if (!verticalSidebar) return true
+  return edgeSidebarFloating(settings) || edgeSidebarAutoHide(settings)
+}
+
+/**
  * Whether the sidebar should use the floating overlay presentation: either the
  * user's Floating sidebar mode or an Edge-to-Edge mode that hides the sidebar.
  */
