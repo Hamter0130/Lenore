@@ -227,9 +227,11 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'lenore:media-tool-choose': SHELL,
   'lenore:media-tool-clear-custom': SHELL,
   'lenore:copy-text': SHELL_POPUP, // clipboard write: shell + Downloads popover copy link
-  // Case Files cross-window card paste: main reads the clipboard and returns
-  // only a strictly validated Case Card payload (never raw clipboard text).
+  // Case Files cross-window card copy/paste: main keeps an in-memory buffer,
+  // stores only strictly validated Case Card payloads, and returns only that
+  // buffer (never raw system clipboard text).
   'lenore:read-case-card': SHELL,
+  'lenore:write-case-card': SHELL,
 
   // Homepage wallpapers (shell Settings / Home only)
   'lenore:pick-home-wallpaper': SHELL,

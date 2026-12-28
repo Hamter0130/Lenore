@@ -31,7 +31,7 @@ import { createVaultAuthController, type VaultAuthController } from './vaultAuth
 import { createVaultOverlayWindow, type VaultOverlayWindow } from './vaultOverlayWindow'
 import { createAutofillController, type AutofillController } from './autofillController'
 import { canonicalHttpsOrigin } from '../shared/vaultAutofill'
-import { parseStrictCaseCardClipboard } from '../shared/caseFiles'
+import { createCaseCardBuffer } from './caseCardBuffer'
 import { createVaultManager, type VaultManager } from './vault/manager'
 import { nodeVaultFs } from './vault/store'
 import { createElectronVaultClipboard } from './vault/electronClipboard'
@@ -1364,23 +1364,16 @@ function registerIpc(eng: BrowserEngine): void {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
     return vaultManager.exportVault()
   })
-  // Case Files cross-window card paste (fix 1): privileged windows cannot read
-  // the clipboard directly, so main reads it and returns ONLY a strictly
-  // validated Case Card payload. Refuses anything while the clipboard holds a
-  // secret copied from the vault, however formatted; bare URL paste is
-  // intentionally no longer accepted.
-  handle('lenore:read-case-card', async () => {
-    if (!vaultManager) return null
-    let raw: unknown
-    try {
-      // Electron 45's main-process clipboard API is async.
-      raw = await clipboard.readText()
-    } catch {
-      return null
-    }
-    if (typeof raw !== 'string' || raw.length === 0) return null
-    if (vaultManager.isCopiedSecret(raw)) return null
-    return parseStrictCaseCardClipboard(raw)
+  // Case Files cross-window copy/paste (fix 1): cards travel through a main
+  // process in-memory buffer, never the system clipboard. Copy validates and
+  // stores only a strict Case Card payload; paste reads only that buffer. No
+  // path returns OS clipboard contents to any shell window.
+  const caseCardBuffer = createCaseCardBuffer()
+  handle('lenore:read-case-card', () => {
+    return caseCardBuffer.read()
+  })
+  handle('lenore:write-case-card', (_e, raw: unknown) => {
+    return caseCardBuffer.write(raw)
   })
   // Phase 6 autofill: one-way page and overlay channels (ipcMain.on, no
   // reply). Page senders are re-bound to the live tab by WebContents in main

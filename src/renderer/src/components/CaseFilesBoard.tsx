@@ -1148,7 +1148,6 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
   const panRef = useRef<PanState | null>(null)
   const pinDragRef = useRef<PinDragState | null>(null)
   const cardDragRef = useRef<CardDragState | null>(null)
-  const memoryClipboardRef = useRef<string | null>(null)
   const capturingRef = useRef<Set<string>>(new Set())
   const autoPlanRef = useRef<Map<string, { interval: number; next: number }>>(new Map())
   const rafRef = useRef<number | null>(null)
@@ -2172,25 +2171,22 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     const card = folderRef.current.cards.find((c) => c.id === id)
     if (!card) return
     const payload = buildClipboardPayload(card)
-    memoryClipboardRef.current = payload
     try {
-      void navigator.clipboard?.writeText(payload).catch(() => {})
+      void window.lenore.writeCaseCardBuffer(payload).catch(() => {})
     } catch {
-      // Memory clipboard still works inside this board.
+      // Main card buffer unavailable.
     }
     onNoticeRef.current('Card copied. Press Ctrl+V on the board to paste it.')
   }, [])
 
   const pasteClipboard = useCallback(async (): Promise<void> => {
-    let raw = memoryClipboardRef.current
-    if (!raw) {
-      try {
-        // Replace navigator.clipboard.readText() (blocked in privileged windows)
-        // with a main-mediated channel that only returns validated card payloads.
-        raw = (await window.lenore.readCaseCardClipboard()) || null
-      } catch {
-        raw = null
-      }
+    let raw: string | null = null
+    try {
+      // Cards come only from main's validated in-memory card buffer, never the
+      // system clipboard.
+      raw = (await window.lenore.readCaseCardBuffer()) || null
+    } catch {
+      raw = null
     }
     if (!raw) return
     const parsed = parseCaseCardClipboard(raw)

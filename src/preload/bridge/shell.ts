@@ -146,10 +146,16 @@ export const shellBridge = {
     ipcRenderer.invoke('lenore:open-mini', { url, spaceId }),
 
   /**
-   * Case Files cross-window paste: main reads the clipboard and returns only a
-   * strictly validated Case Card payload, or null (no raw clipboard access).
+   * Case Files cross-window copy: main validates the card and stores it in its
+   * in-memory card buffer (rejected payloads leave the buffer unchanged).
    */
-  readCaseCardClipboard: (): Promise<string | null> =>
+  writeCaseCardBuffer: (raw: string): Promise<boolean> =>
+    ipcRenderer.invoke('lenore:write-case-card', raw),
+  /**
+   * Case Files cross-window paste: returns only main's buffered, validated
+   * Case Card payload, or null when the buffer is empty.
+   */
+  readCaseCardBuffer: (): Promise<string | null> =>
     ipcRenderer.invoke('lenore:read-case-card'),
 
   // Peek & Lenore Mini

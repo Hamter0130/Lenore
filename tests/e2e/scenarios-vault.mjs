@@ -904,10 +904,10 @@ async function privilegedClipboard(ctx) {
     await assertClipboardReadBlocked(s.shell, 'shell')
     const shellRead = await evaluateOn(
       s.shell,
-      'window.lenore.readCaseCardClipboard().then((v) => v === null ? null : String(v).slice(0, 120))',
+      'window.lenore.readCaseCardBuffer().then((v) => v === null ? null : String(v).slice(0, 120))',
       true
     )
-    assert.equal(shellRead, null, 'card channel must refuse while clipboard holds a vault secret')
+    assert.equal(shellRead, null, 'card buffer must not contain the copied vault secret')
 
     // A vault secret reformatted inside a valid card payload is still refused.
     H.clipboardWriteText(
@@ -926,10 +926,10 @@ async function privilegedClipboard(ctx) {
     )
     const formattedRead = await evaluateOn(
       s.shell,
-      'window.lenore.readCaseCardClipboard().then((v) => v === null ? null : String(v).slice(0, 120))',
+      'window.lenore.readCaseCardBuffer().then((v) => v === null ? null : String(v).slice(0, 120))',
       true
     )
-    assert.equal(formattedRead, null, 'card channel must refuse a formatted copy of the vault secret')
+    assert.equal(formattedRead, null, 'card buffer must stay empty when only the system clipboard changes')
 
     // Even a vault secret that is itself a syntactically exact card payload is refused.
     H.clipboardClear()
@@ -938,22 +938,39 @@ async function privilegedClipboard(ctx) {
     assert.equal((await H.clipboardRead()).text, formattedSecret)
     const cardShapeRead = await evaluateOn(
       s.shell,
-      'window.lenore.readCaseCardClipboard().then((v) => v === null ? null : String(v).slice(0, 120))',
+      'window.lenore.readCaseCardBuffer().then((v) => v === null ? null : String(v).slice(0, 120))',
       true
     )
-    assert.equal(cardShapeRead, null, 'card channel must refuse a vault secret formatted as a card')
+    assert.equal(cardShapeRead, null, 'card buffer must stay empty even for a card-shaped vault secret')
 
-    // Outside the vault, a valid card payload still cross-window pastes.
+    // The card buffer ignores the system clipboard entirely: writing a valid
+    // payload to the OS clipboard is not readable, and the reverse is true too.
     H.clipboardClear()
-    const emptyRead = await evaluateOn(s.shell, 'window.lenore.readCaseCardClipboard()', true)
+    const emptyRead = await evaluateOn(s.shell, 'window.lenore.readCaseCardBuffer()', true)
     assert.equal(emptyRead, null)
     const validPayload = JSON.stringify({ lenoreCaseCard: VALID_CASE_CARD })
     H.clipboardWriteText(validPayload)
-    const validRead = await evaluateOn(s.shell, 'window.lenore.readCaseCardClipboard()', true)
+    const clipboardOnlyRead = await evaluateOn(
+      s.shell,
+      'window.lenore.readCaseCardBuffer()',
+      true
+    )
+    assert.equal(clipboardOnlyRead, null, 'system clipboard contents must never reach the shell')
+
+    // Copy through the main-process in-memory card buffer cross-window pastes.
+    const wrote = await evaluateOn(
+      s.shell,
+      'window.lenore.writeCaseCardBuffer(' + JSON.stringify(validPayload) + ')',
+      true
+    )
+    assert.equal(wrote, true, 'valid card payload must be accepted into the card buffer')
+    H.clipboardClear()
+    const validRead = await evaluateOn(s.shell, 'window.lenore.readCaseCardBuffer()', true)
     assert.equal(validRead, validPayload, 'valid card payload should be returned canonically')
     assert.deepEqual(JSON.parse(validRead), { lenoreCaseCard: VALID_CASE_CARD })
 
-    // Bad payloads (including bare URLs, intentionally no longer supported) are refused.
+    // Bad payloads (including bare URLs, intentionally no longer supported) are
+    // rejected and leave the buffered card unchanged.
     for (const raw of [
       'https://example.com/',
       'just text',
@@ -962,9 +979,14 @@ async function privilegedClipboard(ctx) {
       JSON.stringify({ lenoreCaseCard: { ...VALID_CASE_CARD, id: '' } }),
       JSON.stringify({ lenoreCaseCard: { ...VALID_CASE_CARD, x: 999999 } })
     ]) {
-      H.clipboardWriteText(raw)
-      const out = await evaluateOn(s.shell, 'window.lenore.readCaseCardClipboard()', true)
-      assert.equal(out, null, 'invalid card payload must be refused: ' + raw.slice(0, 80))
+      const rejected = await evaluateOn(
+        s.shell,
+        'window.lenore.writeCaseCardBuffer(' + JSON.stringify(raw) + ')',
+        true
+      )
+      assert.equal(rejected, false, 'invalid card payload must be refused: ' + raw.slice(0, 80))
+      const kept = await evaluateOn(s.shell, 'window.lenore.readCaseCardBuffer()', true)
+      assert.equal(kept, validPayload, 'rejected write must leave the buffered card unchanged')
     }
 
     // Auth window: deny-all permissions, no clipboard read.
