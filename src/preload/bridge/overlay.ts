@@ -220,7 +220,7 @@ export const overlayBridge = {
     ipcRenderer.invoke('lenore:switch-space', spaceId),
   tabAction: (
     tabId: string,
-    action: 'back' | 'forward' | 'reload' | 'hard-reload' | 'stop' | 'mute' | 'devtools'
+    action: 'back' | 'forward' | 'reload' | 'hard-reload' | 'stop' | 'mute'
   ): void => ipcRenderer.send('lenore:tab-action', { tabId, action }),
   updateFolder: (
     folderId: string,

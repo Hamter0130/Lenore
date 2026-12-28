@@ -217,7 +217,7 @@ export function buildPageContextMenuTemplate(
     enabled: !wc.isDestroyed(),
     click: () => {
       if (wc.isDestroyed()) return
-      // Same toggle as F12 / Ctrl+Shift+I and the tabAction('devtools') path.
+      // Same main-process toggle as F12 / Ctrl+Shift+I; not reachable via IPC.
       if (wc.isDevToolsOpened()) wc.closeDevTools()
       else wc.openDevTools({ mode: 'detach' })
     }

@@ -7587,9 +7587,22 @@ export class BrowserEngine {
     this.broadcastSnapshot()
   }
 
+  /**
+   * Main-process-only DevTools toggle for a page tab (F12 / Ctrl+Shift+I).
+   * Deliberately NOT reachable through the renderer-facing tabAction / IPC
+   * bridge: a compromised shell must not be able to open DevTools on a page.
+   */
+  private toggleDevToolsForTab(tabId: string): void {
+    const entry = this.views.get(tabId)
+    if (!entry || entry.view.webContents.isDestroyed()) return
+    const wc = entry.view.webContents
+    if (wc.isDevToolsOpened()) wc.closeDevTools()
+    else wc.openDevTools({ mode: 'detach' })
+  }
+
   tabAction(
     tabId: string,
-    action: 'back' | 'forward' | 'reload' | 'hard-reload' | 'stop' | 'mute' | 'devtools'
+    action: 'back' | 'forward' | 'reload' | 'hard-reload' | 'stop' | 'mute'
   ): void {
     const entry = this.views.get(tabId)
     const tab = storeManager.get().tabs.find((t) => t.id === tabId)
@@ -7629,11 +7642,6 @@ export class BrowserEngine {
           wc.setAudioMuted(tab.isMuted)
           this.broadcastSnapshot()
         }
-        break
-      case 'devtools':
-        // F12 / Ctrl+Shift+I / menu entry: toggle the detached DevTools window.
-        if (wc.isDevToolsOpened()) wc.closeDevTools()
-        else wc.openDevTools({ mode: 'detach' })
         break
     }
   }
@@ -8157,10 +8165,12 @@ export class BrowserEngine {
         return true
       case 'reload':
       case 'hard-reload':
-      case 'devtools':
       case 'back':
       case 'forward':
         if (activeId) this.tabAction(activeId, action)
+        return true
+      case 'devtools':
+        if (activeId) this.toggleDevToolsForTab(activeId)
         return true
       case 'copy-url-markdown': {
         const tab = activeId ? store.tabs.find((t) => t.id === activeId) : undefined
