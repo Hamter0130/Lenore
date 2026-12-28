@@ -271,7 +271,13 @@ function parseCaptureFields(
 ): ParsedCaptureFields | null {
   const origin = canonicalHttpsOrigin(originInput)
   if (!origin || origin !== originInput) return null
-  if (typeof usernameInput !== 'string' || countChars(usernameInput) > MAX_USERNAME_CHARS) {
+  if (
+    typeof usernameInput !== 'string' ||
+    countChars(usernameInput) > MAX_USERNAME_CHARS ||
+    // Reject Unicode format characters (bidi overrides, zero-width chars,
+    // soft hyphen, BOM) in captured usernames; they enable display spoofing.
+    /\p{Cf}/u.test(usernameInput)
+  ) {
     return null
   }
   let password: string

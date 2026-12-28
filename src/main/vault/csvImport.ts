@@ -217,11 +217,18 @@ function deriveTitle(hostname: string): string {
   return hostname.length > 0 ? hostname : 'Imported login'
 }
 
+// Unicode format characters (Cf): bidi overrides/isolates, zero-width
+// characters, soft hyphen, BOM, invisible operators and similar spoofing aids.
+// They are never valid in imported vault fields.
+const FORMAT_CHARS = /\p{Cf}/u
+
 /**
- * Reject NUL, C0/C1 control characters and DEL. Notes may contain tabs and
- * CR/LF line breaks; every other field must be a single clean line.
+ * Reject NUL, C0/C1 control characters, DEL and Unicode Cf format characters.
+ * Notes may contain tabs and CR/LF line breaks; every other field must be a
+ * single clean line.
  */
 function hasInvalidControl(value: string, allowNoteWhitespace: boolean): boolean {
+  if (FORMAT_CHARS.test(value)) return true
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i)
     if (code < 0x20) {

@@ -2422,6 +2422,38 @@ test('vault modules stay Electron-free, network-free and silent (except the adap
   assert.doesNotMatch(shellBridge, /vault:reveal/)
 })
 
+test('capture classify and commit reject usernames with Unicode format characters', withTempDir(async (dir) => {
+  const setup = makeSetup(dir)
+  const { manager } = setup
+  await createUnlocked(setup)
+  for (const username of ['ali\u200Bce', 'alice\u202E', '\u2066bob', 'ca\u00ADrol']) {
+    assert.deepEqual(
+      await manager.classifyCapture('https://alpha.example.test', username, Buffer.from('FAKE-PW')),
+      { ok: false, error: 'invalid-input' },
+      JSON.stringify(username)
+    )
+    assert.deepEqual(
+      await manager.commitCapture('https://alpha.example.test', username, Buffer.from('FAKE-PW')),
+      { ok: false, error: 'invalid-input' },
+      JSON.stringify(username)
+    )
+  }
+  assert.deepEqual(await manager.list(), { ok: true, entries: [] })
+  // Passwords are opaque; only usernames reject Cf characters.
+  assert.deepEqual(
+    await manager.commitCapture(
+      'https://alpha.example.test',
+      'alice',
+      Buffer.from('FAKE\u200B-PW')
+    ),
+    { ok: true, action: 'saved' }
+  )
+  assert.deepEqual(
+    (await manager.list()).entries.map((entry) => entry.username),
+    ['alice']
+  )
+}))
+
 test('commitCapture refuses an origin on the never-save list at write time', withTempDir(async (dir) => {
   let origins = []
   const clipboardPair = makeFakeClipboard()

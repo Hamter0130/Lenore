@@ -125,6 +125,42 @@ test('parser rejects NUL and control characters in rows while allowing line brea
   assert.equal(res.rows[0].notes, 'line one\nline two\r\nline\tthree')
 })
 
+test('parser skips rows containing Unicode format (Cf) characters in any field', () => {
+  const header = 'name,url,username,password,note\n'
+  const samples = [
+    ['BidiOverride', '\u202E'],
+    ['ZeroWidthSpace', '\u200B'],
+    ['ZeroWidthJoiners', '\u200C\u200D'],
+    ['Lrm', '\u200E'],
+    ['Rlm', '\u200F'],
+    ['Lre', '\u202A'],
+    ['Rle', '\u202B'],
+    ['Pdf', '\u202C'],
+    ['Lro', '\u202D'],
+    ['Rlo', '\u202E'],
+    ['WordJoiner', '\u2060'],
+    ['SoftHyphen', '\u00AD'],
+    ['InvisibleTimes', '\u2062'],
+    ['Bom', '\uFEFF']
+  ]
+  const rows = []
+  // Every hostile format character is placed in each importable field.
+  for (const [name, ch] of samples) {
+    const slug = name.toLowerCase()
+    rows.push(name + ch + ',https://t-' + slug + '.example.test/,u,p,')
+    rows.push(name + '-url,https://u-' + slug + '.example.test/' + ch + ',u,p,')
+    rows.push(name + '-user,https://n-' + slug + '.example.test/,u' + ch + 'x,p,')
+    rows.push(name + '-pass,https://p-' + slug + '.example.test/,u,p' + ch + ',')
+    rows.push(name + '-note,https://o-' + slug + '.example.test/,u,p,n' + ch)
+  }
+  rows.push('Good,https://good-cf.example.test/,user,pass,clean')
+  const res = parse(header + rows.join('\n'))
+  assert.equal(res.ok, true)
+  assert.equal(res.rows.length, 1)
+  assert.equal(res.skippedCount, samples.length * 5)
+  assert.equal(res.rows[0].title, 'Good')
+})
+
 test('parser stops on unrecognized/duplicate/missing columns and malformed CSV', () => {
   assert.deepEqual(parse('name,url,username,password,extra\nA,https://a.test,u,p,x'), {
     ok: false,
