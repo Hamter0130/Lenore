@@ -296,6 +296,7 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'vault-auth:unlock': VAULT_AUTH_ONLY,
   'vault-auth:change-master': VAULT_AUTH_ONLY,
   'vault-auth:restore-backup': VAULT_AUTH_ONLY,
+  'vault-auth:delete-all': VAULT_AUTH_ONLY,
   'vault-auth:pick-import-file': VAULT_AUTH_ONLY,
   'vault-auth:import-file': VAULT_AUTH_ONLY,
   'vault-auth:cancel': VAULT_AUTH_ONLY,

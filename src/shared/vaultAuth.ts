@@ -5,7 +5,7 @@
  * auth renderer can import it (and unit tests can exercise it in Node).
  */
 
-export const VAULT_AUTH_MODES = ['create', 'unlock', 'change', 'restore', 'import'] as const
+export const VAULT_AUTH_MODES = ['create', 'unlock', 'change', 'restore', 'import', 'delete-all'] as const
 export type VaultAuthMode = (typeof VAULT_AUTH_MODES)[number]
 
 export function isVaultAuthMode(value: unknown): value is VaultAuthMode {
@@ -38,6 +38,11 @@ export type VaultAuthErrorCode =
   | 'current-vault-damaged'
 
 export type VaultAuthResult = { ok: true } | { ok: false; error: VaultAuthErrorCode }
+
+/** Delete-all result returned only to the auth window after master-password verification. */
+export type VaultDeleteAllAuthResult =
+  | { ok: true; deleted: number; backupFileName: string | null }
+  | { ok: false; error: VaultAuthErrorCode }
 
 export type VaultImportPickResult =
   | { ok: true; picked: boolean; fileName?: string }

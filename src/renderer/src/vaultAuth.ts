@@ -22,7 +22,7 @@ if (new URLSearchParams(window.location.search).get('skin') === 'journal') {
   document.documentElement.dataset.uiSkin = 'journal'
 }
 
-const MODES: readonly VaultAuthMode[] = ['create', 'unlock', 'change', 'restore', 'import']
+const MODES: readonly VaultAuthMode[] = ['create', 'unlock', 'change', 'restore', 'import', 'delete-all']
 
 const MODE_COPY: Record<VaultAuthMode, { title: string; subtitle: string; submit: string }> = {
   create: {
@@ -49,6 +49,11 @@ const MODE_COPY: Record<VaultAuthMode, { title: string; subtitle: string; submit
     title: 'Import encrypted vault',
     subtitle: 'Choose an encrypted .lenorevault file and enter its master password.',
     submit: 'Import vault'
+  },
+  'delete-all': {
+    title: 'Delete all saved logins?',
+    subtitle: 'Enter your master password to permanently remove every saved login.',
+    submit: 'Delete all logins'
   }
 }
 
@@ -115,6 +120,7 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
     confirm?: HTMLInputElement
     unlock?: HTMLInputElement
     importPassword?: HTMLInputElement
+    deleteAllPassword?: HTMLInputElement
   } = {}
 
   if (mode === 'create') {
@@ -155,6 +161,17 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
           : 'No encrypted backup was found on this device.'
       )
     )
+  } else if (mode === 'delete-all') {
+    body.appendChild(
+      el(
+        'p',
+        'auth-note',
+        'A separate timestamped encrypted backup of the current vault is kept in the vault folder before anything is deleted. Restore it later with Import encrypted vault and this master password.'
+      )
+    )
+    const only = passwordField('Master password', 'Enter your master password')
+    fields.deleteAllPassword = only.input
+    form.append(only.wrap)
   } else if (mode === 'import') {
     const pickRow = el('div', 'pick-row')
     const pickBtn = el('button', 'btn-secondary', 'Choose encrypted file…')
@@ -296,6 +313,9 @@ function render(root: HTMLElement, mode: VaultAuthMode, hasBackup: boolean): voi
         } else if (mode === 'restore') {
           const [password] = readAndClear(fields.unlock!)
           result = await window.vaultAuth.restoreBackup(password)
+        } else if (mode === 'delete-all') {
+          const [password] = readAndClear(fields.deleteAllPassword!)
+          result = await window.vaultAuth.deleteAll(password)
         } else {
           ;[importSecret] = readAndClear(fields.importPassword!)
           result = await window.vaultAuth.importFile(importSecret)

@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type {
   VaultAuthResult,
   VaultAuthStatus,
+  VaultDeleteAllAuthResult,
   VaultImportPickResult
 } from '../shared/vaultAuth'
 
@@ -30,6 +31,13 @@ export const vaultAuthApi = {
   /** Restore the primary from the encrypted backup. */
   restoreBackup: (password: string): Promise<VaultAuthResult> =>
     ipcRenderer.invoke('vault-auth:restore-backup', { password }),
+  /**
+   * Verify the master password in main and delete every saved login. Main
+   * writes a separate timestamped encrypted backup before replacing the
+   * primary; normal saves never overwrite that backup.
+   */
+  deleteAll: (password: string): Promise<VaultDeleteAllAuthResult> =>
+    ipcRenderer.invoke('vault-auth:delete-all', { password }),
   /** Choose an encrypted vault file to import; returns only its display name. */
   pickImportFile: (): Promise<VaultImportPickResult> =>
     ipcRenderer.invoke('vault-auth:pick-import-file'),

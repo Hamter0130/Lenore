@@ -66,10 +66,17 @@ test('auth renderer uses the shared exhaustive error copy', () => {
   assert.ok(
     src.includes('Older exported vault files still use the password they were exported with.')
   )
-  // All five modes remain present in the auth window.
-  for (const mode of ['create', 'unlock', 'change', 'restore', 'import']) {
-    assert.ok(src.includes('  ' + mode + ': {'), mode)
+  // All six modes remain present in the auth window (including master-password delete-all).
+  for (const mode of ['create', 'unlock', 'change', 'restore', 'import', 'delete-all']) {
+    assert.ok(
+      src.includes('  ' + mode + ': {') || src.includes("  '" + mode + "': {"),
+      mode
+    )
   }
+  assert.ok(src.includes('window.vaultAuth.deleteAll('))
+  assert.ok(src.includes('Delete all saved logins?'))
+  assert.ok(src.includes('timestamped encrypted backup'))
+  assert.ok(src.includes('Import encrypted vault'))
 })
 
 test('Passwords sheet stays write-only, silent and free of persistence/reveal calls', () => {
@@ -101,6 +108,12 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
   assert.ok(src.includes('csvCleanupTarget'))
   assert.ok(src.includes('Delete &quot;') || src.includes('from disk? This cannot be undone.'))
   assert.ok(src.includes('still needs this vault'))
+  // Delete-all opens the password-confirmed auth window; the shell never
+  // receives a delete-all call and never handles the master password.
+  assert.ok(src.includes('Delete all…'))
+  assert.ok(src.includes("openAuth('delete-all')"))
+  assert.equal(src.includes('vaultDeleteAll'), false)
+  assert.equal(src.includes('Delete all saved logins?'), false)
   assert.doesNotMatch(src, /window\.vaultAuth/)
   // Password field is masked and never autofilled by the browser.
   assert.ok(src.includes('type="password"'))
@@ -155,6 +168,7 @@ test('Passwords sheet covers locked/unlocked/add/edit/delete/search/generator/co
     'Edit entry',
     'New entry',
     'Delete entry',
+    'Delete all…',
     'Search vault',
     'Generate',
     'Copy password',

@@ -25,14 +25,16 @@ const AUTH_WINDOW_HEIGHTS: Record<UiSkin, Record<VaultAuthMode, number>> = {
     unlock: 284,
     change: 482,
     restore: 346,
-    import: 410
+    import: 410,
+    'delete-all': 424
   },
   journal: {
     create: 356,
     unlock: 288,
     change: 486,
     restore: 350,
-    import: 432
+    import: 432,
+    'delete-all': 448
   }
 }
 

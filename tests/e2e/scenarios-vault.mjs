@@ -1368,6 +1368,147 @@ async function csvImport(ctx) {
       false,
       'cleanup sidecar should be removed after confirmed delete'
     )
+    // Delete all saved logins: the shell bridge has no delete-all call; the
+    // master password is verified in the separate auth window, and a separate
+    // timestamped encrypted backup is kept before anything is deleted.
+    assert.equal(
+      await sheetEval("typeof window.lenore.vaultDeleteAll"),
+      'undefined',
+      'shell bridge must not expose delete-all'
+    )
+    const deleteAllFiles = () =>
+      H.vaultFileNames(s.prof.profile).filter((n) =>
+        /^vault\.pre-delete-all-.*\.json$/.test(n)
+      )
+    assert.equal(await clickSheetButton('Delete all…'), true, 'Delete all button present')
+    const deleteAuth = await A.connectAuthReady(s.port)
+    const deleteAuthCopy = await deleteAuth.eval(
+      "document.querySelector('.auth-body')?.innerText || document.body.innerText"
+    )
+    assert.ok(
+      deleteAuthCopy.includes('Delete all saved logins?'),
+      'delete-all auth title: ' + deleteAuthCopy
+    )
+    assert.ok(
+      deleteAuthCopy.includes('timestamped encrypted backup'),
+      'delete-all auth explains the timestamped backup: ' + deleteAuthCopy
+    )
+    assert.ok(
+      deleteAuthCopy.includes('Import encrypted vault'),
+      'delete-all auth explains how to restore: ' + deleteAuthCopy
+    )
+    assert.equal((await H.entries(s.shell)).length, 2, 'opening delete-all must not delete anything')
+
+    // Wrong master password: auth stays open, nothing changes, no backup.
+    await A.fillAuthInputs(deleteAuth, ['WrongPass#12345'])
+    await A.submitAuthForm(deleteAuth)
+    const deleteWrong = await H.waitAuthMessage(
+      deleteAuth,
+      'That password could not unlock the vault.',
+      { isError: true }
+    )
+    assert.equal(deleteWrong.isError, true)
+    assert.equal(await H.authTargetPresent(s.port), true, 'auth stays open after wrong password')
+    assert.equal((await H.entries(s.shell)).length, 2)
+    assert.deepEqual(deleteAllFiles(), [], 'wrong password must not write a delete-all backup')
+
+    // Cancel closes the auth window and leaves the vault untouched.
+    await H.clickAuthButton(deleteAuth, 'Cancel')
+    await A.waitAuthClosed(s.port)
+    assert.equal((await H.entries(s.shell)).length, 2, 'cancelled delete-all must change nothing')
+    assert.deepEqual(deleteAllFiles(), [])
+
+    const primaryBeforeDeleteAll = A.readVaultFile(s.prof.profile, 'vault.json')
+    assert.equal(await clickSheetButton('Delete all…'), true)
+    const deleteAuth2 = await A.connectAuthReady(s.port)
+    await A.fillAuthInputs(deleteAuth2, [A.MASTER])
+    await A.submitAuthForm(deleteAuth2)
+    await A.waitAuthClosed(s.port, 20000)
+    await waitFor(
+      async () => {
+        const list = await H.entries(s.shell)
+        const rows = await sheetEval("document.querySelectorAll('[data-vault-entry]').length")
+        return list.length === 0 && rows === 0
+      },
+      { label: 'all saved logins deleted via auth window', timeout: 15000, interval: 150 }
+    )
+    assert.deepEqual(await H.entries(s.shell), [])
+    assert.deepEqual(
+      A.readVaultFile(s.prof.profile, 'vault.bak.json'),
+      primaryBeforeDeleteAll,
+      'delete-all must promote the previous encrypted vault to backup'
+    )
+    assert.notDeepEqual(A.readVaultFile(s.prof.profile, 'vault.json'), primaryBeforeDeleteAll)
+    const deleteAllBackup = deleteAllFiles()
+    assert.equal(deleteAllBackup.length, 1, 'delete-all must keep one timestamped encrypted backup')
+    assert.deepEqual(
+      A.readVaultFile(s.prof.profile, deleteAllBackup[0]),
+      primaryBeforeDeleteAll,
+      'timestamped delete-all backup must preserve the previous encrypted primary'
+    )
+
+    // Normal saves after delete-all never overwrite the timestamped backup.
+    const savedAfterDeleteAll = await A.vaultSave(s.shell, {
+      title: 'After Delete',
+      url: 'https://localhost:8443/',
+      username: 'after@example.test',
+      password: 'FAKE-PASSWORD-AFTER-1'
+    })
+    assert.equal(savedAfterDeleteAll.ok, true)
+    assert.deepEqual(
+      A.readVaultFile(s.prof.profile, deleteAllBackup[0]),
+      primaryBeforeDeleteAll,
+      'normal saves must never overwrite the delete-all backup'
+    )
+    assert.equal((await H.entries(s.shell)).length, 1)
+    assert.equal(
+      await sheetEval(
+        "(() => { const b = document.querySelector('.lenore-sheet-close'); if (!b) return false; b.click(); return true; })()"
+      ),
+      true
+    )
+    await waitFor(
+      async () => !(await sheetEval("Boolean(document.querySelector('[data-passwords-sheet]'))")),
+      { label: 'passwords sheet closed after delete-all', timeout: 6000, interval: 80 }
+    )
+
+    // Restore the deleted logins from the timestamped backup via the encrypted
+    // import path (Import encrypted vault, locked vault: confirm replace).
+    await H.closeViaWindow(s)
+    const deleteAllBackupPath = join(A.vaultDirForProfile(s.prof.profile), deleteAllBackup[0])
+    s = await H.relaunch(ctx, s, { env: { LENORE_E2E_IMPORT_PATH: deleteAllBackupPath } })
+    const openedDeleteRestore = await A.openAuth(s.shell, 'import')
+    assert.equal(openedDeleteRestore.ok, true, 'openAuth(import) for delete-all restore')
+    const restoreAuth = await A.connectAuthReady(s.port)
+    await H.clickAuthButton(restoreAuth, 'Choose encrypted file…')
+    await waitFor(
+      async () =>
+        (await restoreAuth.eval("document.querySelector('.pick-name')?.textContent || ''")) ===
+        deleteAllBackup[0],
+      { label: 'delete-all backup picked for restore', timeout: 8000, interval: 80 }
+    )
+    await A.fillAuthInputs(restoreAuth, [A.MASTER])
+    await A.submitAuthForm(restoreAuth)
+    await H.waitAuthConfirmVisible(restoreAuth, 10000)
+    const restoreConfirm = await H.authConfirmText(restoreAuth)
+    assert.ok(
+      restoreConfirm.includes('locked or damaged'),
+      'restore confirm copy for locked vault: ' + restoreConfirm
+    )
+    await H.clickAuthButton(restoreAuth, 'Replace vault')
+    await A.waitAuthClosed(s.port, 20000)
+    await A.waitUnlocked(s.shell)
+    assert.deepEqual(
+      (await H.entries(s.shell)).map((e) => e.username).sort(),
+      ['alice@example.test', 'bob@example.test'],
+      'deleted logins restored from timestamped backup'
+    )
+    assert.equal(existsSync(deleteAllBackupPath), true, 'restore leaves the delete-all backup in place')
+    assert.deepEqual(
+      A.readVaultFile(s.prof.profile, deleteAllBackup[0]),
+      primaryBeforeDeleteAll,
+      'restore must not modify the delete-all backup'
+    )
 
     H.assertNoNeedles(
       await s.shell.eval('document.documentElement.outerHTML'),

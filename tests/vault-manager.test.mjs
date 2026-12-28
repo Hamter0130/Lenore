@@ -16,7 +16,7 @@ import {
   RATE_LIMIT_MAX_THROTTLE_MS,
   MAX_QUERY_CHARS
 } from '../src/main/vault/manager.ts'
-import { nodeVaultFs, vaultPaths } from '../src/main/vault/store.ts'
+import { nodeVaultFs, openVault, vaultPaths } from '../src/main/vault/store.ts'
 import {
   GeneratorInputError,
   MAX_GENERATED_LENGTH,
@@ -617,6 +617,270 @@ test('create/unlock/save/list/edit/delete/search work through the manager', with
   const files = readDirFiles(dir)
   assert.ok(Object.keys(files).includes('vault.json'))
   assertNoPlaintextInDir(dir, ['FAKE-PASSWORD', 'Alpha Updated', 'alice', 'note updated'])
+}))
+
+test('removeAll requires the master password, keeps a separate timestamped encrypted backup, and normal saves never overwrite it', withTempDir(async (dir) => {
+  let failRename = false
+  let importPath = ''
+  const hooks = makeHookedFs({
+    before: async (name) => {
+      if (name === 'rename' && failRename) throw new Error('simulated disk failure')
+    }
+  })
+  const setup = makeSetup(dir, {
+    fs: hooks.fs,
+    pickImportPath: async () => importPath
+  })
+  const { manager } = setup
+  const deleteAllFiles = () =>
+    readdirSync(dir).filter((name) => /^vault\.pre-delete-all-.*\.json$/.test(name))
+
+  // Locked even with the right master password.
+  assert.deepEqual(await manager.removeAll(OLD_PASSWORD), { ok: false, error: 'locked' })
+  await createUnlocked(setup)
+
+  // Empty vault: password is still verified, nothing is written.
+  assert.deepEqual(await manager.removeAll(OLD_PASSWORD), {
+    ok: true,
+    deleted: 0,
+    backupFileName: null
+  })
+  assert.equal(existsSync(vaultPaths(dir).backup), false, 'empty no-op must not write')
+  assert.deepEqual(deleteAllFiles(), [])
+
+  const idA = await addEntry(manager)
+  const savedB = await manager.save({
+    title: 'Beta Mail',
+    url: 'https://beta.example.test/login',
+    username: 'bob',
+    password: PASSWORD_B
+  })
+  assert.equal(savedB.ok, true)
+  const idB = savedB.id
+  const primaryBefore = readFileSync(vaultPaths(dir).primary)
+  const backupBefore = readFileSync(vaultPaths(dir).backup)
+
+  // Wrong master password changes nothing and creates no delete-all backup.
+  assert.deepEqual(await manager.removeAll('wrong-password-123456'), {
+    ok: false,
+    error: 'invalid'
+  })
+  assert.deepEqual(readFileSync(vaultPaths(dir).primary), primaryBefore)
+  assert.deepEqual(readFileSync(vaultPaths(dir).backup), backupBefore)
+  assert.deepEqual(deleteAllFiles(), [])
+  assert.equal((await manager.list()).entries.length, 2)
+
+  // A failed backup/write leaves primary, backup and in-memory entries intact.
+  failRename = true
+  assert.deepEqual(await manager.removeAll(OLD_PASSWORD), { ok: false, error: 'io-error' })
+  failRename = false
+  assert.deepEqual(readFileSync(vaultPaths(dir).primary), primaryBefore)
+  assert.deepEqual(readFileSync(vaultPaths(dir).backup), backupBefore)
+  assert.equal((await manager.list()).entries.length, 2)
+  assert.deepEqual(deleteAllFiles(), [], 'failed backup leaves no timestamped copy')
+
+  const deleted = await manager.removeAll(OLD_PASSWORD)
+  assert.equal(deleted.ok, true)
+  assert.equal(deleted.deleted, 2)
+  assert.match(deleted.backupFileName, /^vault\.pre-delete-all-.*\.json$/)
+  const deleteAllPath = join(dir, deleted.backupFileName)
+  assert.equal(existsSync(deleteAllPath), true)
+  assert.deepEqual(
+    readFileSync(deleteAllPath),
+    primaryBefore,
+    'separate backup must preserve the encrypted primary bytes'
+  )
+  const openedBackup = await openVault({ raw: readFileSync(deleteAllPath), password: OLD_PASSWORD })
+  openedBackup.key.fill(0)
+  assert.deepEqual(
+    openedBackup.payload.entries.map((entry) => entry.id).sort(),
+    [idA, idB].sort()
+  )
+  assert.deepEqual(await manager.list(), { ok: true, entries: [] })
+
+  // The regular backup promotion also still happens on delete-all.
+  assert.deepEqual(readFileSync(vaultPaths(dir).backup), primaryBefore)
+  const promotedBackup = await tryOpenBackupPayload(dir, OLD_PASSWORD)
+  assert.ok(promotedBackup, 'backup must open with the master password')
+  assert.deepEqual(
+    promotedBackup.entries.map((entry) => entry.id).sort(),
+    [idA, idB].sort()
+  )
+  assert.equal(JSON.stringify(await manager.list()).includes(PASSWORD_A), false)
+  assert.equal(JSON.stringify(await manager.list()).includes(PASSWORD_B), false)
+  assert.equal(
+    setup.events.filter((event) => event.channel === 'vault:changed').at(-1).payload.locked,
+    false
+  )
+
+  // A second delete on the now-empty vault is a no-op that adds no backup.
+  const emptyPrimary = readFileSync(vaultPaths(dir).primary)
+  assert.deepEqual(await manager.removeAll(OLD_PASSWORD), {
+    ok: true,
+    deleted: 0,
+    backupFileName: null
+  })
+  assert.deepEqual(readFileSync(vaultPaths(dir).primary), emptyPrimary)
+  assert.deepEqual(deleteAllFiles(), [deleted.backupFileName])
+
+  // Normal saves after delete-all never overwrite the timestamped backup.
+  const savedC = await manager.save({
+    title: 'Gamma',
+    url: 'https://gamma.example.test/',
+    username: 'carol',
+    password: PASSWORD_C
+  })
+  assert.equal(savedC.ok, true)
+  const savedD = await manager.save({
+    title: 'Delta',
+    url: 'https://delta.example.test/',
+    username: 'dave',
+    password: 'FAKE-PASSWORD-D'
+  })
+  assert.equal(savedD.ok, true)
+  assert.deepEqual(readFileSync(deleteAllPath), primaryBefore)
+  const stillOpen = await openVault({ raw: readFileSync(deleteAllPath), password: OLD_PASSWORD })
+  stillOpen.key.fill(0)
+  assert.deepEqual(
+    stillOpen.payload.entries.map((entry) => entry.id).sort(),
+    [idA, idB].sort()
+  )
+  assert.notDeepEqual(
+    readFileSync(vaultPaths(dir).backup),
+    primaryBefore,
+    'normal backup promotion moved on to newer saves'
+  )
+
+  // Restore the deleted logins from the timestamped backup through the
+  // encrypted import path (locked vault: confirm replace + damaged current).
+  await manager.lock('manual')
+  importPath = deleteAllPath
+  assert.deepEqual(await manager.pickImportFile(), {
+    ok: true,
+    picked: true,
+    fileName: deleted.backupFileName
+  })
+  assert.deepEqual(
+    await manager.importFile(OLD_PASSWORD, { confirmReplace: true, allowDamagedCurrent: true }),
+    { ok: true }
+  )
+  const restored = await manager.list()
+  assert.equal(restored.ok, true)
+  assert.deepEqual(
+    restored.entries.map((entry) => entry.id).sort(),
+    [idA, idB].sort()
+  )
+  assert.deepEqual(
+    readFileSync(deleteAllPath),
+    primaryBefore,
+    'restore leaves the delete-all backup untouched'
+  )
+  assertNoPlaintextInDir(dir, [PASSWORD_A, PASSWORD_B, 'Alpha', 'Beta Mail', 'alice', 'bob'])
+
+  await manager.lock('manual')
+  assert.deepEqual(await manager.removeAll(OLD_PASSWORD), { ok: false, error: 'locked' })
+}))
+
+test('removeAll cancel and lock during deletion abort before the final write', withTempDir(async (dir) => {
+  let gate = null
+  let entered = null
+  let hold = false
+  const hooks = makeHookedFs({
+    before: async (name, args) => {
+      if (name === 'rename' && hold && String(args[1]).includes('vault.pre-delete-all-')) {
+        hold = false
+        entered.resolve()
+        await gate.promise
+      }
+    }
+  })
+  const setup = makeSetup(dir, { fs: hooks.fs, autoLockMs: 60000 })
+  const { manager } = setup
+  await createUnlocked(setup)
+  await addEntry(manager, PASSWORD_A, { title: 'Entry A' })
+  const savedB = await manager.save({
+    title: 'Beta Mail',
+    url: 'https://beta.example.test/',
+    username: 'bob',
+    password: PASSWORD_B
+  })
+  assert.equal(savedB.ok, true)
+  const primaryBefore = readFileSync(vaultPaths(dir).primary)
+  const deleteAllFiles = () =>
+    readdirSync(dir).filter((name) => /^vault\.pre-delete-all-.*\.json$/.test(name))
+
+  // Cancel (auth window closed) while the encrypted backup is being created
+  // aborts before saveVault, leaving the vault and entries intact.
+  gate = deferred()
+  entered = deferred()
+  hold = true
+  const pendingCancel = manager.removeAll(OLD_PASSWORD)
+  await entered.promise
+  manager.cancelAuth()
+  gate.resolve()
+  assert.deepEqual(await pendingCancel, { ok: false, error: 'cancelled' })
+  assert.deepEqual(readFileSync(vaultPaths(dir).primary), primaryBefore)
+  assert.equal((await manager.list()).entries.length, 2)
+  assert.deepEqual(deleteAllFiles(), [], 'cancelled delete-all must not leave a backup')
+
+  // Lock while delete-all is in flight: no deletion, result locked.
+  gate = deferred()
+  entered = deferred()
+  hold = true
+  const pendingLock = manager.removeAll(OLD_PASSWORD)
+  await entered.promise
+  await manager.lock('manual')
+  gate.resolve()
+  assert.deepEqual(await pendingLock, { ok: false, error: 'locked' })
+  assert.equal(manager.isLocked(), true)
+  assert.deepEqual(readFileSync(vaultPaths(dir).primary), primaryBefore)
+  assert.deepEqual(deleteAllFiles(), [], 'locked delete-all must not leave a backup')
+  assert.deepEqual(await manager.unlock(OLD_PASSWORD), { ok: true })
+  const list = await manager.list()
+  assert.equal(list.ok, true)
+  assert.deepEqual(list.entries.map((entry) => entry.title).sort(), ['Beta Mail', 'Entry A'])
+}))
+
+test('removeAll shares auth throttling for wrong master passwords and resets on success', withTempDir(async (dir) => {
+  let clock = 1_000_000
+  const setup = makeSetup(dir, {
+    now: () => clock,
+    rateLimit: { maxAttempts: 2, baseThrottleMs: 1000, maxThrottleMs: 5000 }
+  })
+  const { manager } = setup
+  await createUnlocked(setup)
+  await addEntry(manager)
+  assert.deepEqual(await manager.removeAll('wrong-password-123456'), {
+    ok: false,
+    error: 'invalid'
+  })
+  assert.deepEqual(await manager.removeAll('wrong-password-123456'), {
+    ok: false,
+    error: 'invalid'
+  })
+  // Throttled before any KDF work, even with the correct password.
+  assert.deepEqual(await manager.removeAll(OLD_PASSWORD), { ok: false, error: 'throttled' })
+  assert.equal((await manager.list()).entries.length, 1)
+  clock += 1000
+  const ok = await manager.removeAll(OLD_PASSWORD)
+  assert.equal(ok.ok, true, JSON.stringify(ok))
+  assert.equal(ok.deleted, 1)
+
+  // A successful delete-all reset the failure counter.
+  const added = await manager.save({
+    title: 'Again',
+    url: 'https://again.example.test/',
+    username: 'again',
+    password: PASSWORD_A
+  })
+  assert.equal(added.ok, true)
+  assert.deepEqual(await manager.removeAll('wrong-password-123456'), {
+    ok: false,
+    error: 'invalid'
+  })
+  const resetOk = await manager.removeAll(OLD_PASSWORD)
+  assert.equal(resetOk.ok, true, JSON.stringify(resetOk))
+  assert.equal(resetOk.deleted, 1)
 }))
 
 test('locked manager refuses shell operations and lock wipes key and decrypted state', withTempDir(async (dir) => {

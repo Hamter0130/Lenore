@@ -9,7 +9,7 @@
 // interrupt each step without touching real user data.
 
 import { promises as nodeFs } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { VaultError, asIoError, isVaultError } from './errors.ts'
 import {
   MAX_CSV_CLEANUP_FILE_BYTES,
@@ -773,18 +773,19 @@ function timestampSlug(date: Date): string {
   return date.toISOString().replace(/[-:.]/g, '')
 }
 
-async function uniquePreImportPath(
+async function uniqueStampedPath(
   fs: VaultFs,
   dir: string,
   clock: Date,
+  prefix: string,
   suffix = ''
 ): Promise<string> {
   const stamp = timestampSlug(clock)
   for (let i = 1; i <= 1000; i++) {
     const name =
       i === 1
-        ? `vault.pre-import-${stamp}${suffix}.json`
-        : `vault.pre-import-${stamp}-${i}${suffix}.json`
+        ? `${prefix}-${stamp}${suffix}.json`
+        : `${prefix}-${stamp}-${i}${suffix}.json`
     const candidate = join(dir, name)
     let exists: boolean
     try {
@@ -794,7 +795,33 @@ async function uniquePreImportPath(
     }
     if (!exists) return candidate
   }
-  throw new VaultError('io-error', 'pre-import-name')
+  throw new VaultError('io-error', 'stamped-name')
+}
+
+/**
+ * Save a separate timestamped copy of the current encrypted primary before
+ * delete-all. Normal saves, backup promotion and unlock reconciliation never
+ * touch this file, so deleted logins stay recoverable through the encrypted
+ * import path ("Import encrypted vault…", choosing All files) with the same
+ * master password. The raw envelope bytes are copied atomically so even a
+ * crash mid-copy never leaves a partial backup at the final name.
+ */
+export async function createDeleteAllBackup(options: {
+  dir: string
+  fs?: VaultFs
+  now?: Date
+}): Promise<{ path: string; fileName: string }> {
+  const fs = resolveFs(options)
+  const paths = vaultPaths(options.dir)
+  try {
+    await fs.ensureDir(options.dir)
+  } catch (error) {
+    throw asIoError(error)
+  }
+  const clock = options.now ?? new Date()
+  const target = await uniqueStampedPath(fs, options.dir, clock, 'vault.pre-delete-all')
+  await atomicCopyRaw(fs, options.dir, paths.primary, target)
+  return { path: target, fileName: basename(target) }
 }
 
 export interface ImportVaultOptions {
@@ -919,16 +946,17 @@ export async function importVault(options: ImportVaultOptions): Promise<{
           }
         }
         currentAuthenticated = authenticated
-        preImportCopyPath = await uniquePreImportPath(fs, options.dir, clock)
+        preImportCopyPath = await uniqueStampedPath(fs, options.dir, clock, 'vault.pre-import')
         await atomicCopyRaw(fs, options.dir, paths.primary, preImportCopyPath)
         if (state.hasBackup && !authenticated) {
           // An unauthenticated/damaged current vault: preserve a timestamped
           // copy of the only backup as well. The backup file itself stays
           // untouched and is never deleted.
-          preImportBackupCopyPath = await uniquePreImportPath(
+          preImportBackupCopyPath = await uniqueStampedPath(
             fs,
             options.dir,
             clock,
+            'vault.pre-import',
             '-backup'
           )
           await atomicCopyRaw(fs, options.dir, paths.backup, preImportBackupCopyPath)
@@ -937,7 +965,7 @@ export async function importVault(options: ImportVaultOptions): Promise<{
         // Missing primary with an existing backup: copy the backup (the only
         // existing vault copy) before writing the new primary.
         currentAuthenticated = false
-        preImportCopyPath = await uniquePreImportPath(fs, options.dir, clock)
+        preImportCopyPath = await uniqueStampedPath(fs, options.dir, clock, 'vault.pre-import')
         await atomicCopyRaw(fs, options.dir, paths.backup, preImportCopyPath)
       } else {
         // getVaultState said something exists but both are now gone: abort

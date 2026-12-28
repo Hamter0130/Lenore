@@ -1498,6 +1498,12 @@ function registerIpc(eng: BrowserEngine): void {
     if (result.ok) vaultAuth?.close()
     return result
   })
+  handle('vault-auth:delete-all', async (_e, payload: unknown) => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    const result = await vaultManager.removeAll(asObject(payload).password)
+    if (result.ok) vaultAuth?.close()
+    return result
+  })
   handle('vault-auth:pick-import-file', () => {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
     return vaultManager.pickImportFile()

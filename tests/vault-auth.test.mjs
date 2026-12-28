@@ -52,6 +52,7 @@ const AUTH_VAULT_CHANNELS = [
   'vault-auth:restore-backup',
   'vault-auth:pick-import-file',
   'vault-auth:import-file',
+  'vault-auth:delete-all',
   'vault-auth:cancel'
 ]
 
@@ -234,7 +235,7 @@ test('hardenVaultAuthWebContents denies popups, redirects, subframes and webview
 
 test('vault auth partition is in-memory only and modes are validated', () => {
   assert.equal(VAULT_AUTH_PARTITION.startsWith('persist:'), false)
-  assert.deepEqual([...VAULT_AUTH_MODES], ['create', 'unlock', 'change', 'restore', 'import'])
+  assert.deepEqual([...VAULT_AUTH_MODES], ['create', 'unlock', 'change', 'restore', 'import', 'delete-all'])
   for (const mode of VAULT_AUTH_MODES) assert.equal(isVaultAuthMode(mode), true)
   for (const bad of ['', 'reveal', 'unlock ', 'UNLOCK', null, undefined, 42, {}]) {
     assert.equal(isVaultAuthMode(bad), false, String(bad))
@@ -305,6 +306,7 @@ test('vaultAuthPreload exposes only window.vaultAuth and only vault-auth:* chann
     'restoreBackup',
     'pickImportFile',
     'importFile',
+    'deleteAll',
     'cancel'
   ]) {
     assert.match(src, new RegExp(`\\b${method}:\\s*\\(`), method)
@@ -410,6 +412,9 @@ test('vault IPC handlers are wired to the manager; phase 6 uses one-way controll
   assert.match(vaultIpc, /handle\('vault:export', \(\) => \{[\s\S]*?vaultManager\.exportVault\(\)/)
   assert.doesNotMatch(vaultIpc, /'vault:matches-tab'|'vault:autofill'/)
   assert.match(vaultIpc, /handle\('vault:remove-never-origin'/)
+  assert.match(vaultIpc, /handle\('vault-auth:delete-all'/)
+  assert.doesNotMatch(vaultIpc, /handle\('vault:delete-all'/)
+  assert.doesNotMatch(main, /'vault:delete-all'/)
   assert.doesNotMatch(vaultIpc, /for \(const channel of \[[^\]]*'vault:export'/)
   // No Phase 3 channel returns a blanket not-implemented from main itself;
   // real work is delegated to the manager.
@@ -418,6 +423,7 @@ test('vault IPC handlers are wired to the manager; phase 6 uses one-way controll
     'vaultManager.getForEdit(',
     'vaultManager.save(',
     'vaultManager.remove(',
+    'vaultManager.removeAll(',
     'vaultManager.generate(',
     'vaultManager.copy(',
     'vaultManager.status()',
@@ -440,7 +446,7 @@ test('vault IPC handlers are wired to the manager; phase 6 uses one-way controll
   }
   // Only vault-auth:create/unlock/change-master/restore-backup/import-file
   // close the auth window, and only when the manager reported success.
-  assert.equal((vaultIpc.match(/if \(result\.ok\) vaultAuth\?\.close\(\)/g) || []).length, 5)
+  assert.equal((vaultIpc.match(/if \(result\.ok\) vaultAuth\?\.close\(\)/g) || []).length, 6)
   assert.match(main, /dir: vaultDirFor\(app\.getPath\('userData'\)\)/)
   assert.match(main, /createElectronVaultClipboard\(\)/)
   assert.match(main, /clipboard: createElectronVaultClipboard\(\)/)

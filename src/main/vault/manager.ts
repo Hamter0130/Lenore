@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { VaultError, isVaultError } from './errors.ts'
 import {
   clearCsvCleanup,
+  createDeleteAllBackup,
   createVault,
   changeMasterPassword,
   getVaultState,
@@ -54,6 +55,7 @@ import {
   VAULT_DEFAULT_CLIPBOARD_CLEAR_MS,
   type VaultAuthErrorCode,
   type VaultAuthResult,
+  type VaultDeleteAllAuthResult,
   type VaultImportPickResult,
   type VaultStatus
 } from '../../shared/vaultAuth.ts'
@@ -1124,6 +1126,106 @@ export class VaultManager {
       this.touchActivity()
       this.emitChanged()
       return { ok: true }
+    })
+  }
+
+  /**
+   * Delete every saved login. The auth window supplies the master password,
+   * and main verifies it against the on-disk primary with the same rate
+   * limiting and cancellation semantics as unlock. Before the atomic
+   * saveVault({entries: []}) it writes a separate timestamped encrypted copy
+   * of the current primary (createDeleteAllBackup); normal saves and backup
+   * promotion never overwrite that file, so the deleted logins can be
+   * restored with Import encrypted vault. A cancel or lock before the final
+   * write aborts without changing the primary and removes the fresh backup.
+   */
+  removeAll(passwordInput: unknown): Promise<VaultDeleteAllAuthResult> {
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultDeleteAllAuthResult> => {
+      const state = this.unlocked
+      if (generation !== this.lockGeneration || !state) return { ok: false, error: 'locked' }
+      if (this.isThrottled()) return { ok: false, error: 'throttled' }
+      const controller = this.beginAuthAbort()
+      let openedKey: Buffer | null = null
+      try {
+        let opened: Awaited<ReturnType<typeof openPrimary>>
+        try {
+          opened = await openPrimary({
+            dir: this.dir,
+            password: passwordInput as string,
+            fs: this.fs,
+            signal: controller.signal
+          })
+        } catch (error) {
+          return { ok: false, error: this.failAuth(error, generation) }
+        }
+        openedKey = opened.key
+        if (generation !== this.lockGeneration || this.unlocked !== state) {
+          return { ok: false, error: 'locked' }
+        }
+        if (controller.signal.aborted) return { ok: false, error: 'cancelled' }
+        this.resetAuthRateLimit()
+
+        const deleted = state.payload.entries.length
+        if (deleted === 0) {
+          this.touchActivity()
+          return { ok: true, deleted: 0, backupFileName: null }
+        }
+
+        let backup: { path: string; fileName: string }
+        try {
+          backup = await createDeleteAllBackup({
+            dir: this.dir,
+            fs: this.fs,
+            now: this.nowDate()
+          })
+        } catch (error) {
+          if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+          return { ok: false, error: this.failAuth(error, generation) }
+        }
+        if (
+          generation !== this.lockGeneration ||
+          this.unlocked !== state ||
+          controller.signal.aborted
+        ) {
+          try {
+            await this.fs.unlink(backup.path)
+          } catch {
+            // Best effort: the primary was not touched and the copy is still
+            // encrypted, so a leftover file can never expose plaintext.
+          }
+          const error: VaultAuthErrorCode =
+            generation !== this.lockGeneration ? 'locked' : 'cancelled'
+          return { ok: false, error }
+        }
+
+        const nextPayload: VaultPayload = { entries: [] }
+        this.touchActivity()
+        try {
+          await saveVault({
+            dir: this.dir,
+            key: opened.key,
+            kdf: opened.kdf,
+            payload: nextPayload,
+            fs: this.fs,
+            now: this.nowDate()
+          })
+        } catch (error) {
+          if (generation !== this.lockGeneration) return { ok: false, error: 'locked' }
+          return { ok: false, error: this.failAuth(error, generation) }
+        }
+        if (generation !== this.lockGeneration || this.unlocked !== state) {
+          return { ok: false, error: 'locked' }
+        }
+        state.payload = nextPayload
+        this.entriesRevision += 1
+        this.touchActivity()
+        this.emitChanged()
+        return { ok: true, deleted, backupFileName: backup.fileName }
+      } finally {
+        openedKey?.fill(0)
+        this.endAuthAbort(controller)
+      }
     })
   }
 

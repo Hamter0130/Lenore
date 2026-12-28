@@ -14,7 +14,7 @@ import {
   User,
   Wand2
 } from 'lucide-react'
-import type { VaultStatus } from '../../../shared/vaultAuth'
+import type { VaultAuthMode, VaultStatus } from '../../../shared/vaultAuth'
 import type {
   VaultCopyField,
   VaultCsvFormat,
@@ -285,7 +285,7 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
     return `Auto-locks after ${formatDuration(status.autoLockMs)} of inactivity · Clipboard clears after ${formatDuration(status.clipboardClearMs)}.`
   }, [status])
 
-  const openAuth = async (mode: 'create' | 'unlock' | 'change' | 'restore' | 'import'): Promise<void> => {
+  const openAuth = async (mode: VaultAuthMode): Promise<void> => {
     setMessage(null)
     try {
       const res = await window.lenore.openVaultAuth(mode)
@@ -993,6 +993,14 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
               disabled={busy}
             >
               Import encrypted vault…
+            </button>
+            <button
+              type="button"
+              className="lenore-btn lenore-btn--sm pw-danger"
+              onClick={() => void openAuth('delete-all')}
+              disabled={busy}
+            >
+              <Trash2 className="h-3 w-3" /> Delete all…
             </button>
             <button
               type="button"
