@@ -722,6 +722,63 @@ test('manager cancels a CSV import before the final write when the vault locks',
   }
 }))
 
+test('manager cancel during an in-flight CSV apply waits and never turns the apply into an empty import', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-cancel-race-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const sidecarPath = join(vaultDir, 'vault.csv-cleanup')
+    const csvPath = join(work, 'cancel-race.csv')
+    writeFileSync(
+      csvPath,
+      'name,url,username,password\nBeta,https://beta.example.test/login,bob,FAKE-BETA-PW\n'
+    )
+    let hold = false
+    let gate = null
+    let entered = null
+    const fs = makeCsvHookedFs({
+      before: async (name, args) => {
+        // Pause during csvApply's post-preview file-change check.
+        if (hold && name === 'readFileBounded' && String(args[0]) === csvPath) {
+          hold = false
+          entered.resolve()
+          await gate.promise
+        }
+      }
+    })
+    const { manager } = makeCsvSetup(vaultDir, csvPath, { fs })
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    const preview = await manager.csvPreview()
+    assert.equal(preview.picked, true)
+
+    gate = deferred()
+    entered = deferred()
+    hold = true
+    const applying = manager.csvApply(preview.importId)
+    await entered.promise
+    const cancelling = manager.csvCancel(preview.importId)
+    gate.resolve()
+    assert.deepEqual(await cancelling, { ok: true })
+    const applied = await applying
+    assert.equal(applied.ok, true, JSON.stringify(applied))
+    assert.equal(applied.imported, 1, 'an in-flight apply must import its previewed rows')
+    assert.equal(applied.updated, 0)
+    assert.deepEqual(applied.counts, {
+      newCount: 1,
+      duplicateCount: 0,
+      conflictCount: 0,
+      skippedCount: 0
+    })
+    const list = await manager.list()
+    assert.deepEqual(
+      list.entries.map((entry) => entry.username),
+      ['bob']
+    )
+    assert.equal(existsSync(sidecarPath), true)
+  } finally {
+    removeDir(work)
+  }
+}))
+
 test('manager reports success when the vault locks after the CSV import write', withTempDir(async (dir) => {
   const work = makeTempDir('lenore-csv-lock-after-')
   try {

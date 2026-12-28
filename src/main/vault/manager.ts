@@ -1806,16 +1806,22 @@ export class VaultManager {
     })
   }
 
-  /** Discard a pending preview without changing the vault. Lock also clears it. */
+  /**
+   * Discard a pending preview without changing the vault. Lock also clears it.
+   * Queued like every other mutation so a cancel during an in-flight apply
+   * waits for that apply instead of mutating its pending rows in place.
+   */
   csvCancel(importIdInput?: unknown): Promise<VaultCsvCancelResult> {
-    const pending = this.pendingCsv
-    if (
-      pending &&
-      (importIdInput === undefined || importIdInput === null || importIdInput === pending.id)
-    ) {
-      this.clearPendingCsv()
-    }
-    return Promise.resolve({ ok: true })
+    return this.enqueue(async (): Promise<VaultCsvCancelResult> => {
+      const pending = this.pendingCsv
+      if (
+        pending &&
+        (importIdInput === undefined || importIdInput === null || importIdInput === pending.id)
+      ) {
+        this.clearPendingCsv()
+      }
+      return { ok: true }
+    })
   }
 
   /**
