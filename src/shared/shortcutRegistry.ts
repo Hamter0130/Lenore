@@ -464,7 +464,7 @@ const TOOL_ACTIONS: ShortcutActionDef[] = [
     description: 'Open or close detached developer tools for the focused tab.',
     category: 'tools',
     supported: true,
-    defaults: allPresets(['Ctrl+Shift+I'])
+    defaults: allPresets(['Ctrl+Shift+I', 'F12'])
   },
   {
     id: 'print',
@@ -982,7 +982,6 @@ export const LEGACY_RELAY_ACTION_MAP: Readonly<Record<string, string>> = {
   'close-tab': 'close-tab',
   reload: 'reload',
   'hard-reload': 'hard-reload',
-  devtools: 'devtools',
   print: 'print',
   find: 'find',
   'focus-url': 'focus-url',
@@ -1014,7 +1013,6 @@ export const LEGACY_RELAY_COMBOS: Readonly<Record<string, string[]>> = {
   'close-tab': ['Ctrl+W'],
   reload: ['Ctrl+R', 'F5'],
   'hard-reload': ['Ctrl+Shift+R', 'Ctrl+F5', 'Shift+F5'],
-  devtools: ['Ctrl+Shift+I', 'F12'],
   print: ['Ctrl+P'],
   find: ['Ctrl+F'],
   'focus-url': ['Ctrl+L'],

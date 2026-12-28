@@ -45,11 +45,17 @@ window.addEventListener(
 window.addEventListener(
   'keydown',
   (event) => {
+    // Only real user key presses may drive browser shortcuts; scripted
+    // dispatchEvent / synthetic KeyboardEvent objects are never relayed.
+    if (!event.isTrusted) return
     // Same table as the shell's before-input-event handler; the main process
     // decides whether the key was consumed (Escape is relayed but never
     // suppressed so the page keeps its native Escape).
     const action = shortcutActionFor(shortcutInputFromEvent(event))
     if (!action) return
+    // DevTools is owned by main's before-input-event (F12 / Ctrl+Shift+I);
+    // pages must never trigger the DevTools relay.
+    if (action === 'devtools') return
     if (action !== 'escape') event.preventDefault()
     ipcRenderer.send('lenore:webview-shortcut', action)
   },

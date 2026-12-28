@@ -9074,6 +9074,23 @@ export class BrowserEngine {
     const wc = peek.webContents
     // SEC-01: sandboxed peek preview page view.
     registerSenderRole(wc, 'page')
+    // Live keyboard shortcuts for this page view resolve through the shared
+    // registry in main (same as tabs); scripted page events never reach here.
+    wc.on('before-input-event', (event, input) => {
+      this.noteLinkModifierInput(input)
+      if (input.type !== 'keyDown' || this.shortcutRecording) return
+      if (
+        this.runShortcutFromInput({
+          key: input.key,
+          control: input.control,
+          meta: input.meta,
+          alt: input.alt,
+          shift: input.shift
+        })
+      ) {
+        event.preventDefault()
+      }
+    })
     applyWebRtcPolicy(wc, isWebRtcLeakProtectionOn())
     // Peek previews load in the active Space's session with the same Shields
     // and fingerprinting guard as tabs (scoped to a synthetic tab id).
@@ -9257,6 +9274,23 @@ export class BrowserEngine {
     const wc = view.webContents
     // SEC-01: sandboxed page view inside the Lenore Mini window.
     registerSenderRole(wc, 'page')
+    // Live keyboard shortcuts for this page view resolve through the shared
+    // registry in main (same as tabs); scripted page events never reach here.
+    wc.on('before-input-event', (event, input) => {
+      this.noteLinkModifierInput(input)
+      if (input.type !== 'keyDown' || this.shortcutRecording) return
+      if (
+        this.runShortcutFromInput({
+          key: input.key,
+          control: input.control,
+          meta: input.meta,
+          alt: input.alt,
+          shift: input.shift
+        })
+      ) {
+        event.preventDefault()
+      }
+    })
     applyWebRtcPolicy(win.webContents, isWebRtcLeakProtectionOn())
     applyWebRtcPolicy(wc, isWebRtcLeakProtectionOn())
     // Registered with Shields so fingerprinting protection + tab-scoped
