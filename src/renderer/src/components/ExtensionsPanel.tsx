@@ -13,6 +13,11 @@ import {
   Trash2
 } from 'lucide-react'
 import type { InstalledExtension } from '../../../shared/types'
+import {
+  describeLimitedApiDetails,
+  describeLimitedApis,
+  limitedApisNote
+} from '../../../shared/extensionAction'
 import { ExtToggle } from './ExtToggle'
 
 interface ExtensionsPanelProps {
@@ -387,6 +392,15 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                         Could not load: {ext.loadError}
                       </div>
                     )}
+                    {ext.limitedApis && ext.limitedApis.length > 0 && (
+                      <div
+                        data-extension-limits-text={ext.id}
+                        title={limitedApisNote(ext.limitedApis)}
+                        className="text-[10.5px] text-amber-200/85 mt-1 whitespace-normal break-words"
+                      >
+                        Limited in Lenore: {describeLimitedApis(ext.limitedApis)}
+                      </div>
+                    )}
                     <div className="flex items-center flex-wrap gap-1.5 mt-2.5">
                       <button
                         onClick={() =>
@@ -502,6 +516,22 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                         {ext.optionsUrl ? 'Has options page' : 'No options page'}
                       </span>
                     </div>
+                    {ext.limitedApis && ext.limitedApis.length > 0 && (
+                      <div className="sm:col-span-2" data-extension-limits-details={ext.id}>
+                        <div className="text-zinc-500 mb-0.5">Limited APIs</div>
+                        <ul className="list-disc pl-4 space-y-0.5 text-[10.5px] text-amber-200/85">
+                          {describeLimitedApiDetails(ext.limitedApis).map((item) => (
+                            <li key={item.api} className="whitespace-normal break-words">
+                              <span className="font-mono text-amber-100/90">{item.api}</span> —{' '}
+                              {item.text}
+                            </li>
+                          ))}
+                        </ul>
+                        <div className="text-[10.5px] text-zinc-400 mt-0.5">
+                          Everything else runs normally.
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

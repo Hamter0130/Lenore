@@ -367,6 +367,8 @@ export const ExtensionsMenu: React.FC = () => {
   const [enabledOverrides, setEnabledOverrides] = useState<Record<string, boolean>>({})
   /** Bumped when a toggle settles so action info is refetched from the host. */
   const [infoNonce, setInfoNonce] = useState(0)
+  /** Per-row "Details" toggle for the plain-language limited-API breakdown. */
+  const [limitsOpen, setLimitsOpen] = useState<Record<string, boolean>>({})
   /** Rows fetched straight from the `lenore:extensions-list` IPC, used when the
    * snapshot's extension array comes back empty or out of sync with it. */
   const [ipcRows, setIpcRows] = useState<InstalledExtension[] | null>(null)
@@ -656,6 +658,10 @@ export const ExtensionsMenu: React.FC = () => {
     void window.lenore.showExtensionContextMenu(ext.id).catch(() => undefined)
   }
 
+  const toggleLimits = (id: string): void => {
+    setLimitsOpen((prev) => ({ ...prev, [id]: !prev[id] }))
+  }
+
   const toggleExtension = (ext: InstalledExtension, next: boolean): void => {
     if (togglingId) return
     const name = ext.name || 'Extension'
@@ -787,6 +793,7 @@ export const ExtensionsMenu: React.FC = () => {
           const limitedApis = loaded ? info?.limitedApis || [] : []
           const limitedNote = limitedApis.length ? limitedApisNote(limitedApis) : undefined
           const showLimits = Boolean(limitedNote && !actionIssue)
+          const limitsExpanded = Boolean(limitsOpen[ext.id])
           const rowTitle = info?.issue ? `${name} — ${info.issue}` : `${name} · ${clickHint}`
           const rowTitleWithLimits = showLimits
             ? `${rowTitle} — limited: ${describeLimitedApis(limitedApis)}`
@@ -806,8 +813,8 @@ export const ExtensionsMenu: React.FC = () => {
                 e.stopPropagation()
                 openMenu(ext)
               }}
-              className="flex items-center gap-0.5 pl-3 pr-1.5 py-[5px] hover:bg-white/[0.035] transition-colors duration-150 motion-reduce:transition-none"
             >
+              <div className="flex items-center gap-0.5 pl-3 pr-1.5 py-[5px] hover:bg-white/[0.035] transition-colors duration-150 motion-reduce:transition-none">
               <button
                 type="button"
                 data-extension-open={ext.id}
@@ -856,15 +863,6 @@ export const ExtensionsMenu: React.FC = () => {
                       className="block text-[9.5px] leading-[13px] text-amber-200/75 truncate"
                     >
                       {shortIssue(actionIssue)}
-                    </span>
-                  )}
-                  {showLimits && (
-                    <span
-                      data-extension-limits-text={ext.id}
-                      title={limitedNote}
-                      className="block text-[9.5px] leading-[13px] text-amber-200/75 truncate"
-                    >
-                      Limited in Lenore: {describeLimitedApis(limitedApis)}
                     </span>
                   )}
                   {loadError && (
@@ -936,6 +934,43 @@ export const ExtensionsMenu: React.FC = () => {
               >
                 <Ellipsis className="w-3.5 h-3.5" />
               </button>
+              </div>
+              {showLimits && (
+                <div className="px-3.5 pb-2 text-[9.5px] leading-[13px] text-amber-200/75">
+                  <div className="flex items-start gap-2">
+                    <span
+                      data-extension-limits-text={ext.id}
+                      title={limitedNote}
+                      className="flex-1 min-w-0 whitespace-normal break-words"
+                    >
+                      Limited in Lenore: {describeLimitedApis(limitedApis)}
+                    </span>
+                    <button
+                      type="button"
+                      data-extension-limits-toggle={ext.id}
+                      aria-expanded={limitsExpanded}
+                      aria-controls={`extension-limits-details-${ext.id}`}
+                      aria-label={`${limitsExpanded ? 'Hide' : 'Show'} limited API details for ${name}`}
+                      onClick={() => toggleLimits(ext.id)}
+                      className="shrink-0 rounded px-1.5 py-0.5 border border-amber-300/25 bg-amber-500/10 text-amber-100 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                    >
+                      {limitsExpanded ? 'Hide details' : 'Details'}
+                    </button>
+                  </div>
+                  <div
+                    id={`extension-limits-details-${ext.id}`}
+                    data-extension-limits-details={ext.id}
+                    hidden={!limitsExpanded}
+                    className="mt-1 space-y-0.5"
+                  >
+                    {limitedNote && (
+                      <div className="whitespace-normal break-words" data-extension-limits-full={ext.id}>
+                        {limitedNote}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )
         })}

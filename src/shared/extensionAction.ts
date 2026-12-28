@@ -126,20 +126,71 @@ export function extensionCountLabel(counts: ExtensionCounts): string {
   return parts.join(' · ')
 }
 
+/**
+ * Plain-language explanation for each limited API: what an extension loses in
+ * Lenore, without jargon like "stubbed" or "not wired".
+ */
+export const LIMITED_API_DESCRIPTIONS: Record<LimitedExtensionApi, string> = {
+  cookies:
+    'Reading or setting cookies directly is not available; sites still keep their own sign-ins in Lenore’s cookie jar.',
+  contextMenus: 'Right-click menu items added by the extension are not shown.',
+  alarms: 'Timed background tasks scheduled by the extension do not fire.',
+  notifications: 'System notifications from the extension are not shown.',
+  webNavigation: 'Callbacks for page loads and navigations do not fire.',
+  declarativeNetRequest:
+    'Network request blocking, redirects, and header changes requested by the extension are not applied.',
+  identity: 'Google sign-in and account token requests are not available.',
+  idle: 'Detecting when the computer is idle or locked is not available.',
+  power: 'Battery and power-state information is not available.',
+  session: 'Restoring the extension’s tab or window state after a restart is not available.',
+  topSites: 'Reading the most-visited sites list is not available.',
+  sidePanel: 'The extension’s side panel cannot open because Lenore has no Chrome side panel.',
+  offscreen: 'Offscreen documents do not run.',
+  commands: 'Keyboard shortcuts declared by the extension are not registered.'
+}
+
+/** Plain-language sentence for one limited API, or undefined for an unknown name. */
+export function limitedApiDescription(api: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(LIMITED_API_DESCRIPTIONS, api)
+    ? LIMITED_API_DESCRIPTIONS[api as LimitedExtensionApi]
+    : undefined
+}
+
+export interface LimitedApiDetail {
+  api: string
+  text: string
+}
+
+/** Per-API plain-language details, in the given order, skipping unknown names. */
+export function describeLimitedApiDetails(list: readonly string[]): LimitedApiDetail[] {
+  const out: LimitedApiDetail[] = []
+  for (const api of list) {
+    const text = limitedApiDescription(api)
+    if (text) out.push({ api, text })
+  }
+  return out
+}
+
 /** Concise list for chips/notes, e.g. "cookies, contextMenus". */
 export function describeLimitedApis(list: readonly string[]): string {
   return list.join(', ')
 }
 
 /**
- * Tooltip sentence for a row/icon. Explains that only the listed APIs are
- * affected instead of implying the whole extension is broken.
+ * Full plain-language note for a row/icon: names each limited API and explains
+ * what will not work, then reassures that the rest of the extension runs.
+ * Callers must render it wrapped in the DOM, not title-only or truncated.
  */
 export function limitedApisNote(list: readonly string[]): string | undefined {
   if (!list.length) return undefined
-  return `Limited in Lenore: ${list.join(', ')} ${
-    list.length === 1 ? 'is' : 'are'
-  } stubbed or not wired, so extension features that rely on ${
-    list.length === 1 ? 'it' : 'them'
-  } will not work. Everything else runs normally.`
+  const details = describeLimitedApiDetails(list)
+  if (!details.length) {
+    return `Limited in Lenore: ${list.join(', ')} ${
+      list.length === 1 ? 'is' : 'are'
+    } not available, so extension features that rely on ${
+      list.length === 1 ? 'it' : 'them'
+    } will not work. Everything else runs normally.`
+  }
+  const body = details.map((item) => `${item.api} — ${item.text}`).join(' ')
+  return `Limited in Lenore: ${body} Everything else runs normally.`
 }

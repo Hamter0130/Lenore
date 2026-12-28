@@ -8,10 +8,13 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   actionKindOf,
+  describeLimitedApiDetails,
   describeLimitedApis,
   extensionCountLabel,
   extensionCounts,
+  LIMITED_API_DESCRIPTIONS,
   LIMITED_EXTENSION_APIS,
+  limitedApiDescription,
   limitedApisNote,
   limitedApisOf,
   limitedApisProp
@@ -173,18 +176,75 @@ test('limitedApisOf lists only declared stubbed/unwired APIs, in canonical order
 test('describeLimitedApis / limitedApisNote / limitedApisProp produce concise honest text', () => {
   assert.equal(describeLimitedApis(['cookies', 'contextMenus']), 'cookies, contextMenus')
   assert.equal(describeLimitedApis([]), '')
-  assert.equal(
-    limitedApisNote(['cookies']),
-    'Limited in Lenore: cookies is stubbed or not wired, so extension features that rely on it will not work. Everything else runs normally.'
-  )
-  assert.equal(
-    limitedApisNote(['cookies', 'contextMenus']),
-    'Limited in Lenore: cookies, contextMenus are stubbed or not wired, so extension features that rely on them will not work. Everything else runs normally.'
-  )
+  const cookieNote = limitedApisNote(['cookies'])
+  assert.ok(cookieNote)
+  assert.match(cookieNote, /^Limited in Lenore: cookies — /)
+  assert.ok(cookieNote.includes(LIMITED_API_DESCRIPTIONS.cookies))
+  assert.ok(cookieNote.endsWith('Everything else runs normally.'))
+  assert.doesNotMatch(cookieNote, /stubbed|not wired/i)
+  const multi = limitedApisNote(['cookies', 'contextMenus'])
+  assert.ok(multi)
+  assert.ok(multi.indexOf('cookies — ') < multi.indexOf('contextMenus — '))
+  assert.ok(multi.includes(LIMITED_API_DESCRIPTIONS.contextMenus))
+  // Unknown API names still produce a coherent note instead of "undefined".
+  const unknown = limitedApisNote(['someFutureApi'])
+  assert.match(unknown, /^Limited in Lenore: someFutureApi is not available/)
+  assert.doesNotMatch(unknown, /undefined/)
   assert.equal(limitedApisNote([]), undefined)
   // Optional-field form omits the field when nothing is limited.
   assert.equal(limitedApisProp({ permissions: ['storage'] }), undefined)
   assert.deepEqual(limitedApisProp({ permissions: ['cookies'] }), ['cookies'])
+})
+
+test('every limited API has its own plain-language description', () => {
+  assert.deepEqual(
+    Object.keys(LIMITED_API_DESCRIPTIONS).sort(),
+    [...LIMITED_EXTENSION_APIS].sort()
+  )
+  for (const api of LIMITED_EXTENSION_APIS) {
+    const text = limitedApiDescription(api)
+    assert.equal(typeof text, 'string', api)
+    assert.ok(text.length > 20, api)
+    assert.doesNotMatch(text, /stubbed|not wired/i, api)
+    assert.equal(describeLimitedApiDetails([api])[0].api, api)
+    assert.equal(describeLimitedApiDetails([api])[0].text, text)
+  }
+  assert.equal(limitedApiDescription('webRequest'), undefined)
+  assert.equal(limitedApiDescription('__proto__'), undefined)
+  assert.deepEqual(
+    describeLimitedApiDetails(['cookies', 'nope', 'alarms']).map((d) => d.api),
+    ['cookies', 'alarms']
+  )
+})
+
+test('limited notes are wrapped in the DOM with a keyboard/touch accessible Details toggle', () => {
+  // Menu row: summary is wrapped (no truncate) and the full note lives in the
+  // DOM (hidden until expanded) instead of only in a title attribute.
+  const limitsBlock = sliceBetween(
+    menu,
+    '{showLimits && (\n                <div className="px-3.5 pb-2',
+    '</div>\n              )}'
+  )
+  assert.match(limitsBlock, /data-extension-limits-text=\{ext\.id\}/)
+  assert.doesNotMatch(limitsBlock, /\btruncate\b/)
+  assert.match(limitsBlock, /whitespace-normal break-words/)
+  assert.match(limitsBlock, /data-extension-limits-toggle=\{ext\.id\}/)
+  assert.match(limitsBlock, /aria-expanded=\{limitsExpanded\}/)
+  assert.match(limitsBlock, /aria-controls=\{`extension-limits-details-\$\{ext\.id\}`\}/)
+  assert.match(limitsBlock, /onClick=\{\(\) => toggleLimits\(ext\.id\)\}/)
+  assert.match(limitsBlock, /focus-visible:ring-2/)
+  assert.match(limitsBlock, /data-extension-limits-full=\{ext\.id\}/)
+  assert.match(limitsBlock, /hidden=\{!limitsExpanded\}/)
+  assert.match(limitsBlock, /\{limitedNote\}/)
+  // Panel: wrapped summary plus per-API plain-language details in the
+  // expanded card details.
+  const panel = read('../src/renderer/src/components/ExtensionsPanel.tsx')
+  const panelSummary = sliceBetween(panel, 'data-extension-limits-text={ext.id}', '</div>')
+  assert.match(panelSummary, /whitespace-normal break-words/)
+  assert.doesNotMatch(panelSummary, /\btruncate\b/)
+  assert.match(panel, /data-extension-limits-details=\{ext\.id\}/)
+  assert.match(panel, /describeLimitedApiDetails\(ext\.limitedApis\)/)
+  assert.match(panel, /Everything else runs normally\./)
 })
 
 test('InstalledExtension and ExtensionActionInfo carry limitedApis; host fills all paths', () => {
