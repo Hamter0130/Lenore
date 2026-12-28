@@ -1756,44 +1756,84 @@ export class VaultManager {
    * SHA-256 captured at preview (so a replaced/edited file is never deleted).
    */
   async csvDelete(importIdInput: unknown, confirmInput: unknown): Promise<VaultCsvDeleteResult> {
-    const cleanup = this.csvCleanup
-    if (
-      !cleanup ||
-      typeof importIdInput !== 'string' ||
-      importIdInput.length === 0 ||
-      importIdInput !== cleanup.id
-    ) {
-      return { ok: false, error: 'invalid-input' }
-    }
-    if (confirmInput !== true) return { ok: false, error: 'confirmation-required' }
-    if (await pathInsideDirResolved(cleanup.path, this.dir)) {
-      return { ok: false, error: 'invalid-input' }
-    }
-    let current: Awaited<ReturnType<VaultFs['readFileBounded']>>
-    try {
-      current = await this.fs.readFileBounded(cleanup.path, MAX_CSV_BYTES)
-    } catch {
-      return { ok: false, error: 'io-error' }
-    }
-    if (this.unlocked === null || this.csvCleanup !== cleanup) {
-      return { ok: false, error: this.unlocked === null ? 'locked' : 'invalid-input' }
-    }
-    if (!current.exists) {
-      this.csvCleanup = null
+    const generation = this.lockGeneration
+    return this.enqueue(async (): Promise<VaultCsvDeleteResult> => {
+      const cleanup = this.csvCleanup
+      if (
+        !cleanup ||
+        typeof importIdInput !== 'string' ||
+        importIdInput.length === 0 ||
+        importIdInput !== cleanup.id
+      ) {
+        return { ok: false, error: 'invalid-input' }
+      }
+      if (confirmInput !== true) return { ok: false, error: 'confirmation-required' }
+
+      const stateError = (): 'locked' | 'invalid-input' | null => {
+        if (generation !== this.lockGeneration || this.unlocked === null) return 'locked'
+        if (this.csvCleanup !== cleanup) return 'invalid-input'
+        return null
+      }
+
+      // Path, lock state and content hash are checked here; the caller runs
+      // this again immediately before unlinking so a swapped file is refused.
+      const verifyTarget = async (): Promise<
+        | { ok: false; error: 'locked' | 'invalid-input' | 'io-error' | 'file-changed' }
+        | { ok: true; gone: boolean }
+      > => {
+        const blocked = stateError()
+        if (blocked) return { ok: false, error: blocked }
+        if (await pathInsideDirResolved(cleanup.path, this.dir)) {
+          return { ok: false, error: 'invalid-input' }
+        }
+        const blockedAfterPath = stateError()
+        if (blockedAfterPath) return { ok: false, error: blockedAfterPath }
+        let current: Awaited<ReturnType<VaultFs['readFileBounded']>>
+        try {
+          current = await this.fs.readFileBounded(cleanup.path, MAX_CSV_BYTES)
+        } catch {
+          return { ok: false, error: 'io-error' }
+        }
+        const blockedAfterRead = stateError()
+        if (blockedAfterRead) return { ok: false, error: blockedAfterRead }
+        if (!current.exists) return { ok: true, gone: true }
+        if (
+          current.tooLarge ||
+          !current.bytes ||
+          sha256Hex(current.bytes) !== cleanup.sha256
+        ) {
+          return { ok: false, error: 'file-changed' }
+        }
+        return { ok: true, gone: false }
+      }
+
+      const clearGone = async (): Promise<VaultCsvDeleteResult> => {
+        this.csvCleanup = null
+        await clearCsvCleanup({ dir: this.dir, fs: this.fs })
+        return { ok: true, deleted: false }
+      }
+
+      const first = await verifyTarget()
+      if (!first.ok) return { ok: false, error: first.error }
+      if (first.gone) return clearGone()
+
+      // Re-verify immediately before the unlink to close the gap between the
+      // hash check and deletion.
+      const second = await verifyTarget()
+      if (!second.ok) return { ok: false, error: second.error }
+      if (second.gone) return clearGone()
+
+      const blocked = stateError()
+      if (blocked) return { ok: false, error: blocked }
+      try {
+        await this.fs.unlink(cleanup.path)
+      } catch {
+        return { ok: false, error: 'io-error' }
+      }
+      if (this.csvCleanup === cleanup) this.csvCleanup = null
       await clearCsvCleanup({ dir: this.dir, fs: this.fs })
-      return { ok: true, deleted: false }
-    }
-    if (current.tooLarge || !current.bytes || sha256Hex(current.bytes) !== cleanup.sha256) {
-      return { ok: false, error: 'file-changed' }
-    }
-    try {
-      await this.fs.unlink(cleanup.path)
-    } catch {
-      return { ok: false, error: 'io-error' }
-    }
-    if (this.csvCleanup === cleanup) this.csvCleanup = null
-    await clearCsvCleanup({ dir: this.dir, fs: this.fs })
-    return { ok: true, deleted: true, fileName: cleanup.fileName }
+      return { ok: true, deleted: true, fileName: cleanup.fileName }
+    })
   }
 
   // --- auth operations -----------------------------------------------------

@@ -510,6 +510,58 @@ test('manager refuses CSV delete when the file changed since preview and succeed
   }
 }))
 
+test('manager refuses CSV delete when the file changes between hash verification and unlink', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-delete-race-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const sidecarPath = join(vaultDir, 'vault.csv-cleanup')
+    const csvPath = join(work, 'cleanup-race.csv')
+    const original = 'name,url,username,password\nRace,https://race.example.test/login,u,FAKE-RACE-PW\n'
+    const changed = original + 'Extra,https://extra.example.test/,x,FAKE-EXTRA-PW\n'
+    writeFileSync(csvPath, original)
+
+    let swapArmed = false
+    const fs = makeCsvHookedFs({
+      after: async (name, args, result) => {
+        if (
+          swapArmed &&
+          name === 'readFileBounded' &&
+          String(args[0]) === csvPath &&
+          result &&
+          result.exists
+        ) {
+          swapArmed = false
+          writeFileSync(csvPath, changed)
+        }
+      }
+    })
+    const { manager } = makeCsvSetup(vaultDir, csvPath, { fs })
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    const preview = await manager.csvPreview()
+    assert.equal(preview.picked, true)
+    const applied = await manager.csvApply(preview.importId)
+    assert.equal(applied.ok, true, JSON.stringify(applied))
+    const cleanup = await manager.getCsvCleanup()
+    assert.deepEqual(cleanup, {
+      ok: true,
+      cleanup: { importId: preview.importId, fileName: 'cleanup-race.csv' }
+    })
+
+    // Replace the file immediately after the verification read: deletion must
+    // re-verify right before unlinking and refuse to remove the changed file.
+    swapArmed = true
+    assert.deepEqual(await manager.csvDelete(preview.importId, true), {
+      ok: false,
+      error: 'file-changed'
+    })
+    assert.equal(readFileSync(csvPath, 'utf8'), changed, 'changed file must not be deleted')
+    assert.deepEqual(await manager.getCsvCleanup(), cleanup)
+    assert.equal(existsSync(sidecarPath), true)
+  } finally {
+    removeDir(work)
+  }
+}))
+
 test('manager requires a new preview when the vault changes after preview', withTempDir(async (dir) => {
   const work = makeTempDir('lenore-csv-stale-')
   try {
