@@ -554,7 +554,13 @@ function vaultSearchTokens(raw: string | null | undefined): string[] {
 }
 
 function vaultHasSearchToken(raw: string | null | undefined): boolean {
-  return vaultSearchTokens(raw).some((word) => word === 'search' || word.startsWith('search'))
+  return vaultSearchTokens(raw).some(
+    (word) =>
+      word === 'search' ||
+      word.startsWith('search') ||
+      word === 'query' ||
+      word.startsWith('query')
+  )
 }
 
 function vaultElementSearchAttrs(el: Element): boolean {
@@ -598,6 +604,7 @@ function vaultIsSearchControl(el: Element): boolean {
     if (vaultInSearchLandmark(el)) return true
     if (el instanceof HTMLFormElement && vaultFormLooksLikeSearch(el)) return true
     if (el instanceof HTMLInputElement) {
+      if ((el.getAttribute('name') || '').trim().toLowerCase() === 'q') return true
       if (el.type === 'search') return true
       if ((el.getAttribute('enterkeyhint') || '').toLowerCase() === 'search') return true
       if (el.form && vaultFormLooksLikeSearch(el.form)) return true
@@ -627,12 +634,11 @@ function vaultKindOf(el: Element): 'username' | 'password' | null {
   if (!(el instanceof HTMLInputElement)) return null
   if (vaultInSearchLandmark(el)) return null
   const type = el.type
-  if (type === 'password') return 'password'
-  if (type === 'text' || type === 'email' || type === 'tel') {
-    if (vaultIsSearchControl(el)) return null
-    return 'username'
-  }
-  return null
+  if (type !== 'password' && type !== 'text' && type !== 'email' && type !== 'tel') return null
+  // A password or text input whose own label/form/attributes read as search
+  // is never a login field, even outside a <search>/role=search landmark.
+  if (vaultIsSearchControl(el)) return null
+  return type === 'password' ? 'password' : 'username'
 }
 
 function vaultIsVisible(el: HTMLInputElement): boolean {
@@ -672,7 +678,7 @@ function vaultPasswordFieldsIn(scope: Element): HTMLInputElement[] {
     if (
       node instanceof HTMLInputElement &&
       node.type === 'password' &&
-      !vaultInSearchLandmark(node)
+      !vaultIsSearchControl(node)
     ) {
       out.push(node)
     }

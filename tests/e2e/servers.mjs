@@ -194,6 +194,13 @@ const SEARCH_LIKE_BODY = `<header><span class="logo"></span><strong>Lenore Video
     <div class="field"><input id="quick-search" name="search_query" type="text" placeholder="Search" aria-label="Search"></div>
     <button type="submit" id="quick-search-btn" aria-label="Search">Search</button>
   </div>
+  <div class="card" id="bare-query-card">
+    <h1>Query field</h1>
+    <form id="bare-query-form" action="/results" method="get" novalidate>
+      <div class="field"><input id="field-q" name="q" type="text" placeholder="Type here"></div>
+      <button type="submit" id="go-btn">Go</button>
+    </form>
+  </div>
   <div class="card" id="login-card">
     <h1>Sign in</h1>
     <p class="sub">Same page login form.</p>
@@ -206,10 +213,25 @@ const SEARCH_LIKE_BODY = `<header><span class="logo"></span><strong>Lenore Video
 </main>`
 
 const SEARCH_LIKE_SCRIPT = `
-  ['search-form', 'site-search-form', 'login-form'].forEach(function (id) {
+  ['search-form', 'site-search-form', 'login-form', 'bare-query-form'].forEach(function (id) {
     var form = document.getElementById(id);
     if (form) form.addEventListener('submit', function (e) { e.preventDefault(); });
   });
+`
+
+const SEARCH_PASSWORD_BODY = `<main>
+  <div class="card" id="secret-card">
+    <h1>Password field with a search label</h1>
+    <form id="secret-form" action="/results" method="get" novalidate>
+      <div class="field"><label for="secret-note">Search passphrase</label><input id="secret-note" name="secret_note" type="password" placeholder="Search passphrase"></div>
+      <button type="submit" id="go-btn">Go</button>
+    </form>
+  </div>
+</main>`
+
+const SEARCH_PASSWORD_SCRIPT = `
+  var sf = document.getElementById('secret-form');
+  if (sf) sf.addEventListener('submit', function (e) { e.preventDefault(); });
 `
 
 const DONE_BODY = `<header><span class="logo"></span><strong>Acme Account</strong></header>
@@ -261,6 +283,9 @@ function handler(req, res) {
   }
   if (url.pathname === '/search-like') {
     return send(page({ title: 'Lenore Video', body: SEARCH_LIKE_BODY, script: SEARCH_LIKE_SCRIPT }))
+  }
+  if (url.pathname === '/search-password-like') {
+    return send(page({ title: 'Lenore Video', body: SEARCH_PASSWORD_BODY, script: SEARCH_PASSWORD_SCRIPT }))
   }
   if (url.pathname === '/signup') {
     return send(page({ title: 'Acme Account', body: SIGNUP_BODY, script: SIGNUP_SCRIPT }))

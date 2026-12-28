@@ -548,7 +548,7 @@ async function searchField(ctx) {
 
     // type=search, search-named form input and formless search input.
     await A.clickSelector(tab, 'h1')
-    for (const sel of ['#search-mobile', '#site-search', '#quick-search']) {
+    for (const sel of ['#search-mobile', '#site-search', '#quick-search', '#field-q']) {
       await A.focusByClick(tab, sel)
       await H.expectNoOverlay(s.tracker, 700)
       await A.clickSelector(tab, 'h1')
@@ -603,6 +603,18 @@ async function searchField(ctx) {
     await H.overlayClickRow(s.tracker, 'suggestions', 'alice@example.test')
     await H.waitPageValues(tab2, { '#pass': 'FAKE-PASSWORD-SEARCH-1' })
     assert.equal(await A.pageValue(tab2, '#username-hidden'), 'alice@example.test')
+
+    // A password input whose own label/placeholder says "search", outside any
+    // search landmark, is not a login field and must not open hints or offers.
+    const tPw = A.tag('searchpw')
+    await A.newTab(s.shell, 'https://localhost:8443/search-password-like?t=' + tPw)
+    const tabPw = await A.connectTab(s.port, 't=' + tPw)
+    await waitFor(async () => Boolean(await tabPw.eval("Boolean(document.querySelector('#secret-note'))")), {
+      label: 'search-password-like page',
+      timeout: 10000
+    })
+    await A.focusByClick(tabPw, '#secret-note')
+    await H.expectNoOverlay(s.tracker, 900)
   } finally {
     await H.stopApp(s)
   }
