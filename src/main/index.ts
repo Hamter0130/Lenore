@@ -1397,6 +1397,10 @@ function registerIpc(eng: BrowserEngine): void {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
     return vaultManager.csvCancel(asObject(payload).importId)
   })
+  handle('vault:csv-cleanup', () => {
+    if (!vaultManager) return { ok: false, error: 'unavailable' }
+    return vaultManager.getCsvCleanup()
+  })
   handle('vault:csv-delete', (_e, payload: unknown) => {
     if (!vaultManager) return { ok: false, error: 'unavailable' }
     const p = asObject(payload)

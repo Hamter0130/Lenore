@@ -1,6 +1,7 @@
 // Atomic vault storage core. Files live in one directory:
 //   vault.json         primary encrypted envelope
 //   vault.bak.json     previous authenticated encrypted generation
+//   vault.csv-cleanup  encrypted main-only last-import cleanup record
 //   *.tmp              only during an atomic replace (ciphertext only)
 //
 // Every multi-step write is ordered so an interruption at ANY step leaves a
@@ -11,18 +12,22 @@ import { promises as nodeFs } from 'node:fs'
 import { join } from 'node:path'
 import { VaultError, asIoError, isVaultError } from './errors.ts'
 import {
+  MAX_CSV_CLEANUP_FILE_BYTES,
   MAX_ENVELOPE_BYTES,
   validateExistingPassword,
   validateNewPassword,
   validateVaultPayload,
   passwordToBuffer,
+  type CsvCleanupRecord,
   type KdfSpec,
   type VaultEnvelope,
   type VaultPayload
 } from './limits.ts'
 import {
+  openCsvCleanupWithKey,
   openEnvelope,
   openEnvelopeWithKey,
+  sealCsvCleanupWithKey,
   sealPayload,
   sealPayloadWithKey
 } from './crypto.ts'
@@ -32,6 +37,8 @@ export const PRIMARY_FILE = 'vault.json'
 export const BACKUP_FILE = 'vault.bak.json'
 export const PRIMARY_TMP_FILE = 'vault.json.tmp'
 export const BACKUP_TMP_FILE = 'vault.bak.json.tmp'
+export const CSV_CLEANUP_FILE = 'vault.csv-cleanup'
+export const CSV_CLEANUP_TMP_FILE = 'vault.csv-cleanup.tmp'
 
 export interface VaultState {
   hasPrimary: boolean
@@ -191,12 +198,16 @@ export function vaultPaths(dir: string): {
   backup: string
   primaryTmp: string
   backupTmp: string
+  csvCleanup: string
+  csvCleanupTmp: string
 } {
   return {
     primary: join(dir, PRIMARY_FILE),
     backup: join(dir, BACKUP_FILE),
     primaryTmp: join(dir, PRIMARY_TMP_FILE),
-    backupTmp: join(dir, BACKUP_TMP_FILE)
+    backupTmp: join(dir, BACKUP_TMP_FILE),
+    csvCleanup: join(dir, CSV_CLEANUP_FILE),
+    csvCleanupTmp: join(dir, CSV_CLEANUP_TMP_FILE)
   }
 }
 
@@ -311,6 +322,83 @@ export async function readBackupBytes(
   options: StoreOptions = {}
 ): Promise<Buffer> {
   return readBounded(resolveFs(options), vaultPaths(dir).backup, 'backup-missing')
+}
+
+export interface SaveCsvCleanupOptions extends StoreOptions {
+  dir: string
+  /** Unlocked vault key; the sidecar is encrypted with it and never plaintext. */
+  key: Buffer
+  cleanup: CsvCleanupRecord
+}
+
+/**
+ * Atomically persist the main-only cleanup record (opaque import id, CSV
+ * path, base file name) encrypted under the unlocked vault key. A failure
+ * leaves the previous sidecar intact and removes only our temp file.
+ */
+export async function saveCsvCleanup(options: SaveCsvCleanupOptions): Promise<void> {
+  const fs = resolveFs(options)
+  const paths = vaultPaths(options.dir)
+  const bytes = sealCsvCleanupWithKey(options.cleanup, options.key)
+  try {
+    await fs.ensureDir(options.dir)
+  } catch (error) {
+    throw asIoError(error)
+  }
+  try {
+    await writeTmpAndSync(fs, paths.csvCleanupTmp, bytes)
+    await fs.rename(paths.csvCleanupTmp, paths.csvCleanup)
+    await fs.fsyncDir(options.dir)
+  } catch (error) {
+    try {
+      await fs.unlink(paths.csvCleanupTmp)
+    } catch {
+      // best effort; the failed write did not replace any prior sidecar
+    }
+    throw isVaultError(error) ? error : asIoError(error)
+  }
+}
+
+/**
+ * Read and authenticate the cleanup sidecar. Missing, oversized, tampered or
+ * wrong-key records return null so a damaged sidecar can never block unlock.
+ */
+export async function loadCsvCleanup(options: {
+  dir: string
+  key: Buffer
+  fs?: VaultFs
+}): Promise<CsvCleanupRecord | null> {
+  const fs = options.fs ?? nodeVaultFs
+  const paths = vaultPaths(options.dir)
+  let read: BoundedRead
+  try {
+    read = await fs.readFileBounded(paths.csvCleanup, MAX_CSV_CLEANUP_FILE_BYTES)
+  } catch {
+    return null
+  }
+  if (!read.exists || read.tooLarge || !read.bytes) return null
+  if (read.bytes.byteLength > MAX_CSV_CLEANUP_FILE_BYTES) return null
+  try {
+    return openCsvCleanupWithKey(read.bytes, options.key)
+  } catch {
+    return null
+  }
+}
+
+/** Best-effort removal of the cleanup sidecar and any interrupted temp file. */
+export async function clearCsvCleanup(options: { dir: string; fs?: VaultFs }): Promise<void> {
+  const fs = options.fs ?? nodeVaultFs
+  const paths = vaultPaths(options.dir)
+  try {
+    await fs.unlink(paths.csvCleanup)
+  } catch {
+    // best effort; deletion of the CSV already succeeded or is being reset
+  }
+  try {
+    await fs.unlink(paths.csvCleanupTmp)
+  } catch {
+    // best effort
+  }
 }
 
 export interface CreateVaultOptions extends StoreOptions {

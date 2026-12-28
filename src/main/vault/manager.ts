@@ -8,15 +8,18 @@ import { realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { VaultError, isVaultError } from './errors.ts'
 import {
+  clearCsvCleanup,
   createVault,
   changeMasterPassword,
   getVaultState,
   importVault,
+  loadCsvCleanup,
   nodeVaultFs,
   openPrimary,
   readPrimaryBytes,
   reconcileBackupAfterUnlock,
   restoreFromBackup,
+  saveCsvCleanup,
   saveVault,
   type VaultFs
 } from './store.ts'
@@ -32,6 +35,7 @@ import {
   MAX_URL_CHARS,
   MAX_USERNAME_CHARS,
   parseEnvelope,
+  type CsvCleanupRecord,
   type KdfSpec,
   type VaultEntry,
   type VaultPayload
@@ -68,6 +72,7 @@ import type {
   VaultLockReason,
   VaultCsvApplyResult,
   VaultCsvCancelResult,
+  VaultCsvCleanupResult,
   VaultCsvDeleteResult,
   VaultCsvFormat,
   VaultCsvPreviewResult,
@@ -137,6 +142,14 @@ interface CsvCleanup {
   id: string
   path: string
   fileName: string
+}
+
+function csvCleanupRecord(cleanup: CsvCleanup): CsvCleanupRecord {
+  return { importId: cleanup.id, path: cleanup.path, fileName: cleanup.fileName }
+}
+
+function csvCleanupFromRecord(record: CsvCleanupRecord): CsvCleanup {
+  return { id: record.importId, path: record.path, fileName: record.fileName }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -526,6 +539,30 @@ export class VaultManager {
   private clearCsvState(): void {
     this.clearPendingCsv()
     this.csvCleanup = null
+  }
+
+  /**
+   * Persist the last-import cleanup token in the encrypted vault-key sidecar,
+   * or clear any stale sidecar when there is no token. Encryption happens
+   * synchronously before the first await, so a concurrent lock cannot zero
+   * the key mid-seal. Failures never fail the vault operation; the in-memory
+   * token still covers the current session and a stale sidecar is removed.
+   */
+  private async persistCleanupSidecar(key: Buffer, cleanup: CsvCleanup | null): Promise<void> {
+    if (cleanup) {
+      try {
+        await saveCsvCleanup({
+          dir: this.dir,
+          key,
+          cleanup: csvCleanupRecord(cleanup),
+          fs: this.fs
+        })
+        return
+      } catch {
+        // Fall through and clear any stale sidecar encrypted under an old key.
+      }
+    }
+    await clearCsvCleanup({ dir: this.dir, fs: this.fs })
   }
 
   /** Cancel the in-flight auth operation and any picked import file. */
@@ -1422,6 +1459,10 @@ export class VaultManager {
       if (imported === 0 && updated === 0) {
         this.clearPendingCsv()
         this.csvCleanup = cleanup
+        await this.persistCleanupSidecar(state.key, cleanup)
+        if (generation !== this.lockGeneration || this.unlocked !== state) {
+          return { ok: false, error: 'locked' }
+        }
         this.touchActivity()
         return { ok: true, imported: 0, updated: 0, counts, backupCreated: false }
       }
@@ -1457,6 +1498,10 @@ export class VaultManager {
       this.touchActivity()
       this.clearPendingCsv()
       this.csvCleanup = cleanup
+      await this.persistCleanupSidecar(state.key, cleanup)
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
+      }
       this.emitChanged()
       return {
         ok: true,
@@ -1465,6 +1510,21 @@ export class VaultManager {
         counts,
         backupCreated: saved.backupPromoted
       }
+    })
+  }
+
+  /**
+   * Describe the last imported CSV still awaiting cleanup. Only the opaque
+   * import token and base file name leave main; the path never does.
+   */
+  getCsvCleanup(): Promise<VaultCsvCleanupResult> {
+    const cleanup = this.csvCleanup
+    if (this.unlocked === null || !cleanup) {
+      return Promise.resolve({ ok: true, cleanup: null })
+    }
+    return Promise.resolve({
+      ok: true,
+      cleanup: { importId: cleanup.id, fileName: cleanup.fileName }
     })
   }
 
@@ -1506,6 +1566,7 @@ export class VaultManager {
       return { ok: false, error: 'io-error' }
     }
     if (this.csvCleanup === cleanup) this.csvCleanup = null
+    await clearCsvCleanup({ dir: this.dir, fs: this.fs })
     return { ok: true, deleted: true, fileName: cleanup.fileName }
   }
 
@@ -1527,11 +1588,13 @@ export class VaultManager {
           now: this.nowDate(),
           signal: controller.signal
         })
+        await clearCsvCleanup({ dir: this.dir, fs: this.fs })
         if (generation !== this.lockGeneration) {
           created.key.fill(0)
           return { ok: false, error: 'locked' }
         }
         this.pendingImport = null
+        this.csvCleanup = null
         this.adoptUnlocked(created.key, kdf, { entries: [] })
         this.resetAuthRateLimit()
         this.emitChanged()
@@ -1578,7 +1641,17 @@ export class VaultManager {
           opened.key.fill(0)
           return { ok: false, error: 'locked' }
         }
+        const loadedCleanup = await loadCsvCleanup({
+          dir: this.dir,
+          key: opened.key,
+          fs: this.fs
+        })
+        if (generation !== this.lockGeneration) {
+          opened.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
         this.pendingImport = null
+        this.csvCleanup = loadedCleanup ? csvCleanupFromRecord(loadedCleanup) : null
         this.adoptUnlocked(opened.key, opened.kdf, opened.payload)
         this.resetAuthRateLimit()
         this.emitChanged()
@@ -1610,6 +1683,7 @@ export class VaultManager {
         })
         if (generation !== this.lockGeneration) {
           changed.key.fill(0)
+          await clearCsvCleanup({ dir: this.dir, fs: this.fs })
           return { ok: false, error: 'locked' }
         }
         let payload: VaultPayload
@@ -1622,8 +1696,15 @@ export class VaultManager {
           changed.key.fill(0)
           return { ok: false, error: this.failAuth(error, generation) }
         }
+        const cleanup = this.csvCleanup
+        await this.persistCleanupSidecar(changed.key, cleanup)
+        if (generation !== this.lockGeneration) {
+          changed.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
         this.pendingImport = null
         this.adoptUnlocked(changed.key, effectiveKdf, payload)
+        this.csvCleanup = cleanup
         this.resetAuthRateLimit()
         this.emitChanged()
         return { ok: true }
@@ -1659,8 +1740,29 @@ export class VaultManager {
           restored.key.fill(0)
           return { ok: false, error: this.failAuth(error, generation) }
         }
+        const cleanup = this.csvCleanup
+        let restoredCleanup: CsvCleanup | null
+        if (cleanup) {
+          await this.persistCleanupSidecar(restored.key, cleanup)
+          restoredCleanup = cleanup
+        } else {
+          const record = await loadCsvCleanup({
+            dir: this.dir,
+            key: restored.key,
+            fs: this.fs
+          })
+          restoredCleanup = record ? csvCleanupFromRecord(record) : null
+          if (!restoredCleanup) {
+            await clearCsvCleanup({ dir: this.dir, fs: this.fs })
+          }
+        }
+        if (generation !== this.lockGeneration) {
+          restored.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
         this.pendingImport = null
         this.adoptUnlocked(restored.key, kdf, restored.payload)
+        this.csvCleanup = restoredCleanup
         this.resetAuthRateLimit()
         this.emitChanged()
         return { ok: true }
@@ -1759,6 +1861,7 @@ export class VaultManager {
           now: this.nowDate(),
           signal: controller.signal
         })
+        await clearCsvCleanup({ dir: this.dir, fs: this.fs })
         if (generation !== this.lockGeneration) {
           imported.key.fill(0)
           return { ok: false, error: 'locked' }
@@ -1771,6 +1874,7 @@ export class VaultManager {
           return { ok: false, error: this.failAuth(error, generation) }
         }
         this.pendingImport = null
+        this.csvCleanup = null
         this.adoptUnlocked(imported.key, kdf, imported.payload)
         this.resetAuthRateLimit()
         this.emitChanged()

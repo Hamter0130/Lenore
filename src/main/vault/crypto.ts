@@ -7,6 +7,7 @@ import { VaultError, isVaultError } from './errors.ts'
 import {
   KEY_BYTES,
   MAX_CIPHERTEXT_BYTES,
+  MAX_CSV_CLEANUP_FILE_BYTES,
   MAX_ENVELOPE_BYTES,
   NONCE_BYTES,
   TAG_BYTES,
@@ -14,7 +15,9 @@ import {
   buildVaultHeader,
   kdfJsonFromSpec,
   parseEnvelope,
+  validateCsvCleanupRecord,
   validateVaultPayload,
+  type CsvCleanupRecord,
   type KdfSpec,
   type ParsedEnvelope,
   type VaultEnvelope,
@@ -181,5 +184,134 @@ export async function openEnvelope(
     key.fill(0)
     if (isVaultError(error)) throw error
     throw new VaultError('invalid-password')
+  }
+}
+
+// --- encrypted CSV cleanup sidecar ---------------------------------------
+// The sidecar is a small purpose-separated AES-256-GCM record encrypted with
+// the unlocked vault key (the same key material that protects vault.json).
+// Its AAD is a fixed domain string, so a vault envelope cannot be swapped in
+// and a sidecar cannot be replayed as a vault payload.
+
+const CSV_CLEANUP_AAD = Buffer.from('lenore-vault:csv-cleanup:v1', 'utf8')
+const CSV_CLEANUP_FORMAT = 'lenore-csv-cleanup'
+const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+const CSV_CLEANUP_KEYS = ['format', 'version', 'cipher', 'nonce', 'tag', 'ciphertext']
+
+function decodeCleanupBase64(value: unknown, exactBytes?: number): Buffer {
+  if (typeof value !== 'string' || value.length === 0 || value.length % 4 !== 0) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-base64')
+  }
+  if (!BASE64_RE.test(value)) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-base64')
+  }
+  const bytes = Buffer.from(value, 'base64')
+  if (bytes.toString('base64') !== value) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-base64')
+  }
+  if (exactBytes !== undefined && bytes.length !== exactBytes) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-base64-length')
+  }
+  if (bytes.length === 0 || bytes.length > MAX_CSV_CLEANUP_FILE_BYTES) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-base64-length')
+  }
+  return bytes
+}
+
+/** Seal a validated main-only CSV cleanup record with the unlocked vault key. */
+export function sealCsvCleanupWithKey(recordInput: CsvCleanupRecord, key: Buffer): Buffer {
+  assertKey(key)
+  const record = validateCsvCleanupRecord(recordInput)
+  let plaintext: Buffer | null = Buffer.from(JSON.stringify(record), 'utf8')
+  try {
+    if (plaintext.byteLength > MAX_CSV_CLEANUP_FILE_BYTES) {
+      throw new VaultError('payload-invalid', 'size')
+    }
+    const nonce = randomBytes(NONCE_BYTES)
+    const cipher = createCipheriv('aes-256-gcm', key, nonce, { authTagLength: GCM_TAG_BYTES })
+    cipher.setAAD(CSV_CLEANUP_AAD)
+    const first = cipher.update(plaintext)
+    const last = cipher.final()
+    plaintext.fill(0)
+    plaintext = null
+    const ciphertext = Buffer.concat([first, last])
+    const tag = cipher.getAuthTag()
+    if (tag.byteLength !== TAG_BYTES) throw new VaultError('kdf-failed', 'tag')
+    const bytes = Buffer.from(
+      JSON.stringify({
+        format: CSV_CLEANUP_FORMAT,
+        version: 1,
+        cipher: 'aes-256-gcm',
+        nonce: nonce.toString('base64'),
+        tag: tag.toString('base64'),
+        ciphertext: ciphertext.toString('base64')
+      }),
+      'utf8'
+    )
+    if (bytes.byteLength > MAX_CSV_CLEANUP_FILE_BYTES) {
+      throw new VaultError('envelope-too-large')
+    }
+    return bytes
+  } finally {
+    if (plaintext) plaintext.fill(0)
+  }
+}
+
+/** Authenticate and decrypt a CSV cleanup sidecar. Throws VaultError on any failure. */
+export function openCsvCleanupWithKey(raw: Uint8Array, key: Buffer): CsvCleanupRecord {
+  assertKey(key)
+  if (raw.byteLength > MAX_CSV_CLEANUP_FILE_BYTES) {
+    throw new VaultError('envelope-too-large')
+  }
+  let envelope: unknown
+  try {
+    envelope = JSON.parse(utf8.decode(raw))
+  } catch {
+    throw new VaultError('payload-invalid', 'csv-cleanup-json')
+  }
+  if (envelope === null || typeof envelope !== 'object' || Array.isArray(envelope)) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-shape')
+  }
+  const obj = envelope as Record<string, unknown>
+  const keys = Object.keys(obj)
+  if (keys.length !== CSV_CLEANUP_KEYS.length || CSV_CLEANUP_KEYS.some((k) => !(k in obj))) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-shape')
+  }
+  if (
+    obj.format !== CSV_CLEANUP_FORMAT ||
+    obj.version !== 1 ||
+    obj.cipher !== 'aes-256-gcm'
+  ) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-shape')
+  }
+  const nonce = decodeCleanupBase64(obj.nonce, NONCE_BYTES)
+  const tag = decodeCleanupBase64(obj.tag, TAG_BYTES)
+  const ciphertext = decodeCleanupBase64(obj.ciphertext)
+  let plaintext: Buffer | null = null
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, nonce, {
+      authTagLength: GCM_TAG_BYTES
+    })
+    decipher.setAAD(CSV_CLEANUP_AAD)
+    decipher.setAuthTag(tag)
+    const first = decipher.update(ciphertext)
+    const last = decipher.final()
+    plaintext = Buffer.concat([first, last])
+  } catch {
+    throw new VaultError('invalid-password')
+  }
+  try {
+    if (plaintext.byteLength > MAX_CSV_CLEANUP_FILE_BYTES) {
+      throw new VaultError('payload-invalid', 'size')
+    }
+    let value: unknown
+    try {
+      value = JSON.parse(utf8.decode(plaintext))
+    } catch {
+      throw new VaultError('payload-invalid', 'csv-cleanup-json')
+    }
+    return validateCsvCleanupRecord(value)
+  } finally {
+    plaintext.fill(0)
   }
 }

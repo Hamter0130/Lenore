@@ -217,6 +217,7 @@ export const vaultCsvImport = (shell, importId, options) =>
   )
 export const vaultCsvCancel = (shell, importId) =>
   shellCall(shell, 'window.lenore.vaultCsvCancel(' + JSON.stringify(importId) + ')')
+export const vaultCsvCleanup = (shell) => shellCall(shell, 'window.lenore.vaultCsvCleanup()')
 export const vaultCsvDelete = (shell, importId, confirm) =>
   shellCall(
     shell,

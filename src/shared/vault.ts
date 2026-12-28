@@ -130,6 +130,15 @@ export type VaultCsvDeleteResult =
   | { ok: true; deleted: false }
   | { ok: false; error: VaultCsvErrorCode }
 
+export interface VaultCsvCleanupInfo {
+  importId: string
+  fileName: string
+}
+
+export type VaultCsvCleanupResult =
+  | { ok: true; cleanup: VaultCsvCleanupInfo | null }
+  | { ok: false; error: VaultCsvErrorCode }
+
 export type VaultLockReason =
   | 'manual'
   | 'inactivity'

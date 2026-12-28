@@ -38,6 +38,7 @@ const SHELL_VAULT_CHANNELS = [
   'vault:csv-preview',
   'vault:csv-import',
   'vault:csv-cancel',
+  'vault:csv-cleanup',
   'vault:csv-delete',
   'vault:remove-never-origin',
   'vault:lock'
@@ -352,6 +353,7 @@ test('shell/overlay/popup/page preloads never reach vault-auth channels', () => 
     'vault:changed',
     'vault:copy',
     'vault:csv-cancel',
+    'vault:csv-cleanup',
     'vault:csv-delete',
     'vault:csv-import',
     'vault:csv-preview',
@@ -429,6 +431,7 @@ test('vault IPC handlers are wired to the manager; phase 6 uses one-way controll
     'vaultManager.csvPreview()',
     'vaultManager.csvApply(',
     'vaultManager.csvCancel(',
+    'vaultManager.getCsvCleanup()',
     'vaultManager.csvDelete(',
     "vaultManager.lock('manual')",
     'cancelAuth()'

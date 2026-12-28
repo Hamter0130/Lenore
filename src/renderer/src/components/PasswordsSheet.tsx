@@ -144,6 +144,10 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
     updated: number
     counts: VaultCsvPreviewCounts
   } | null>(null)
+  const [csvCleanup, setCsvCleanup] = useState<{
+    importId: string
+    fileName: string
+  } | null>(null)
   const [csvConfirmDelete, setCsvConfirmDelete] = useState(false)
 
   const bump = useCallback(() => setTick((t) => t + 1), [])
@@ -157,6 +161,7 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
     setCsvPreview(null)
     setCsvOverwrite(false)
     setCsvResult(null)
+    setCsvCleanup(null)
     setCsvConfirmDelete(false)
   }, [])
 
@@ -225,6 +230,7 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
               setCsvPreview(null)
               setCsvOverwrite(false)
               setCsvResult(null)
+              setCsvCleanup(null)
               setCsvConfirmDelete(false)
               return
             }
@@ -240,6 +246,19 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
               setListError(null)
             } else {
               setListError(messageForVaultShellError(res.error))
+            }
+            try {
+              const cleanupRes = await window.lenore.vaultCsvCleanup()
+              if (cancelled) return
+              if (cleanupRes.ok) {
+                setCsvCleanup(cleanupRes.cleanup)
+                if (!cleanupRes.cleanup) {
+                  setCsvResult(null)
+                  setCsvConfirmDelete(false)
+                }
+              }
+            } catch {
+              // Cleanup discovery is best-effort; deletion still requires the token.
             }
           } catch {
             if (!cancelled) {
@@ -258,6 +277,9 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
   }, [tick, query])
 
   const unlocked = status !== null && !status.locked
+  const csvCleanupTarget = csvCleanup ?? (csvResult
+    ? { importId: csvResult.importId, fileName: csvResult.fileName }
+    : null)
   const timeoutsLine = useMemo(() => {
     if (!status) return ''
     return `Auto-locks after ${formatDuration(status.autoLockMs)} of inactivity · Clipboard clears after ${formatDuration(status.clipboardClearMs)}.`
@@ -563,6 +585,7 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
           updated: res.updated,
           counts: res.counts
         })
+        setCsvCleanup({ importId: preview.importId, fileName: preview.fileName })
         const parts = [
           `Imported ${res.imported} new ${res.imported === 1 ? 'entry' : 'entries'}.`
         ]
@@ -605,16 +628,23 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
   }
 
   const handleCsvDelete = async (): Promise<void> => {
-    if (!csvResult || busy) return
-    const target = csvResult
+    const target = csvCleanupTarget
+    if (!target || busy) return
     setBusy(true)
     try {
       const res = await window.lenore.vaultCsvDelete(target.importId, true)
       if (res.ok) {
+        setCsvCleanup(null)
         setCsvResult(null)
         setCsvConfirmDelete(false)
         note(res.deleted ? 'CSV file deleted.' : 'The CSV file was already gone.')
       } else {
+        if (res.error === 'invalid-input') {
+          setCsvCleanup(null)
+          setCsvResult(null)
+          setCsvConfirmDelete(false)
+          bump()
+        }
         handleCsvError(res.error)
       }
     } catch {
@@ -1019,54 +1049,61 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
             </div>
           )}
 
-          {csvResult && (
+          {(csvResult || csvCleanupTarget) && (
             <div className="pw-confirm pw-csv" data-pw-csv-cleanup>
-              <p className="pw-confirm-text">
-                Imported {csvResult.imported} new {csvResult.imported === 1 ? 'entry' : 'entries'}
-                {csvResult.updated > 0
-                  ? ` and updated ${csvResult.updated} conflicting ${csvResult.updated === 1 ? 'entry' : 'entries'}`
-                  : ''}
-                .
-              </p>
-              <p className="pw-hint">
-                The original CSV file "{csvResult.fileName}" still contains plaintext passwords.
-                Lenore did not copy or change it. Delete it from disk when you are done.
-              </p>
-              {!csvConfirmDelete ? (
-                <div className="pw-confirm-actions">
-                  <button
-                    type="button"
-                    className="lenore-btn lenore-btn--sm"
-                    onClick={() => setCsvConfirmDelete(true)}
-                    disabled={busy}
-                  >
-                    Delete CSV file…
-                  </button>
-                </div>
-              ) : (
-                <div role="alertdialog" aria-label="Delete CSV file">
-                  <p className="pw-confirm-text">
-                    Delete "{csvResult.fileName}" from disk? This cannot be undone.
+              {csvResult && (
+                <p className="pw-confirm-text">
+                  Imported {csvResult.imported} new {csvResult.imported === 1 ? 'entry' : 'entries'}
+                  {csvResult.updated > 0
+                    ? ` and updated ${csvResult.updated} conflicting ${csvResult.updated === 1 ? 'entry' : 'entries'}`
+                    : ''}
+                  .
+                </p>
+              )}
+              {csvCleanupTarget && (
+                <>
+                  <p className="pw-hint">
+                    The original CSV file "{csvCleanupTarget.fileName}" still contains plaintext
+                    passwords. Lenore did not copy or change it. Delete it from disk when you are
+                    done.
                   </p>
-                  <div className="pw-confirm-actions">
-                    <button
-                      type="button"
-                      className="lenore-btn lenore-btn--sm pw-danger"
-                      onClick={() => void handleCsvDelete()}
-                      disabled={busy}
-                    >
-                      Delete CSV file
-                    </button>
-                    <button
-                      type="button"
-                      className="lenore-btn lenore-btn--sm"
-                      onClick={() => setCsvConfirmDelete(false)}
-                      disabled={busy}
-                    >
-                      Keep file
-                    </button>
-                  </div>
-                </div>
+                  {!csvConfirmDelete ? (
+                    <div className="pw-confirm-actions">
+                      <button
+                        type="button"
+                        className="lenore-btn lenore-btn--sm"
+                        onClick={() => setCsvConfirmDelete(true)}
+                        disabled={busy}
+                      >
+                        Delete CSV file…
+                      </button>
+                    </div>
+                  ) : (
+                    <div role="alertdialog" aria-label="Delete CSV file">
+                      <p className="pw-confirm-text">
+                        Delete "{csvCleanupTarget.fileName}" from disk? This cannot be undone.
+                      </p>
+                      <div className="pw-confirm-actions">
+                        <button
+                          type="button"
+                          className="lenore-btn lenore-btn--sm pw-danger"
+                          onClick={() => void handleCsvDelete()}
+                          disabled={busy}
+                        >
+                          Delete CSV file
+                        </button>
+                        <button
+                          type="button"
+                          className="lenore-btn lenore-btn--sm"
+                          onClick={() => setCsvConfirmDelete(false)}
+                          disabled={busy}
+                        >
+                          Keep file
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}

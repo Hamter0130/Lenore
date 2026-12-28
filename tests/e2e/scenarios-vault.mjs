@@ -1072,7 +1072,7 @@ async function csvImport(ctx) {
     'FAKE-PASSWORD-SKIP-3',
     'FAKE-PASSWORD-BAD-4'
   ]
-  const s = await H.startApp(ctx, 'csv-import', {
+  let s = await H.startApp(ctx, 'csv-import', {
     env: { LENORE_E2E_CSV_IMPORT_PATH: csvPath }
   })
   try {
@@ -1161,6 +1161,16 @@ async function csvImport(ctx) {
     assert.deepEqual(applied.counts, preview2.counts)
     H.assertNoNeedles(JSON.stringify(applied), needles, 'csv apply result')
 
+    // Cleanup discovery exposes only the opaque import token and base file name,
+    // never the picked path, so the delete control can survive a sheet reopen.
+    const cleanup = await A.vaultCsvCleanup(s.shell)
+    assert.deepEqual(cleanup, {
+      ok: true,
+      cleanup: { importId: preview2.importId, fileName: 'fake-passwords.csv' }
+    })
+    assert.equal(JSON.stringify(cleanup).includes(csvDir), false, 'CSV directory leaked in cleanup info')
+    H.assertNoNeedles(JSON.stringify(cleanup), needles, 'csv cleanup discovery')
+
     // Primary changed; encrypted backup is the previous primary ciphertext.
     assert.notDeepEqual(A.readVaultFile(s.prof.profile, 'vault.json'), primaryBefore)
     assert.deepEqual(
@@ -1198,17 +1208,173 @@ async function csvImport(ctx) {
       error: 'confirmation-required'
     })
     assert.equal(existsSync(csvPath), true)
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), cleanup)
     assert.deepEqual(await A.vaultCsvDelete(s.shell, 'wrong-import-token', true), {
       ok: false,
       error: 'invalid-input'
     })
     assert.equal(existsSync(csvPath), true)
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), cleanup)
     assert.deepEqual(await A.vaultCsvDelete(s.shell, preview2.importId, true), {
       ok: true,
       deleted: true,
       fileName: 'fake-passwords.csv'
     })
     assert.equal(existsSync(csvPath), false)
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), { ok: true, cleanup: null })
+
+    // Re-import the same CSV (now all duplicates) to leave a fresh cleanup
+    // token, then exercise the persistent Passwords-sheet delete control.
+    writeFileSync(csvPath, csvText)
+    const preview3 = await A.vaultCsvPreview(s.shell)
+    assert.equal(preview3.picked, true, 'third preview: ' + JSON.stringify(preview3))
+    const applied3 = await A.vaultCsvImport(s.shell, preview3.importId)
+    assert.equal(applied3.ok, true, 'no-op re-apply: ' + JSON.stringify(applied3))
+    assert.equal(applied3.imported, 0)
+    assert.equal(applied3.updated, 0)
+    assert.equal(applied3.backupCreated, false)
+    const cleanupAfterNoop = {
+      ok: true,
+      cleanup: { importId: preview3.importId, fileName: 'fake-passwords.csv' }
+    }
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), cleanupAfterNoop)
+
+    // The cleanup token is persisted encrypted under the vault key; the CSV
+    // path and base name never appear in plaintext in vault files.
+    const vaultDirPath = A.vaultDirForProfile(s.prof.profile)
+    assert.ok(
+      H.vaultFileNames(s.prof.profile).includes('vault.csv-cleanup'),
+      'cleanup sidecar should be present after no-op re-import'
+    )
+    H.assertNoNeedlesInDir(
+      vaultDirPath,
+      [csvPath, csvDir, 'fake-passwords.csv'],
+      'csv cleanup sidecar'
+    )
+
+    // Locking clears memory only; unlocking restores the token from the sidecar.
+    await A.lockVault(s.shell)
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), { ok: true, cleanup: null })
+    await A.unlockVault(s.port, s.shell)
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), cleanupAfterNoop)
+
+    // Relaunching the app keeps the reminder available after unlock.
+    await H.closeViaWindow(s)
+    s = await H.relaunch(ctx, s)
+    assert.equal((await A.vaultStatus(s.shell)).locked, true)
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), { ok: true, cleanup: null })
+    await A.unlockVault(s.port, s.shell)
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), cleanupAfterNoop)
+
+    const sheetEval = (script) => s.shell.eval(script)
+    const clickSheetButton = (text) =>
+      sheetEval(
+        `(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent.trim() === ${JSON.stringify(text)}); if (!b) return false; b.click(); return true; })()`
+      )
+    const cleanupPanelText = () =>
+      sheetEval(
+        "(() => { const el = document.querySelector('[data-pw-csv-cleanup]'); return el ? el.innerText : null; })()"
+      )
+    const openPasswordsSheet = async () => {
+      assert.equal(
+        await sheetEval(
+          "(() => { const b = document.querySelector('[data-passwords-open]'); if (!b) return false; b.click(); return true; })()"
+        ),
+        true,
+        'passwords sidebar button present'
+      )
+      await waitFor(
+        async () =>
+          await sheetEval(
+            `Boolean(document.querySelector('[data-passwords-sheet][data-vault-state="unlocked"]'))`
+          ),
+        { label: 'passwords sheet unlocked', timeout: 9000, interval: 120 }
+      )
+    }
+
+    await openPasswordsSheet()
+    await waitFor(
+      async () => {
+        const t = await cleanupPanelText()
+        return Boolean(t && t.includes('fake-passwords.csv') && t.includes('Delete CSV file'))
+      },
+      { label: 'persistent CSV cleanup reminder', timeout: 9000, interval: 120 }
+    )
+    // First click only asks for confirmation; Keep file leaves the CSV untouched.
+    assert.equal(await clickSheetButton('Delete CSV file…'), true)
+    await waitFor(
+      async () =>
+        await sheetEval(
+          `Boolean(document.querySelector('[role="alertdialog"][aria-label="Delete CSV file"]'))`
+        ),
+      { label: 'CSV delete confirmation dialog', timeout: 6000, interval: 80 }
+    )
+    assert.equal(existsSync(csvPath), true, 'confirmation must not delete before the second click')
+    assert.equal(await clickSheetButton('Keep file'), true)
+    await waitFor(
+      async () =>
+        !(await sheetEval(
+          `Boolean(document.querySelector('[role="alertdialog"][aria-label="Delete CSV file"]'))`
+        )),
+      { label: 'CSV delete confirmation dismissed', timeout: 6000, interval: 80 }
+    )
+    assert.equal(existsSync(csvPath), true)
+    const panelBeforeClose = await cleanupPanelText()
+    assert.ok(panelBeforeClose && panelBeforeClose.includes('Delete CSV file…'))
+
+    // Close and reopen the sheet: the reminder and delete control are rebuilt
+    // from main's cleanup token, not lost with transient import state.
+    assert.equal(
+      await sheetEval(
+        "(() => { const b = document.querySelector('.lenore-sheet-close'); if (!b) return false; b.click(); return true; })()"
+      ),
+      true
+    )
+    await waitFor(
+      async () => !(await sheetEval("Boolean(document.querySelector('[data-passwords-sheet]'))")),
+      { label: 'passwords sheet closed', timeout: 6000, interval: 80 }
+    )
+    await openPasswordsSheet()
+    await waitFor(
+      async () => {
+        const t = await cleanupPanelText()
+        return Boolean(t && t.includes('fake-passwords.csv') && t.includes('Delete CSV file'))
+      },
+      { label: 'CSV cleanup reminder after sheet reopen', timeout: 9000, interval: 120 }
+    )
+
+    // Second click + explicit confirmation deletes the file via the sheet.
+    assert.equal(await clickSheetButton('Delete CSV file…'), true)
+    await waitFor(
+      async () =>
+        await sheetEval(
+          `Boolean(document.querySelector('[role="alertdialog"][aria-label="Delete CSV file"]'))`
+        ),
+      { label: 'CSV delete confirmation dialog reopened', timeout: 6000, interval: 80 }
+    )
+    assert.equal(await clickSheetButton('Delete CSV file'), true)
+    await waitFor(async () => !existsSync(csvPath), {
+      label: 'CSV deleted via Passwords sheet',
+      timeout: 9000,
+      interval: 150
+    })
+    await waitFor(
+      async () => !(await sheetEval("Boolean(document.querySelector('[data-pw-csv-cleanup]'))")),
+      { label: 'CSV cleanup panel cleared after delete', timeout: 6000, interval: 100 }
+    )
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), { ok: true, cleanup: null })
+    assert.equal(
+      H.vaultFileNames(s.prof.profile).includes('vault.csv-cleanup'),
+      false,
+      'cleanup sidecar should be removed after confirmed delete'
+    )
+
+    H.assertNoNeedles(
+      await s.shell.eval('document.documentElement.outerHTML'),
+      needles,
+      'csv shell DOM after cleanup UI'
+    )
+    H.assertNoNeedles(s.app.getLog(), needles, 'csv app log after cleanup UI')
   } finally {
     await H.stopApp(s)
   }

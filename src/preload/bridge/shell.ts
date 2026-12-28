@@ -46,6 +46,7 @@ import type {
   VaultCopyResult,
   VaultCsvApplyResult,
   VaultCsvCancelResult,
+  VaultCsvCleanupResult,
   VaultCsvDeleteResult,
   VaultCsvPreviewResult,
   VaultDeleteResult,
@@ -323,6 +324,9 @@ export const shellBridge = {
     }),
   vaultCsvCancel: (importId?: string): Promise<VaultCsvCancelResult> =>
     ipcRenderer.invoke('vault:csv-cancel', importId ? { importId } : {}),
+  /** Last imported CSV still awaiting cleanup (opaque token + file name only). */
+  vaultCsvCleanup: (): Promise<VaultCsvCleanupResult> =>
+    ipcRenderer.invoke('vault:csv-cleanup'),
   vaultCsvDelete: (importId: string, confirm: boolean): Promise<VaultCsvDeleteResult> =>
     ipcRenderer.invoke('vault:csv-delete', { importId, confirm: confirm === true }),
   /** Remove one origin from the never-save list (plaintext metadata, phase 6). */

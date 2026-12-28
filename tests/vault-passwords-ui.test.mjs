@@ -94,6 +94,11 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
   assert.ok(src.includes('Replace conflicting passwords with CSV values (off keeps existing entries)'))
   assert.ok(src.includes('Delete CSV file'))
   assert.ok(src.includes('still contains plaintext'))
+  // Cleanup discovery comes from main so the delete control survives a sheet
+  // reopen/status refresh, while still requiring the opaque token + confirmation.
+  assert.ok(src.includes('window.lenore.vaultCsvCleanup()'))
+  assert.ok(src.includes('setCsvCleanup('))
+  assert.ok(src.includes('csvCleanupTarget'))
   assert.ok(src.includes('Delete &quot;') || src.includes('from disk? This cannot be undone.'))
   assert.ok(src.includes('still needs this vault'))
   assert.doesNotMatch(src, /window\.vaultAuth/)
@@ -115,6 +120,7 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
     'vaultCsvPreview',
     'vaultCsvImport',
     'vaultCsvCancel',
+    'vaultCsvCleanup',
     'vaultCsvDelete',
     'vaultRemoveNeverOrigin',
     'vaultLock',

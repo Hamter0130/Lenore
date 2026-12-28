@@ -24,6 +24,10 @@ export const MAX_PASSWORD_FIELD_CHARS = 4096
 export const MAX_NOTES_CHARS = 10_000
 export const MAX_TIMESTAMP_CHARS = 64
 
+export const MAX_CSV_CLEANUP_FILE_BYTES = 32 * 1024
+export const MAX_CSV_CLEANUP_FILE_NAME_CHARS = 512
+export const MAX_CSV_CLEANUP_PATH_CHARS = 8192
+
 export const ARGON2ID_LIMITS = {
   memoryKiB: { min: 16_384, max: 262_144 },
   timeCost: { min: 1, max: 10 },
@@ -153,6 +157,17 @@ export interface VaultEntry {
 
 export interface VaultPayload {
   entries: VaultEntry[]
+}
+
+/**
+ * Main-only record of the last imported CSV still awaiting cleanup. It is
+ * persisted encrypted with the vault key; the shell only ever receives the
+ * opaque importId and fileName, never the path.
+ */
+export interface CsvCleanupRecord {
+  importId: string
+  path: string
+  fileName: string
 }
 
 const ENVELOPE_KEYS = [
@@ -512,6 +527,31 @@ export function validateVaultPayload(value: unknown): VaultPayload {
     })
   }
   return { entries }
+}
+
+export function validateCsvCleanupRecord(value: unknown): CsvCleanupRecord {
+  if (
+    !isPlainObject(value) ||
+    !hasExactKeys(value, ['importId', 'path', 'fileName'])
+  ) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-shape')
+  }
+  const importId = checkText(value.importId, 'importId', MAX_ID_CHARS, 1)
+  const path = checkText(value.path, 'path', MAX_CSV_CLEANUP_PATH_CHARS, 1)
+  const fileName = checkText(value.fileName, 'fileName', MAX_CSV_CLEANUP_FILE_NAME_CHARS, 1)
+  if (path.includes('\0') || path.trim().length === 0) {
+    throw new VaultError('payload-invalid', 'path')
+  }
+  if (
+    fileName.includes('\0') ||
+    fileName.includes('/') ||
+    fileName.includes('\\') ||
+    fileName === '.' ||
+    fileName === '..'
+  ) {
+    throw new VaultError('payload-invalid', 'fileName')
+  }
+  return { importId, path, fileName }
 }
 
 function passwordCharCount(value: string): number {
