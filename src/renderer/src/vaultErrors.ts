@@ -51,7 +51,9 @@ export const VAULT_CSV_ERROR_MESSAGES: Record<VaultCsvErrorCode, string> = {
     'That CSV is missing columns required for its export format. Nothing was changed.',
   'confirmation-required': 'Confirm that you want to delete the CSV file.',
   'file-changed':
-    'That CSV file changed since it was previewed, so it was not deleted. Delete it yourself if you still want it gone.'
+    'That CSV file changed since it was previewed, so it was not deleted. Delete it yourself if you still want it gone.',
+  'stale-preview':
+    'The vault changed since this CSV was previewed. Preview the CSV again to import it. Nothing was changed.'
 }
 
 const AUTH_FALLBACK = 'Something went wrong. Nothing was changed.'

@@ -74,7 +74,8 @@ const CSV_CODES = [
   'unrecognized-columns',
   'missing-columns',
   'confirmation-required',
-  'file-changed'
+  'file-changed',
+  'stale-preview'
 ]
 
 test('every CSV import error code has a non-empty user-facing explanation', () => {
@@ -87,6 +88,8 @@ test('every CSV import error code has a non-empty user-facing explanation', () =
   }
   assert.match(messageForVaultCsvError('file-changed'), /changed since it was previewed/i)
   assert.match(messageForVaultCsvError('file-changed'), /not deleted/i)
+  assert.match(messageForVaultCsvError('stale-preview'), /vault changed since this CSV was previewed/i)
+  assert.match(messageForVaultCsvError('stale-preview'), /preview the CSV again/i)
 })
 
 test('auth renderer uses the shared exhaustive error copy', () => {
@@ -138,6 +141,11 @@ test('Passwords sheet stays write-only, silent and free of persistence/reveal ca
   assert.ok(src.includes('window.lenore.vaultCsvCleanup()'))
   assert.ok(src.includes('setCsvCleanup('))
   assert.ok(src.includes('csvCleanupTarget'))
+  // Stale previews are discarded and re-previewed; CSV changes are reported
+  // while still importing the previewed rows.
+  assert.ok(src.includes('res.csvChanged'))
+  assert.ok(src.includes('CSV file changed since it was previewed'))
+  assert.ok(src.includes("res.error === 'stale-preview'"))
   assert.ok(src.includes('Delete &quot;') || src.includes('from disk? This cannot be undone.'))
   assert.ok(src.includes('still needs this vault'))
   // Delete-all opens the password-confirmed auth window; the shell never

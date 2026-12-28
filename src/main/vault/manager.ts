@@ -139,6 +139,7 @@ interface PendingCsvImport {
   rows: CsvImportRow[]
   skippedCount: number
   sha256: string
+  vaultRevision: number
 }
 
 interface CsvCleanup {
@@ -1458,7 +1459,8 @@ export class VaultManager {
         format: parsed.format,
         rows: parsed.rows,
         skippedCount: parsed.skippedCount,
-        sha256: sha256Hex(read.bytes)
+        sha256: sha256Hex(read.bytes),
+        vaultRevision: this.entriesRevision
       }
       this.touchActivity()
       return {
@@ -1495,6 +1497,28 @@ export class VaultManager {
         importIdInput !== pending.id
       ) {
         return { ok: false, error: 'invalid-input' }
+      }
+      if (pending.vaultRevision !== this.entriesRevision) {
+        this.clearPendingCsv()
+        return { ok: false, error: 'stale-preview' }
+      }
+      // The previewed rows are what was shown to the user, so a CSV that was
+      // edited, replaced, removed or made unreadable after preview must not
+      // silently change the import or fail it: import the previewed rows and
+      // report the discrepancy.
+      let csvChanged = false
+      try {
+        const current = await this.fs.readFileBounded(pending.path, MAX_CSV_BYTES)
+        csvChanged =
+          !current.exists ||
+          current.tooLarge ||
+          !current.bytes ||
+          sha256Hex(current.bytes) !== pending.sha256
+      } catch {
+        csvChanged = true
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        return { ok: false, error: 'locked' }
       }
       const overwrite = isRecord(options) && options.overwriteConflicts === true
       const decisions = classifyCsvRows(state.payload.entries, pending.rows, MAX_ENTRIES)
@@ -1584,7 +1608,7 @@ export class VaultManager {
           return { ok: false, error: 'locked' }
         }
         this.touchActivity()
-        return { ok: true, imported: 0, updated: 0, counts, backupCreated: false }
+        return { ok: true, imported: 0, updated: 0, counts, backupCreated: false, csvChanged }
       }
       if (generation !== this.lockGeneration || this.unlocked !== state) {
         return { ok: false, error: 'locked' }
@@ -1628,7 +1652,8 @@ export class VaultManager {
         imported,
         updated,
         counts,
-        backupCreated: saved.backupPromoted
+        backupCreated: saved.backupPromoted,
+        csvChanged
       }
     })
   }

@@ -336,7 +336,8 @@ test('manager preview/apply keeps existing entries by default, saves once with e
         conflictCount: 1,
         skippedCount: 1
       },
-      backupCreated: true
+      backupCreated: true,
+      csvChanged: false
     })
     const appliedJson = JSON.stringify(applied)
     for (const secret of ['FAKE-OLD-PW', 'FAKE-NEW-CONFLICT', 'FAKE-BETA-PW']) {
@@ -478,6 +479,110 @@ test('manager refuses CSV delete when the file changed since preview and succeed
   }
 }))
 
+test('manager requires a new preview when the vault changes after preview', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-stale-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const csvPath = join(work, 'fresh.csv')
+    writeFileSync(
+      csvPath,
+      'name,url,username,password\nBeta,https://beta.example.test/login,bob,FAKE-BETA-PW\n'
+    )
+    const { manager } = makeCsvSetup(vaultDir, csvPath)
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    await addExisting(manager)
+
+    const preview = await manager.csvPreview()
+    assert.equal(preview.picked, true)
+    assert.equal(preview.counts.newCount, 1)
+
+    // Any vault mutation after preview makes the preview stale.
+    const mid = await manager.save({
+      title: 'Mid',
+      url: 'https://mid.example.test/login',
+      username: 'mid',
+      password: 'FAKE-MID-PW'
+    })
+    assert.equal(mid.ok, true, JSON.stringify(mid))
+    assert.deepEqual(await manager.csvApply(preview.importId), {
+      ok: false,
+      error: 'stale-preview'
+    })
+    // The rejected preview is consumed and nothing from it was imported.
+    assert.deepEqual(await manager.csvApply(preview.importId), {
+      ok: false,
+      error: 'invalid-input'
+    })
+    let list = await manager.list()
+    assert.deepEqual(
+      list.entries.map((e) => e.username).sort(),
+      ['alice', 'mid']
+    )
+
+    // A fresh preview reflects the current vault and can be applied.
+    const next = await manager.csvPreview()
+    assert.equal(next.picked, true)
+    const applied = await manager.csvApply(next.importId)
+    assert.equal(applied.ok, true, JSON.stringify(applied))
+    assert.equal(applied.imported, 1)
+    assert.equal(applied.csvChanged, false)
+    list = await manager.list()
+    assert.deepEqual(
+      list.entries.map((e) => e.username).sort(),
+      ['alice', 'bob', 'mid']
+    )
+  } finally {
+    removeDir(work)
+  }
+}))
+
+test('manager keeps importing previewed rows when the CSV changes and reports it', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-changed-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const csvPath = join(work, 'changing.csv')
+    const previewedText =
+      'name,url,username,password\nPreviewed,https://previewed.example.test/login,preview-user,FAKE-PREVIEW-PW\n'
+    writeFileSync(csvPath, previewedText)
+    const { manager } = makeCsvSetup(vaultDir, csvPath)
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+
+    const preview = await manager.csvPreview()
+    assert.equal(preview.picked, true)
+    // Replace the file after preview with different rows (including one that
+    // would parse if the apply re-read the file). The previewed rows must win.
+    writeFileSync(
+      csvPath,
+      'name,url,username,password\nOther,https://other.example.test/login,other-user,FAKE-OTHER-PW\n'
+    )
+    const applied = await manager.csvApply(preview.importId)
+    assert.equal(applied.ok, true, JSON.stringify(applied))
+    assert.equal(applied.imported, 1)
+    assert.equal(applied.csvChanged, true)
+    const list = await manager.list()
+    assert.deepEqual(
+      list.entries.map((e) => e.username),
+      ['preview-user']
+    )
+    assertNoPlaintextInDir(vaultDir, ['FAKE-PREVIEW-PW', 'FAKE-OTHER-PW', 'preview-user'])
+
+    // A CSV that vanished after preview is also reported, while the previewed
+    // rows still import.
+    writeFileSync(csvPath, previewedText)
+    const preview2 = await manager.csvPreview()
+    assert.equal(preview2.picked, true)
+    unlinkSync(csvPath)
+    const applied2 = await manager.csvApply(preview2.importId, { overwriteConflicts: true })
+    assert.equal(applied2.ok, true, JSON.stringify(applied2))
+    assert.equal(applied2.imported, 0)
+    assert.equal(applied2.csvChanged, true)
+    const after = await manager.list()
+    assert.equal(after.entries.length, 1)
+  } finally {
+    removeDir(work)
+  }
+}))
+
 test('manager overwriteConflicts updates only with explicit opt-in and keeps an encrypted backup', withTempDir(async (dir) => {
   const work = makeTempDir('lenore-csv-files-')
   try {
@@ -570,7 +675,8 @@ test('manager handles no-op duplicates, cancel, lock and invalid files safely', 
       imported: 0,
       updated: 0,
       counts: { newCount: 0, duplicateCount: 1, conflictCount: 0, skippedCount: 0 },
-      backupCreated: false
+      backupCreated: false,
+      csvChanged: false
     })
     const afterNoop = readDirFiles(vaultDir)
     for (const [name, bytes] of Object.entries(before)) {
@@ -683,7 +789,8 @@ test('cleanup sidecar is encrypted, survives lock/restart and master change, and
       imported: 1,
       updated: 0,
       counts: { newCount: 1, duplicateCount: 0, conflictCount: 0, skippedCount: 0 },
-      backupCreated: true
+      backupCreated: true,
+      csvChanged: false
     })
     assert.equal(existsSync(sidecarPath), true)
 

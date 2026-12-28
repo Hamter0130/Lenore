@@ -595,10 +595,19 @@ export const PasswordsSheet: React.FC<PasswordsSheetProps> = ({ onClose, onToast
         if (res.counts.conflictCount > 0 && res.updated === 0) {
           parts.push('Existing conflicting entries were kept.')
         }
+        if (res.csvChanged) {
+          parts.push(
+            'The CSV file changed since it was previewed, so only the previewed rows were imported.'
+          )
+        }
         note(parts.join(' '), 'ok', true)
         bump()
       } else {
-        if (res.error === 'locked' || res.error === 'invalid-input') {
+        if (
+          res.error === 'locked' ||
+          res.error === 'invalid-input' ||
+          res.error === 'stale-preview'
+        ) {
           setCsvPreview(null)
           setCsvOverwrite(false)
         }

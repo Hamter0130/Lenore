@@ -94,6 +94,7 @@ export type VaultCsvErrorCode =
   | 'missing-columns'
   | 'confirmation-required'
   | 'file-changed'
+  | 'stale-preview'
 
 export interface VaultCsvPreviewCounts {
   newCount: number
@@ -121,6 +122,8 @@ export type VaultCsvApplyResult =
       updated: number
       counts: VaultCsvPreviewCounts
       backupCreated: boolean
+      /** True when the CSV on disk no longer matched the previewed bytes. */
+      csvChanged: boolean
     }
   | { ok: false; error: VaultCsvErrorCode }
 

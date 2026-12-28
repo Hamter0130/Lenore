@@ -1280,11 +1280,17 @@ async function csvImport(ctx) {
     writeFileSync(csvPath, csvText)
     const preview3 = await A.vaultCsvPreview(s.shell)
     assert.equal(preview3.picked, true, 'third preview: ' + JSON.stringify(preview3))
+    // Editing the CSV after preview must not change what is imported (the
+    // previewed, all-duplicate rows) but must be reported to the caller.
+    writeFileSync(csvPath, csvText + '\n')
     const applied3 = await A.vaultCsvImport(s.shell, preview3.importId)
     assert.equal(applied3.ok, true, 'no-op re-apply: ' + JSON.stringify(applied3))
     assert.equal(applied3.imported, 0)
     assert.equal(applied3.updated, 0)
     assert.equal(applied3.backupCreated, false)
+    assert.equal(applied3.csvChanged, true, 'changed CSV must be reported')
+    assert.equal(readFileSync(csvPath, 'utf8'), csvText + '\n', 'apply must not modify the CSV')
+    writeFileSync(csvPath, csvText)
     const cleanupAfterNoop = {
       ok: true,
       cleanup: { importId: preview3.importId, fileName: 'fake-passwords.csv' }
