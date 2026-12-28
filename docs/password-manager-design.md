@@ -223,6 +223,16 @@ then tells the user that **older exported `.lenorevault` files still use the old
   import the sheet reminds the user to delete the original plaintext export; deletion is offered
   only after explicit confirmation, runs in main against the exact picked path held by main (the
   shell never supplies a path), and is refused if the path resolves inside the vault directory.
+  The reminder is persisted in an encrypted main-only sidecar (`vault.csv-cleanup`) so it survives
+  lock, restart and master-password changes. To keep the reminder consistent with the vault commit
+  across a crash or I/O failure, main first writes an encrypted pending commit proof
+  (`vault.csv-cleanup.pending`) containing the same record plus a digest of the entries about to
+  be committed, then performs the atomic vault save, writes the committed sidecar and removes the
+  pending proof. On unlock a pending proof is promoted to the committed reminder only when its
+  digest matches the decrypted vault payload (recovering a crash or failed sidecar write between
+  the vault commit and the sidecar write); otherwise it is discarded and any prior committed
+  reminder is kept. Changing the master password re-encrypts the sidecar under the new key; create,
+  encrypted import and confirmed CSV deletion remove both sidecars.
 
 ### 4.6 Backup replacement rule
 

@@ -9,6 +9,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { VaultError, isVaultError } from './errors.ts'
 import {
   clearCsvCleanup,
+  clearCsvCleanupCommitted,
+  clearCsvCleanupPending,
   createDeleteAllBackup,
   createVault,
   changeMasterPassword,
@@ -170,6 +172,32 @@ function csvCleanupFromRecord(record: CsvCleanupRecord): CsvCleanup {
     fileName: record.fileName,
     sha256: record.sha256
   }
+}
+
+/**
+ * Deterministic digest of the vault entries written by a CSV import. Used only
+ * as the pending commit proof: a pending sidecar is promoted to the committed
+ * cleanup reminder on unlock only when this digest matches the decrypted vault
+ * payload, proving the import's vault write actually committed.
+ */
+function csvEntriesDigest(entries: VaultEntry[]): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(
+        entries.map((entry) => [
+          entry.id,
+          entry.title,
+          entry.url,
+          entry.origin,
+          entry.username,
+          entry.password,
+          entry.notes,
+          entry.createdAt,
+          entry.updatedAt
+        ])
+      )
+    )
+    .digest('hex')
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -577,6 +605,7 @@ export class VaultManager {
           cleanup: csvCleanupRecord(cleanup),
           fs: this.fs
         })
+        await clearCsvCleanupPending({ dir: this.dir, fs: this.fs })
         return
       } catch {
         // Fall through and clear any stale sidecar encrypted under an old key.
@@ -1649,6 +1678,33 @@ export class VaultManager {
       } catch {
         sealedCleanup = null
       }
+      // Write a pending commit proof before the vault write. It carries the
+      // cleanup token plus the digest of the entries about to be committed, so
+      // a crash between the atomic vault replace and the committed sidecar
+      // write is resolved on the next unlock: the proof is promoted only when
+      // the decrypted vault payload matches the digest, otherwise it is
+      // rejected and any prior committed reminder stays untouched.
+      let pendingWritten = false
+      try {
+        const pendingRecord: CsvCleanupRecord = {
+          ...csvCleanupRecord(cleanup),
+          pendingVaultDigest: csvEntriesDigest(nextEntries)
+        }
+        const sealedPending = sealCsvCleanupWithKey(pendingRecord, state.key)
+        await writeCsvCleanupBytes({
+          dir: this.dir,
+          bytes: sealedPending,
+          fs: this.fs,
+          pending: true
+        })
+        pendingWritten = true
+      } catch {
+        pendingWritten = false
+      }
+      if (generation !== this.lockGeneration || this.unlocked !== state) {
+        if (pendingWritten) await clearCsvCleanupPending({ dir: this.dir, fs: this.fs })
+        return { ok: false, error: 'locked' }
+      }
       let saved: { backupPromoted: boolean }
       try {
         saved = await saveVault({
@@ -1663,6 +1719,7 @@ export class VaultManager {
             generation !== this.lockGeneration || this.unlocked !== state
         })
       } catch (error) {
+        if (pendingWritten) await clearCsvCleanupPending({ dir: this.dir, fs: this.fs })
         if (generation !== this.lockGeneration || this.unlocked !== state) {
           return { ok: false, error: 'locked' }
         }
@@ -1692,11 +1749,15 @@ export class VaultManager {
       try {
         if (sealedCleanup) {
           await writeCsvCleanupBytes({ dir: this.dir, bytes: sealedCleanup, fs: this.fs })
+          await clearCsvCleanupPending({ dir: this.dir, fs: this.fs })
         } else {
           await clearCsvCleanup({ dir: this.dir, fs: this.fs })
         }
       } catch {
-        await clearCsvCleanup({ dir: this.dir, fs: this.fs })
+        // Keep the pending proof (when one was written) so the next unlock can
+        // promote this committed import, but drop the stale committed sidecar
+        // so an earlier reminder cannot be mistaken for this import's record.
+        await clearCsvCleanupCommitted({ dir: this.dir, fs: this.fs })
       }
       if (generation !== this.lockGeneration || this.unlocked !== state) {
         return {
@@ -1912,12 +1973,49 @@ export class VaultManager {
           key: opened.key,
           fs: this.fs
         })
+        const pendingCleanup = await loadCsvCleanup({
+          dir: this.dir,
+          key: opened.key,
+          fs: this.fs,
+          pending: true
+        })
+        if (generation !== this.lockGeneration) {
+          opened.key.fill(0)
+          return { ok: false, error: 'locked' }
+        }
+        let resolvedCleanup = loadedCleanup
+        if (pendingCleanup) {
+          if (
+            pendingCleanup.pendingVaultDigest &&
+            pendingCleanup.pendingVaultDigest === csvEntriesDigest(opened.payload.entries)
+          ) {
+            // The import committed its vault write but crashed or failed before
+            // the committed sidecar landed: promote the proof and persist the
+            // committed sidecar under the current key.
+            resolvedCleanup = pendingCleanup
+            try {
+              await saveCsvCleanup({
+                dir: this.dir,
+                key: opened.key,
+                cleanup: csvCleanupRecord(csvCleanupFromRecord(pendingCleanup)),
+                fs: this.fs
+              })
+              await clearCsvCleanupPending({ dir: this.dir, fs: this.fs })
+            } catch {
+              // Keep the pending proof for a later unlock.
+            }
+          } else {
+            // The pending proof never reached a matching vault commit: reject
+            // it and keep any committed reminder.
+            await clearCsvCleanupPending({ dir: this.dir, fs: this.fs })
+          }
+        }
         if (generation !== this.lockGeneration) {
           opened.key.fill(0)
           return { ok: false, error: 'locked' }
         }
         this.pendingImport = null
-        this.csvCleanup = loadedCleanup ? csvCleanupFromRecord(loadedCleanup) : null
+        this.csvCleanup = resolvedCleanup ? csvCleanupFromRecord(resolvedCleanup) : null
         this.adoptUnlocked(opened.key, opened.kdf, opened.payload)
         this.resetAuthRateLimit()
         this.emitChanged()
@@ -2020,6 +2118,8 @@ export class VaultManager {
           restoredCleanup = record ? csvCleanupFromRecord(record) : null
           if (!restoredCleanup) {
             await clearCsvCleanup({ dir: this.dir, fs: this.fs })
+          } else {
+            await clearCsvCleanupPending({ dir: this.dir, fs: this.fs })
           }
         }
         if (generation !== this.lockGeneration) {

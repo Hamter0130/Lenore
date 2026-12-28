@@ -170,6 +170,13 @@ export interface CsvCleanupRecord {
   fileName: string
   /** SHA-256 hex of the CSV bytes read at preview; delete requires an exact match. */
   sha256: string
+  /**
+   * Pending-only commit proof: SHA-256 digest of the canonical vault entries
+   * written by the in-flight CSV import. Present only in the temporary pending
+   * sidecar so a crash between the vault commit and the committed sidecar
+   * write can be resolved on unlock. Committed sidecars never carry it.
+   */
+  pendingVaultDigest?: string
 }
 
 const ENVELOPE_KEYS = [
@@ -532,10 +539,12 @@ export function validateVaultPayload(value: unknown): VaultPayload {
 }
 
 export function validateCsvCleanupRecord(value: unknown): CsvCleanupRecord {
-  if (
-    !isPlainObject(value) ||
-    !hasExactKeys(value, ['importId', 'path', 'fileName', 'sha256'])
-  ) {
+  if (!isPlainObject(value)) {
+    throw new VaultError('payload-invalid', 'csv-cleanup-shape')
+  }
+  const baseKeys = ['importId', 'path', 'fileName', 'sha256']
+  const hasPending = Object.prototype.hasOwnProperty.call(value, 'pendingVaultDigest')
+  if (!hasExactKeys(value, hasPending ? [...baseKeys, 'pendingVaultDigest'] : baseKeys)) {
     throw new VaultError('payload-invalid', 'csv-cleanup-shape')
   }
   const importId = checkText(value.importId, 'importId', MAX_ID_CHARS, 1)
@@ -556,6 +565,13 @@ export function validateCsvCleanupRecord(value: unknown): CsvCleanupRecord {
     fileName === '..'
   ) {
     throw new VaultError('payload-invalid', 'fileName')
+  }
+  if (hasPending) {
+    const pendingVaultDigest = checkText(value.pendingVaultDigest, 'pendingVaultDigest', 64, 64)
+    if (!/^[0-9a-f]{64}$/.test(pendingVaultDigest)) {
+      throw new VaultError('payload-invalid', 'pendingVaultDigest')
+    }
+    return { importId, path, fileName, sha256, pendingVaultDigest }
   }
   return { importId, path, fileName, sha256 }
 }

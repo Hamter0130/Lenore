@@ -15,7 +15,7 @@ import {
   parsePasswordCsv
 } from '../src/main/vault/csvImport.ts'
 import { MAX_ENTRIES } from '../src/main/vault/limits.ts'
-import { openCsvCleanupWithKey } from '../src/main/vault/crypto.ts'
+import { openCsvCleanupWithKey, sealCsvCleanupWithKey } from '../src/main/vault/crypto.ts'
 import { createVaultManager } from '../src/main/vault/manager.ts'
 import { nodeVaultFs, openPrimary } from '../src/main/vault/store.ts'
 import {
@@ -971,6 +971,158 @@ test('manager handles no-op duplicates, cancel, lock and invalid files safely', 
   }
 }))
 
+test('cleanup pending proof promotes a committed import whose sidecar write failed and is removed afterwards', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-pending-promote-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const sidecarPath = join(vaultDir, 'vault.csv-cleanup')
+    const pendingPath = join(vaultDir, 'vault.csv-cleanup.pending')
+    const csvPath = join(work, 'pending-fake.csv')
+    const csvText =
+      'name,url,username,password\nPending,https://pending.example.test/login,pending-user,FAKE-PENDING-PW\n'
+    writeFileSync(csvPath, csvText)
+    const csvHash = sha256(csvText)
+    let failCommitted = false
+    const fs = makeCsvHookedFs({
+      before: async (name, args) => {
+        if (
+          failCommitted &&
+          name === 'rename' &&
+          String(args[1]).endsWith('vault.csv-cleanup')
+        ) {
+          failCommitted = false
+          throw Object.assign(new Error('fake committed sidecar write failure'), { code: 'EIO' })
+        }
+      }
+    })
+    const { manager } = makeCsvSetup(vaultDir, csvPath, { fs })
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    const preview = await manager.csvPreview()
+    assert.equal(preview.picked, true)
+    failCommitted = true
+    assert.deepEqual(await manager.csvApply(preview.importId), {
+      ok: true,
+      imported: 1,
+      updated: 0,
+      counts: { newCount: 1, duplicateCount: 0, conflictCount: 0, skippedCount: 0 },
+      backupCreated: true,
+      csvChanged: false
+    })
+    // The vault commit succeeded while the committed sidecar write failed: the
+    // pending proof remains and no stale committed sidecar is left behind.
+    assert.equal(existsSync(pendingPath), true)
+    assert.equal(existsSync(sidecarPath), false)
+    await manager.lock('manual')
+    assert.equal(manager.isLocked(), true)
+
+    // A fresh manager promotes the proof on unlock once the decrypted vault
+    // payload matches the pending digest, then removes the pending file.
+    const restarted = makeCsvSetup(vaultDir, csvPath)
+    assert.deepEqual(await restarted.manager.unlock(OLD_PASSWORD), { ok: true })
+    const expected = {
+      ok: true,
+      cleanup: { importId: preview.importId, fileName: 'pending-fake.csv' }
+    }
+    assert.deepEqual(await restarted.manager.getCsvCleanup(), expected)
+    assert.equal(existsSync(pendingPath), false)
+    assert.equal(existsSync(sidecarPath), true)
+    const opened = await openPrimary({ dir: vaultDir, password: OLD_PASSWORD })
+    try {
+      const record = openCsvCleanupWithKey(readFileSync(sidecarPath), opened.key)
+      assert.deepEqual(record, {
+        importId: preview.importId,
+        path: csvPath,
+        fileName: 'pending-fake.csv',
+        sha256: csvHash
+      })
+      assert.equal('pendingVaultDigest' in record, false)
+    } finally {
+      opened.key.fill(0)
+    }
+    assertNoPlaintextInDir(vaultDir, [csvPath, work, 'pending-fake.csv', 'FAKE-PENDING-PW'])
+
+    // The promoted reminder still supports the confirmed delete flow.
+    assert.deepEqual(await restarted.manager.csvDelete(preview.importId, true), {
+      ok: true,
+      deleted: true,
+      fileName: 'pending-fake.csv'
+    })
+    assert.equal(existsSync(csvPath), false)
+    assert.equal(existsSync(sidecarPath), false)
+  } finally {
+    removeDir(work)
+  }
+}))
+
+test('pending cleanup proof from an uncommitted import is rejected on unlock and keeps the previous reminder', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-pending-reject-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const sidecarPath = join(vaultDir, 'vault.csv-cleanup')
+    const pendingPath = join(vaultDir, 'vault.csv-cleanup.pending')
+    const csvA = join(work, 'first-fake.csv')
+    const csvAText =
+      'name,url,username,password\nFirst,https://first.example.test/login,u1,FAKE-FIRST-PW\n'
+    writeFileSync(csvA, csvAText)
+    const setup = makeCsvSetup(vaultDir, csvA)
+    assert.deepEqual(await setup.manager.create(OLD_PASSWORD), { ok: true })
+    const preview = await setup.manager.csvPreview()
+    assert.equal(preview.picked, true)
+    assert.equal((await setup.manager.csvApply(preview.importId)).ok, true)
+    const prior = {
+      ok: true,
+      cleanup: { importId: preview.importId, fileName: 'first-fake.csv' }
+    }
+    assert.deepEqual(await setup.manager.getCsvCleanup(), prior)
+    await setup.manager.lock('manual')
+
+    // Simulate a crash after a later import wrote its pending proof but before
+    // its vault write committed: the digest cannot match the decrypted vault.
+    const csvB = join(work, 'second-fake.csv')
+    const csvBText =
+      'name,url,username,password\nSecond,https://second.example.test/login,u2,FAKE-SECOND-PW\n'
+    writeFileSync(csvB, csvBText)
+    const opened = await openPrimary({ dir: vaultDir, password: OLD_PASSWORD })
+    try {
+      writeFileSync(
+        pendingPath,
+        sealCsvCleanupWithKey(
+          {
+            importId: 'pending-uncommitted-import',
+            path: csvB,
+            fileName: 'second-fake.csv',
+            sha256: sha256(csvBText),
+            pendingVaultDigest: sha256('[]')
+          },
+          opened.key
+        )
+      )
+    } finally {
+      opened.key.fill(0)
+    }
+
+    const restarted = makeCsvSetup(vaultDir, csvB)
+    assert.deepEqual(await restarted.manager.unlock(OLD_PASSWORD), { ok: true })
+    assert.deepEqual(await restarted.manager.getCsvCleanup(), prior)
+    assert.equal(existsSync(pendingPath), false)
+    assert.equal(existsSync(sidecarPath), true)
+    assert.equal(existsSync(csvB), true, 'the rejected import CSV must stay untouched')
+    const reopened = await openPrimary({ dir: vaultDir, password: OLD_PASSWORD })
+    try {
+      assert.deepEqual(openCsvCleanupWithKey(readFileSync(sidecarPath), reopened.key), {
+        importId: preview.importId,
+        path: csvA,
+        fileName: 'first-fake.csv',
+        sha256: sha256(csvAText)
+      })
+    } finally {
+      reopened.key.fill(0)
+    }
+  } finally {
+    removeDir(work)
+  }
+}))
+
 test('cleanup sidecar is encrypted, survives lock/restart and master change, and ignores tampering', withTempDir(async (dir) => {
   const work = makeTempDir('lenore-csv-persist-')
   try {
@@ -995,6 +1147,11 @@ test('cleanup sidecar is encrypted, survives lock/restart and master change, and
       csvChanged: false
     })
     assert.equal(existsSync(sidecarPath), true)
+    assert.equal(
+      existsSync(join(vaultDir, 'vault.csv-cleanup.pending')),
+      false,
+      'a normal import must not leave a pending proof behind'
+    )
 
     // The sidecar is authenticated encryption under the vault key; the CSV
     // path, base name and vault secrets never appear in plaintext on disk.

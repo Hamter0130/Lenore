@@ -2,6 +2,7 @@
 //   vault.json         primary encrypted envelope
 //   vault.bak.json     previous authenticated encrypted generation
 //   vault.csv-cleanup  encrypted main-only last-import cleanup record
+//   vault.csv-cleanup.pending  encrypted commit proof for an in-flight CSV import
 //   *.tmp              only during an atomic replace (ciphertext only)
 //
 // Every multi-step write is ordered so an interruption at ANY step leaves a
@@ -39,6 +40,8 @@ export const PRIMARY_TMP_FILE = 'vault.json.tmp'
 export const BACKUP_TMP_FILE = 'vault.bak.json.tmp'
 export const CSV_CLEANUP_FILE = 'vault.csv-cleanup'
 export const CSV_CLEANUP_TMP_FILE = 'vault.csv-cleanup.tmp'
+export const CSV_CLEANUP_PENDING_FILE = 'vault.csv-cleanup.pending'
+export const CSV_CLEANUP_PENDING_TMP_FILE = 'vault.csv-cleanup.pending.tmp'
 
 export interface VaultState {
   hasPrimary: boolean
@@ -200,6 +203,8 @@ export function vaultPaths(dir: string): {
   backupTmp: string
   csvCleanup: string
   csvCleanupTmp: string
+  csvCleanupPending: string
+  csvCleanupPendingTmp: string
 } {
   return {
     primary: join(dir, PRIMARY_FILE),
@@ -207,7 +212,9 @@ export function vaultPaths(dir: string): {
     primaryTmp: join(dir, PRIMARY_TMP_FILE),
     backupTmp: join(dir, BACKUP_TMP_FILE),
     csvCleanup: join(dir, CSV_CLEANUP_FILE),
-    csvCleanupTmp: join(dir, CSV_CLEANUP_TMP_FILE)
+    csvCleanupTmp: join(dir, CSV_CLEANUP_TMP_FILE),
+    csvCleanupPending: join(dir, CSV_CLEANUP_PENDING_FILE),
+    csvCleanupPendingTmp: join(dir, CSV_CLEANUP_PENDING_TMP_FILE)
   }
 }
 
@@ -350,21 +357,25 @@ export async function writeCsvCleanupBytes(options: {
   dir: string
   bytes: Uint8Array
   fs?: VaultFs
+  /** Write the temporary pending commit-proof sidecar instead of the committed one. */
+  pending?: boolean
 }): Promise<void> {
   const fs = resolveFs(options)
   const paths = vaultPaths(options.dir)
+  const tmpPath = options.pending === true ? paths.csvCleanupPendingTmp : paths.csvCleanupTmp
+  const targetPath = options.pending === true ? paths.csvCleanupPending : paths.csvCleanup
   try {
     await fs.ensureDir(options.dir)
   } catch (error) {
     throw asIoError(error)
   }
   try {
-    await writeTmpAndSync(fs, paths.csvCleanupTmp, options.bytes)
-    await fs.rename(paths.csvCleanupTmp, paths.csvCleanup)
+    await writeTmpAndSync(fs, tmpPath, options.bytes)
+    await fs.rename(tmpPath, targetPath)
     await fs.fsyncDir(options.dir)
   } catch (error) {
     try {
-      await fs.unlink(paths.csvCleanupTmp)
+      await fs.unlink(tmpPath)
     } catch {
       // best effort; the failed write did not replace any prior sidecar
     }
@@ -380,12 +391,15 @@ export async function loadCsvCleanup(options: {
   dir: string
   key: Buffer
   fs?: VaultFs
+  /** Read the pending commit-proof sidecar instead of the committed one. */
+  pending?: boolean
 }): Promise<CsvCleanupRecord | null> {
   const fs = options.fs ?? nodeVaultFs
   const paths = vaultPaths(options.dir)
+  const path = options.pending === true ? paths.csvCleanupPending : paths.csvCleanup
   let read: BoundedRead
   try {
-    read = await fs.readFileBounded(paths.csvCleanup, MAX_CSV_CLEANUP_FILE_BYTES)
+    read = await fs.readFileBounded(path, MAX_CSV_CLEANUP_FILE_BYTES)
   } catch {
     return null
   }
@@ -398,20 +412,44 @@ export async function loadCsvCleanup(options: {
   }
 }
 
-/** Best-effort removal of the cleanup sidecar and any interrupted temp file. */
-export async function clearCsvCleanup(options: { dir: string; fs?: VaultFs }): Promise<void> {
-  const fs = options.fs ?? nodeVaultFs
-  const paths = vaultPaths(options.dir)
+async function unlinkBestEffort(fs: VaultFs, path: string): Promise<void> {
   try {
-    await fs.unlink(paths.csvCleanup)
-  } catch {
-    // best effort; deletion of the CSV already succeeded or is being reset
-  }
-  try {
-    await fs.unlink(paths.csvCleanupTmp)
+    await fs.unlink(path)
   } catch {
     // best effort
   }
+}
+
+/** Best-effort removal of the committed cleanup sidecar and its temp file. */
+export async function clearCsvCleanupCommitted(options: {
+  dir: string
+  fs?: VaultFs
+}): Promise<void> {
+  const fs = options.fs ?? nodeVaultFs
+  const paths = vaultPaths(options.dir)
+  await unlinkBestEffort(fs, paths.csvCleanup)
+  await unlinkBestEffort(fs, paths.csvCleanupTmp)
+}
+
+/** Best-effort removal of the pending commit proof and its temp file. */
+export async function clearCsvCleanupPending(options: {
+  dir: string
+  fs?: VaultFs
+}): Promise<void> {
+  const fs = options.fs ?? nodeVaultFs
+  const paths = vaultPaths(options.dir)
+  await unlinkBestEffort(fs, paths.csvCleanupPending)
+  await unlinkBestEffort(fs, paths.csvCleanupPendingTmp)
+}
+
+/** Best-effort removal of both cleanup sidecars and any interrupted temp files. */
+export async function clearCsvCleanup(options: { dir: string; fs?: VaultFs }): Promise<void> {
+  const fs = options.fs ?? nodeVaultFs
+  const paths = vaultPaths(options.dir)
+  await unlinkBestEffort(fs, paths.csvCleanup)
+  await unlinkBestEffort(fs, paths.csvCleanupTmp)
+  await unlinkBestEffort(fs, paths.csvCleanupPending)
+  await unlinkBestEffort(fs, paths.csvCleanupPendingTmp)
 }
 
 export interface CreateVaultOptions extends StoreOptions {
