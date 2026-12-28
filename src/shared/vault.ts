@@ -93,6 +93,7 @@ export type VaultCsvErrorCode =
   | 'unrecognized-columns'
   | 'missing-columns'
   | 'confirmation-required'
+  | 'file-changed'
 
 export interface VaultCsvPreviewCounts {
   newCount: number

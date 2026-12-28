@@ -5,8 +5,10 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import {
   VAULT_AUTH_ERROR_MESSAGES,
+  VAULT_CSV_ERROR_MESSAGES,
   VAULT_SHELL_ERROR_MESSAGES,
   messageForVaultAuthError,
+  messageForVaultCsvError,
   messageForVaultShellError
 } from '../src/renderer/src/vaultErrors.ts'
 
@@ -55,6 +57,36 @@ test('every auth and shell vault error code has a non-empty user-facing message'
   }
   assert.equal(messageForVaultAuthError('__unknown__'), 'Something went wrong. Nothing was changed.')
   assert.equal(messageForVaultShellError('__unknown__'), 'Something went wrong. Nothing was changed.')
+})
+
+const CSV_CODES = [
+  'locked',
+  'invalid-input',
+  'io-error',
+  'unavailable',
+  'too-large',
+  'too-many-rows',
+  'field-too-long',
+  'too-many-columns',
+  'invalid-encoding',
+  'empty-file',
+  'malformed-csv',
+  'unrecognized-columns',
+  'missing-columns',
+  'confirmation-required',
+  'file-changed'
+]
+
+test('every CSV import error code has a non-empty user-facing explanation', () => {
+  assert.deepEqual(Object.keys(VAULT_CSV_ERROR_MESSAGES).sort(), [...CSV_CODES].sort())
+  for (const code of CSV_CODES) {
+    const message = messageForVaultCsvError(code)
+    assert.equal(typeof message, 'string')
+    assert.ok(message.length > 8, code)
+    assert.notEqual(message, messageForVaultCsvError('__unknown__'))
+  }
+  assert.match(messageForVaultCsvError('file-changed'), /changed since it was previewed/i)
+  assert.match(messageForVaultCsvError('file-changed'), /not deleted/i)
 })
 
 test('auth renderer uses the shared exhaustive error copy', () => {

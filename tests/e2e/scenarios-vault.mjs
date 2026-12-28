@@ -1212,6 +1212,17 @@ async function csvImport(ctx) {
     assert.equal(JSON.stringify(cleanup).includes(csvDir), false, 'CSV directory leaked in cleanup info')
     H.assertNoNeedles(JSON.stringify(cleanup), needles, 'csv cleanup discovery')
 
+    // A CSV edited after preview must never be deleted as if it were the export.
+    const changedCsvText = csvText + '\n'
+    writeFileSync(csvPath, changedCsvText)
+    assert.deepEqual(await A.vaultCsvDelete(s.shell, preview2.importId, true), {
+      ok: false,
+      error: 'file-changed'
+    })
+    assert.equal(readFileSync(csvPath, 'utf8'), changedCsvText)
+    assert.deepEqual(await A.vaultCsvCleanup(s.shell), cleanup)
+    writeFileSync(csvPath, csvText)
+
     // Primary changed; encrypted backup is the previous primary ciphertext.
     assert.notDeepEqual(A.readVaultFile(s.prof.profile, 'vault.json'), primaryBefore)
     assert.deepEqual(

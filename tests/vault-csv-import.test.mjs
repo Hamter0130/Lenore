@@ -2,8 +2,9 @@
 // preview/apply/cancel/delete flow. Fake data and temp folders only.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import {
   classifyCsvRows,
   countCsvDecisions,
@@ -31,6 +32,7 @@ import {
 
 const enc = (text) => new TextEncoder().encode(text)
 const parse = (text) => parsePasswordCsv(enc(text))
+const sha256 = (data) => createHash('sha256').update(data).digest('hex')
 
 function withTempDir(fn) {
   return async () => {
@@ -414,6 +416,68 @@ test('manager preview/apply keeps existing entries by default, saves once with e
   }
 }))
 
+test('manager refuses CSV delete when the file changed since preview and succeeds on identical content', withTempDir(async (dir) => {
+  const work = makeTempDir('lenore-csv-delete-')
+  try {
+    const vaultDir = join(dir, 'vault')
+    const sidecarPath = join(vaultDir, 'vault.csv-cleanup')
+    const csvPath = join(work, 'cleanup.csv')
+    const original = 'name,url,username,password\nCleanup,https://cleanup.example.test/login,u,FAKE-CLEANUP-PW\n'
+    writeFileSync(csvPath, original)
+    const { manager } = makeCsvSetup(vaultDir, csvPath)
+    assert.deepEqual(await manager.create(OLD_PASSWORD), { ok: true })
+    const preview = await manager.csvPreview()
+    assert.equal(preview.picked, true)
+    const applied = await manager.csvApply(preview.importId)
+    assert.equal(applied.ok, true, JSON.stringify(applied))
+    const cleanup = await manager.getCsvCleanup()
+    assert.deepEqual(cleanup, {
+      ok: true,
+      cleanup: { importId: preview.importId, fileName: 'cleanup.csv' }
+    })
+
+    // Changed contents: refuse, keep the token and sidecar, delete nothing.
+    const changed = original + 'Extra,https://extra.example.test/,x,FAKE-EXTRA-PW\n'
+    writeFileSync(csvPath, changed)
+    assert.deepEqual(await manager.csvDelete(preview.importId, true), {
+      ok: false,
+      error: 'file-changed'
+    })
+    assert.equal(readFileSync(csvPath, 'utf8'), changed)
+    assert.deepEqual(await manager.getCsvCleanup(), cleanup)
+    assert.equal(existsSync(sidecarPath), true)
+
+    // Restoring identical previewed contents allows deletion.
+    writeFileSync(csvPath, original)
+    assert.deepEqual(await manager.csvDelete(preview.importId, true), {
+      ok: true,
+      deleted: true,
+      fileName: 'cleanup.csv'
+    })
+    assert.equal(existsSync(csvPath), false)
+    assert.equal(existsSync(sidecarPath), false)
+    assert.deepEqual(await manager.getCsvCleanup(), { ok: true, cleanup: null })
+
+    // A file that was already removed is reported as already gone and the
+    // stale cleanup token/sidecar are cleared without touching anything.
+    writeFileSync(csvPath, original)
+    const preview2 = await manager.csvPreview()
+    assert.equal(preview2.picked, true)
+    const applied2 = await manager.csvApply(preview2.importId)
+    assert.equal(applied2.ok, true, JSON.stringify(applied2))
+    assert.equal(existsSync(sidecarPath), true)
+    unlinkSync(csvPath)
+    assert.deepEqual(await manager.csvDelete(preview2.importId, true), {
+      ok: true,
+      deleted: false
+    })
+    assert.deepEqual(await manager.getCsvCleanup(), { ok: true, cleanup: null })
+    assert.equal(existsSync(sidecarPath), false)
+  } finally {
+    removeDir(work)
+  }
+}))
+
 test('manager overwriteConflicts updates only with explicit opt-in and keeps an encrypted backup', withTempDir(async (dir) => {
   const work = makeTempDir('lenore-csv-files-')
   try {
@@ -605,10 +669,10 @@ test('cleanup sidecar is encrypted, survives lock/restart and master change, and
     const vaultDir = join(dir, 'vault')
     const sidecarPath = join(vaultDir, 'vault.csv-cleanup')
     const csvPath = join(work, 'persist-fake.csv')
-    writeFileSync(
-      csvPath,
+    const csvText =
       'name,url,username,password\nPersist,https://persist.example.test/login,persist-user,FAKE-PERSIST-PW\n'
-    )
+    writeFileSync(csvPath, csvText)
+    const csvHash = sha256(csvText)
 
     const first = makeCsvSetup(vaultDir, csvPath)
     assert.deepEqual(await first.manager.create(OLD_PASSWORD), { ok: true })
@@ -630,7 +694,8 @@ test('cleanup sidecar is encrypted, survives lock/restart and master change, and
       assert.deepEqual(openCsvCleanupWithKey(readFileSync(sidecarPath), opened.key), {
         importId: preview.importId,
         path: csvPath,
-        fileName: 'persist-fake.csv'
+        fileName: 'persist-fake.csv',
+        sha256: csvHash
       })
     } finally {
       opened.key.fill(0)
@@ -655,7 +720,8 @@ test('cleanup sidecar is encrypted, survives lock/restart and master change, and
       assert.deepEqual(openCsvCleanupWithKey(readFileSync(sidecarPath), newOpened.key), {
         importId: preview.importId,
         path: csvPath,
-        fileName: 'persist-fake.csv'
+        fileName: 'persist-fake.csv',
+        sha256: csvHash
       })
     } finally {
       newOpened.key.fill(0)

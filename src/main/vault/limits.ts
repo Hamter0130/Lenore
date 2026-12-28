@@ -168,6 +168,8 @@ export interface CsvCleanupRecord {
   importId: string
   path: string
   fileName: string
+  /** SHA-256 hex of the CSV bytes read at preview; delete requires an exact match. */
+  sha256: string
 }
 
 const ENVELOPE_KEYS = [
@@ -532,13 +534,17 @@ export function validateVaultPayload(value: unknown): VaultPayload {
 export function validateCsvCleanupRecord(value: unknown): CsvCleanupRecord {
   if (
     !isPlainObject(value) ||
-    !hasExactKeys(value, ['importId', 'path', 'fileName'])
+    !hasExactKeys(value, ['importId', 'path', 'fileName', 'sha256'])
   ) {
     throw new VaultError('payload-invalid', 'csv-cleanup-shape')
   }
   const importId = checkText(value.importId, 'importId', MAX_ID_CHARS, 1)
   const path = checkText(value.path, 'path', MAX_CSV_CLEANUP_PATH_CHARS, 1)
   const fileName = checkText(value.fileName, 'fileName', MAX_CSV_CLEANUP_FILE_NAME_CHARS, 1)
+  const sha256 = checkText(value.sha256, 'sha256', 64, 64)
+  if (!/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new VaultError('payload-invalid', 'sha256')
+  }
   if (path.includes('\0') || path.trim().length === 0) {
     throw new VaultError('payload-invalid', 'path')
   }
@@ -551,7 +557,7 @@ export function validateCsvCleanupRecord(value: unknown): CsvCleanupRecord {
   ) {
     throw new VaultError('payload-invalid', 'fileName')
   }
-  return { importId, path, fileName }
+  return { importId, path, fileName, sha256 }
 }
 
 function passwordCharCount(value: string): number {

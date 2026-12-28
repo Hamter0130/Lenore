@@ -49,7 +49,9 @@ export const VAULT_CSV_ERROR_MESSAGES: Record<VaultCsvErrorCode, string> = {
     'That CSV has columns Lenore does not recognize. Use an unmodified Chrome, Edge, Firefox or Bitwarden export. Nothing was changed.',
   'missing-columns':
     'That CSV is missing columns required for its export format. Nothing was changed.',
-  'confirmation-required': 'Confirm that you want to delete the CSV file.'
+  'confirmation-required': 'Confirm that you want to delete the CSV file.',
+  'file-changed':
+    'That CSV file changed since it was previewed, so it was not deleted. Delete it yourself if you still want it gone.'
 }
 
 const AUTH_FALLBACK = 'Something went wrong. Nothing was changed.'

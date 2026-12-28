@@ -3,7 +3,7 @@
 // clipboard auto-clear policy. Electron-free by design (dependencies are
 // injected) so the whole lifecycle can be unit-tested in Node.
 
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { VaultError, isVaultError } from './errors.ts'
@@ -138,20 +138,36 @@ interface PendingCsvImport {
   format: VaultCsvFormat
   rows: CsvImportRow[]
   skippedCount: number
+  sha256: string
 }
 
 interface CsvCleanup {
   id: string
   path: string
   fileName: string
+  sha256: string
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex')
 }
 
 function csvCleanupRecord(cleanup: CsvCleanup): CsvCleanupRecord {
-  return { importId: cleanup.id, path: cleanup.path, fileName: cleanup.fileName }
+  return {
+    importId: cleanup.id,
+    path: cleanup.path,
+    fileName: cleanup.fileName,
+    sha256: cleanup.sha256
+  }
 }
 
 function csvCleanupFromRecord(record: CsvCleanupRecord): CsvCleanup {
-  return { id: record.importId, path: record.path, fileName: record.fileName }
+  return {
+    id: record.importId,
+    path: record.path,
+    fileName: record.fileName,
+    sha256: record.sha256
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1441,7 +1457,8 @@ export class VaultManager {
         fileName,
         format: parsed.format,
         rows: parsed.rows,
-        skippedCount: parsed.skippedCount
+        skippedCount: parsed.skippedCount,
+        sha256: sha256Hex(read.bytes)
       }
       this.touchActivity()
       return {
@@ -1556,7 +1573,8 @@ export class VaultManager {
       const cleanup: CsvCleanup = {
         id: pending.id,
         path: pending.path,
-        fileName: pending.fileName
+        fileName: pending.fileName,
+        sha256: pending.sha256
       }
       if (imported === 0 && updated === 0) {
         this.clearPendingCsv()
@@ -1645,8 +1663,9 @@ export class VaultManager {
   /**
    * Delete the exact CSV file picked for the most recent preview/import, and
    * only after explicit confirmation. The shell never supplies a path; the
-   * operation is refused when no token matches or when the target is inside
-   * the vault directory.
+   * operation is refused when no token matches, when the target is inside
+   * the vault directory, or when the file's contents no longer match the
+   * SHA-256 captured at preview (so a replaced/edited file is never deleted).
    */
   async csvDelete(importIdInput: unknown, confirmInput: unknown): Promise<VaultCsvDeleteResult> {
     const cleanup = this.csvCleanup
@@ -1661,6 +1680,23 @@ export class VaultManager {
     if (confirmInput !== true) return { ok: false, error: 'confirmation-required' }
     if (await pathInsideDirResolved(cleanup.path, this.dir)) {
       return { ok: false, error: 'invalid-input' }
+    }
+    let current: Awaited<ReturnType<VaultFs['readFileBounded']>>
+    try {
+      current = await this.fs.readFileBounded(cleanup.path, MAX_CSV_BYTES)
+    } catch {
+      return { ok: false, error: 'io-error' }
+    }
+    if (this.unlocked === null || this.csvCleanup !== cleanup) {
+      return { ok: false, error: this.unlocked === null ? 'locked' : 'invalid-input' }
+    }
+    if (!current.exists) {
+      this.csvCleanup = null
+      await clearCsvCleanup({ dir: this.dir, fs: this.fs })
+      return { ok: true, deleted: false }
+    }
+    if (current.tooLarge || !current.bytes || sha256Hex(current.bytes) !== cleanup.sha256) {
+      return { ok: false, error: 'file-changed' }
     }
     try {
       await this.fs.unlink(cleanup.path)
