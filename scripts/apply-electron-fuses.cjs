@@ -24,7 +24,9 @@ exports.default = async function applyElectronFuses(context) {
     executablePath = path.join(context.appOutDir, executableName)
   }
 
-  console.log(`  [fuses] disabling RunAsNode, Node CLI inspect arguments, NODE_OPTIONS on ${executablePath}`)
+  console.log(
+    `  [fuses] disabling RunAsNode, Node CLI inspect arguments, and EnableNodeOptionsEnvironmentVariable (strips NODE_OPTIONS) on ${executablePath}`
+  )
   await flipFuses(executablePath, {
     version: FuseVersion.V1,
     [FuseV1Options.RunAsNode]: false,

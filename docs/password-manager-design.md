@@ -665,6 +665,27 @@ production build.
   if any are present. A unit test also proves the markers exist in the test module, are absent from
   the production stub, and that the scanner detects a planted marker.
 
+### 8.1 Packaged launch hardening: fuses and NODE_OPTIONS
+
+- `scripts/apply-electron-fuses.cjs` (`afterPack`, before signing and EVS VMP) disables the
+  Electron fuses `RunAsNode`, `EnableNodeCliInspectArguments` and
+  `EnableNodeOptionsEnvironmentVariable`.
+- Disabling `EnableNodeOptionsEnvironmentVariable` makes the packaged Electron runtime ignore
+  `NODE_OPTIONS`: `NODE_OPTIONS` is stripped by the fuse, not refused: the fuse acts before
+  main-process JavaScript runs, so `--inspect`, `--require`, `--import` and `--loader`
+  smuggled through `NODE_OPTIONS` never apply and the launch guard never sees the value.
+- Command-line switches are refused by `findForbiddenDebugLaunch()` in
+  `src/main/launchGuard.ts` before single-instance bootstrap and window creation:
+  `--remote-debugging-port`, `--remote-debugging-pipe`, Node inspect switches,
+  `--require`/`--import`/`--loader` and dangerous `--js-flags=` values exit the packaged
+  process.
+- The guard also contains a `NODE_OPTIONS` token check, but it is defense-in-depth only (for
+  example if the fuse wiring ever regresses or the fuse was not applied). On a normal packaged
+  launch the fused Electron runtime has already stripped `NODE_OPTIONS` before main JavaScript
+  runs, so that check cannot be reached there.
+- Dev and test builds keep debugging enabled (guard bypassed); the test-build flag is compile-time
+  only (§8).
+
 ## 9. Threat model
 
 **Protects against:** offline theft of `vault.json`, `vault.bak.json`, timestamped pre-import

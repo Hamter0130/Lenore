@@ -2,6 +2,10 @@
  * Launch hardening for packaged builds. Dev and test builds keep debugging
  * switches; a packaged production build must refuse them before any window is
  * created or any vault can be unlocked.
+ *
+ * NODE_OPTIONS is not refused on a normal packaged launch: the
+ * EnableNodeOptionsEnvironmentVariable fuse strips it before main JS runs.
+ * The NODE_OPTIONS token check below is defense-in-depth only.
  */
 
 export interface LaunchGuardOptions {
@@ -19,6 +23,8 @@ const FORBIDDEN_ARG_PREFIXES = [
   '--experimental-loader'
 ] as const
 
+// Defense-in-depth only: packaged Electron strips NODE_OPTIONS via the disabled
+// EnableNodeOptionsEnvironmentVariable fuse before this code runs.
 const FORBIDDEN_NODE_OPTIONS = [
   '--inspect',
   '--require',

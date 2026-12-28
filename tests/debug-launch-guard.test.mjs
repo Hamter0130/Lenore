@@ -113,3 +113,29 @@ test('packaging flips RunAsNode and inspect fuses in afterPack before signing', 
   const pkg = JSON.parse(read('package.json'))
   assert.ok(pkg.devDependencies['@electron/fuses'], '@electron/fuses must be a devDependency')
 })
+
+test('packaging disables the NODE_OPTIONS fuse and docs say it is stripped, not refused', () => {
+  const hook = read('scripts/apply-electron-fuses.cjs')
+  assert.match(
+    hook,
+    /FuseV1Options\.EnableNodeOptionsEnvironmentVariable\]\s*:\s*false/,
+    'the NODE_OPTIONS fuse must be disabled'
+  )
+  const doc = read('docs/password-manager-design.md')
+  assert.match(doc, /EnableNodeOptionsEnvironmentVariable/)
+  assert.match(
+    doc,
+    /NODE_OPTIONS`? is stripped by the fuse, not refused/i,
+    'docs must state the fuse strips NODE_OPTIONS before main runs'
+  )
+  assert.match(
+    doc,
+    /stripped[^.]*before[^.]*(main|application|JavaScript)/i,
+    'docs must explain the fuse acts before main JS executes'
+  )
+  assert.match(
+    doc,
+    /defense-in-depth/i,
+    'docs must label the launch guard NODE_OPTIONS check as defense-in-depth'
+  )
+})
