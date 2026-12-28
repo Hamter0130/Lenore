@@ -41,6 +41,101 @@ class ExtensionManager {
   /** Short-lived cache so snapshot broadcasts do not re-read manifests each tick. */
   private listCache: { at: number; value: InstalledExtension[] } | null = null
   private iconCache = new Map<string, string>()
+  /**
+   * Per-partition, per-extension load failures (key = partition + NUL + id).
+   * electron-chrome-web-store's loadAllExtensions swallows per-extension
+   * errors, so failures are recorded from an explicit retry/probe and cleared
+   * as soon as a later load succeeds. Surfaced via resolveAction().loadError
+   * and list()[].loadError.
+   */
+  private loadErrors = new Map<string, string>()
+
+  private loadErrorKey(partition: string, id: string): string {
+    return `${partition}\u0000${id}`
+  }
+
+  private recordLoadError(partition: string, id: string, err: unknown): void {
+    this.loadErrors.set(this.loadErrorKey(partition, id), friendlyError(err))
+    this.invalidateList()
+  }
+
+  private clearLoadError(partition: string, id: string): void {
+    const key = this.loadErrorKey(partition, id)
+    if (this.loadErrors.delete(key)) this.invalidateList()
+  }
+
+  private clearLoadErrorsForId(id: string): void {
+    const suffix = `\u0000${id}`
+    let changed = false
+    for (const key of [...this.loadErrors.keys()]) {
+      if (key.endsWith(suffix)) {
+        this.loadErrors.delete(key)
+        changed = true
+      }
+    }
+    if (changed) this.invalidateList()
+  }
+
+  private clearLoadErrorsForPartition(partition: string): void {
+    const prefix = `${partition}\u0000`
+    let changed = false
+    for (const key of [...this.loadErrors.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.loadErrors.delete(key)
+        changed = true
+      }
+    }
+    if (changed) this.invalidateList()
+  }
+
+  getLoadError(partition: string | null, id: string): string | undefined {
+    if (!partition) return undefined
+    return this.loadErrors.get(this.loadErrorKey(partition, id))
+  }
+
+  /** Most recently recorded load error for an extension in any Space session. */
+  private loadErrorForInstalled(id: string): string | undefined {
+    const suffix = `\u0000${id}`
+    let found: string | undefined
+    for (const [key, message] of this.loadErrors) {
+      if (key.endsWith(suffix)) found = message
+    }
+    return found
+  }
+
+  /**
+   * loadAllExtensions catches per-extension failures internally, so after it
+   * runs, retry every enabled store extension that is still missing from the
+   * session: a successful retry clears any previous error, a failing one
+   * records Chromium's message for the UI.
+   */
+  private async probeStoreLoadFailures(
+    ses: Session,
+    partition: string,
+    disabled: ReadonlySet<string>
+  ): Promise<void> {
+    for (const ext of this.list()) {
+      if (ext.unpacked) continue
+      if (disabled.has(ext.id) || ext.enabled === false) {
+        this.clearLoadError(partition, ext.id)
+        continue
+      }
+      if (ses.getExtension(ext.id)) {
+        this.clearLoadError(partition, ext.id)
+        continue
+      }
+      const found = this.findStoreExtensionPath(ext.id)
+      if (!found) continue
+      try {
+        // Extensions never get local file:// access (Chrome-style default).
+        await ses.loadExtension(found.path, { allowFileAccess: false })
+        this.clearLoadError(partition, ext.id)
+      } catch (err) {
+        this.recordLoadError(partition, ext.id, err)
+        console.warn(`[Extensions] Could not load ${ext.id} in ${partition}:`, err)
+      }
+    }
+  }
 
   private invalidateList(): void {
     this.listCache = null
@@ -121,6 +216,7 @@ class ExtensionManager {
   forgetPartition(partition: string): void {
     this.loadedPartitions.delete(partition)
     this.loading.delete(partition)
+    this.clearLoadErrorsForPartition(partition)
   }
 
   private allSpaceSessions(): Array<{ partition: string; ses: Session }> {
@@ -279,7 +375,8 @@ class ExtensionManager {
         unpacked: false,
         iconUrl: this.readIconDataUrl(extPath, this.resolveIconPath(manifest)),
         actionKind: actionKindOf(manifest),
-        limitedApis: limitedApisProp(manifest)
+        limitedApis: limitedApisProp(manifest),
+        loadError: this.loadErrorForInstalled(idEntry.name)
       })
     }
 
@@ -318,7 +415,8 @@ class ExtensionManager {
         unpacked: true,
         iconUrl: this.readIconFromFolder(rec.path),
         actionKind: unpackedActionKind,
-        limitedApis: unpackedLimitedApis
+        limitedApis: unpackedLimitedApis,
+        loadError: this.loadErrorForInstalled(rec.id)
       })
     }
 
@@ -435,7 +533,8 @@ class ExtensionManager {
       actionTitle,
       limitedApis: limitedApisProp(manifestSource),
       issue,
-      ephemeral: ephemeral || undefined
+      ephemeral: ephemeral || undefined,
+      loadError: this.getLoadError(partition, id)
     }
   }
 
@@ -452,13 +551,16 @@ class ExtensionManager {
       if (!this.loadedPartitions.has(partition)) continue
       try {
         await loadAllExtensions(ses, root, { allowUnpacked: false })
+        await this.probeStoreLoadFailures(ses, partition, disabled)
         for (const rec of store.unpackedExtensions) {
           if (disabled.has(rec.id) || ses.getExtension(rec.id)) continue
           if (!existsSync(join(rec.path, 'manifest.json'))) continue
           try {
             // Extensions never get local file:// access (Chrome-style default).
             await ses.loadExtension(rec.path, { allowFileAccess: false })
+            this.clearLoadError(partition, rec.id)
           } catch (err) {
+            this.recordLoadError(partition, rec.id, err)
             console.warn(`[Extensions] Could not sync unpacked extension ${rec.name}:`, err)
           }
         }
@@ -503,9 +605,10 @@ class ExtensionManager {
           console.warn(`[Extensions] Could not enable Chrome Web Store in ${partition}:`, err)
         }
         await loadAllExtensions(ses, this.getExtensionsPath(), { allowUnpacked: false })
+        const disabled = new Set<string>(storeManager.get().settings.disabledExtensions || [])
+        await this.probeStoreLoadFailures(ses, partition, disabled)
         this.loadedPartitions.add(partition)
         await this.removeDisabledFromSession(ses)
-        const disabled = new Set<string>(storeManager.get().settings.disabledExtensions || [])
         // Developer-mode unpacked folders are re-loaded from disk on every launch.
         for (const rec of storeManager.get().unpackedExtensions) {
           if (disabled.has(rec.id) || ses.getExtension(rec.id)) continue
@@ -513,7 +616,9 @@ class ExtensionManager {
           try {
             // Extensions never get local file:// access (Chrome-style default).
             await ses.loadExtension(rec.path, { allowFileAccess: false })
+            this.clearLoadError(partition, rec.id)
           } catch (err) {
+            this.recordLoadError(partition, rec.id, err)
             console.warn(`[Extensions] Could not load unpacked extension ${rec.name}:`, err)
           }
         }
@@ -664,10 +769,11 @@ class ExtensionManager {
     this.persistDisabledExtensions(disabled)
 
     let firstError: unknown = null
-    for (const { ses } of this.allSpaceSessions()) {
+    for (const { partition, ses } of this.allSpaceSessions()) {
       try {
         if (!enabled) {
           if (ses.getExtension(id)) ses.removeExtension(id)
+          this.clearLoadError(partition, id)
         } else {
           if (!ses.getExtension(id)) {
             const extPath = this.getExtensionPath(id)
@@ -675,9 +781,11 @@ class ExtensionManager {
             // Extensions never get local file:// access (Chrome-style default).
             await ses.loadExtension(extPath, { allowFileAccess: false })
           }
+          this.clearLoadError(partition, id)
         }
       } catch (err) {
         if (!firstError) firstError = err
+        if (enabled) this.recordLoadError(partition, id, err)
         console.warn(`[Extensions] Could not ${enabled ? 'enable' : 'disable'} ${id}:`, err)
       }
     }
@@ -702,17 +810,23 @@ class ExtensionManager {
     const sessions = this.allSpaceSessions()
     let loaded: Extension | null = null
     let firstError: unknown = null
-    for (const { ses } of sessions) {
+    const failures: Array<{ partition: string; err: unknown }> = []
+    for (const { partition, ses } of sessions) {
       try {
         // Unpacked folders are arbitrary user paths; they get no file:// access.
         loaded = await ses.loadExtension(dir, { allowFileAccess: false })
+        this.clearLoadError(partition, loaded.id)
       } catch (err) {
+        failures.push({ partition, err })
         if (!firstError) firstError = err
         console.warn('[Extensions] Could not load unpacked folder in a session:', err)
       }
     }
     if (!loaded) {
       throw new Error(friendlyError(firstError || new Error('Could not load the extension folder.')))
+    }
+    for (const failure of failures) {
+      this.recordLoadError(failure.partition, loaded.id, failure.err)
     }
 
     const loadedManifest = (loaded.manifest || manifest) as Record<string, unknown>
@@ -799,6 +913,7 @@ class ExtensionManager {
       }
     }
     storeManager.scheduleSave()
+    this.clearLoadErrorsForId(id)
     this.invalidateList()
     return this.list()
   }

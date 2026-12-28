@@ -13,6 +13,7 @@ import {
   Trash2
 } from 'lucide-react'
 import type { InstalledExtension } from '../../../shared/types'
+import { ExtToggle } from './ExtToggle'
 
 interface ExtensionsPanelProps {
   developerMode: boolean
@@ -31,33 +32,6 @@ function cleanError(err: unknown): string {
     .replace(/^Error:\s*/i, '')
 }
 
-const ExtToggle: React.FC<{
-  checked: boolean
-  onChange: () => void
-  disabled?: boolean
-  label: string
-}> = ({ checked, onChange, disabled, label }) => (
-  <button
-    type="button"
-    role="switch"
-    aria-checked={checked}
-    aria-label={label}
-    disabled={disabled}
-    onClick={onChange}
-    className={`relative w-9 h-5 rounded-full shrink-0 transition-colors duration-150 border disabled:opacity-40 ${
-      checked
-        ? 'bg-emerald-500/80 border-emerald-300/50'
-        : 'bg-black/40 border-white/15 hover:bg-black/55'
-    }`}
-  >
-    <span
-      className={`absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-full bg-white shadow transition-transform duration-150 ${
-        checked ? 'translate-x-4' : ''
-      }`}
-    />
-  </button>
-)
-
 export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
   developerMode,
   spaceId,
@@ -70,6 +44,7 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
   const [input, setInput] = useState('')
   const [installing, setInstalling] = useState(false)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [toggleErrors, setToggleErrors] = useState<Record<string, string>>({})
   const [loadingUnpacked, setLoadingUnpacked] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -147,12 +122,18 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
     if (busyId) return
     const next = ext.enabled === false
     setBusyId(ext.id)
-    setError(null)
+    setToggleErrors((prev) => {
+      if (!(ext.id in prev)) return prev
+      const copy = { ...prev }
+      delete copy[ext.id]
+      return copy
+    })
     try {
       setExtensions(await window.lenore.setExtensionEnabled(ext.id, next))
       flash(`${next ? 'Enabled' : 'Disabled'} ${ext.name}`)
     } catch (err) {
-      setError(cleanError(err))
+      // Shown inline under the switch for the failing row (role=alert).
+      setToggleErrors((prev) => ({ ...prev, [ext.id]: cleanError(err) }))
     } finally {
       setBusyId(null)
     }
@@ -396,6 +377,16 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                         {ext.description}
                       </div>
                     )}
+                    {ext.loadError && (
+                      <div
+                        data-extension-load-error={ext.id}
+                        role="alert"
+                        title={ext.loadError}
+                        className="text-[10.5px] text-rose-200/95 mt-1 break-words"
+                      >
+                        Could not load: {ext.loadError}
+                      </div>
+                    )}
                     <div className="flex items-center flex-wrap gap-1.5 mt-2.5">
                       <button
                         onClick={() =>
@@ -471,6 +462,8 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                       label={`Enable ${ext.name}`}
                       checked={enabled}
                       disabled={busy}
+                      loading={busy}
+                      error={toggleErrors[ext.id]}
                       onChange={() => void toggleEnabled(ext)}
                     />
                     <span className="text-[10px] text-zinc-500">{enabled ? 'On' : 'Off'}</span>

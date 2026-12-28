@@ -76,6 +76,56 @@ export function limitedApisProp(manifest: unknown): LimitedExtensionApi[] | unde
   return list.length ? list : undefined
 }
 
+// ---------------------------------------------------------------------------
+// Extensions header counts
+// ---------------------------------------------------------------------------
+
+export interface ExtensionCountInput {
+  /** Switched on in Lenore (enabled !== false on InstalledExtension) */
+  enabled: boolean
+  /** Actually loaded in the active Space's session (from ExtensionActionInfo) */
+  loaded: boolean
+}
+
+export interface ExtensionCounts {
+  total: number
+  enabled: number
+  disabled: number
+  loaded: number
+  notLoaded: number
+}
+
+/**
+ * Counts installed extensions for the Extensions header. A disabled extension
+ * never counts as loaded even if a stale action-info snapshot still says so,
+ * and disabled extensions are reported separately as "off" so they stay
+ * visible in the label instead of disappearing from the denominator.
+ */
+export function extensionCounts(rows: readonly ExtensionCountInput[]): ExtensionCounts {
+  let enabled = 0
+  let loaded = 0
+  for (const row of rows) {
+    if (!row.enabled) continue
+    enabled += 1
+    if (row.loaded) loaded += 1
+  }
+  return {
+    total: rows.length,
+    enabled,
+    disabled: rows.length - enabled,
+    loaded,
+    notLoaded: enabled - loaded
+  }
+}
+
+/** Header summary such as "3 loaded · 1 off" (and "N not loaded" when needed). */
+export function extensionCountLabel(counts: ExtensionCounts): string {
+  const parts = [`${counts.loaded} loaded`]
+  if (counts.disabled > 0) parts.push(`${counts.disabled} off`)
+  if (counts.notLoaded > 0) parts.push(`${counts.notLoaded} not loaded`)
+  return parts.join(' · ')
+}
+
 /** Concise list for chips/notes, e.g. "cookies, contextMenus". */
 export function describeLimitedApis(list: readonly string[]): string {
   return list.join(', ')

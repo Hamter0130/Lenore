@@ -9,6 +9,8 @@ import { readFileSync } from 'node:fs'
 import {
   actionKindOf,
   describeLimitedApis,
+  extensionCountLabel,
+  extensionCounts,
   LIMITED_EXTENSION_APIS,
   limitedApisNote,
   limitedApisOf,
@@ -229,4 +231,91 @@ test('menu shows an amber limited badge and inline note instead of hiding the ex
   assert.match(menu, /\$\{limitedSuffix\}`\}/)
   // Limited extensions are not "unavailable": no such word returns.
   assert.doesNotMatch(menu, /unavailable/i)
+})
+
+// ---------------------------------------------------------------------------
+// Extensions menu toggle / disabled count / load-error surfacing.
+// ---------------------------------------------------------------------------
+
+test('extensionCounts and extensionCountLabel keep disabled extensions visible as "off"', () => {
+  const rows = [
+    { enabled: true, loaded: true },
+    { enabled: true, loaded: true },
+    { enabled: true, loaded: true },
+    // A stale action-info snapshot must not count a disabled extension as loaded.
+    { enabled: false, loaded: true }
+  ]
+  const counts = extensionCounts(rows)
+  assert.deepEqual(counts, { total: 4, enabled: 3, disabled: 1, loaded: 3, notLoaded: 0 })
+  assert.equal(extensionCountLabel(counts), '3 loaded · 1 off')
+
+  // No disabled extensions: no "off" suffix.
+  assert.equal(
+    extensionCountLabel(extensionCounts([
+      { enabled: true, loaded: true },
+      { enabled: true, loaded: false }
+    ])),
+    '1 loaded · 1 not loaded'
+  )
+  // Multiple disabled extensions and enabled-but-not-loaded are both shown.
+  const mixed = extensionCounts([
+    { enabled: true, loaded: true },
+    { enabled: true, loaded: false },
+    { enabled: false, loaded: false },
+    { enabled: false, loaded: true }
+  ])
+  assert.deepEqual(mixed, { total: 4, enabled: 2, disabled: 2, loaded: 1, notLoaded: 1 })
+  assert.equal(extensionCountLabel(mixed), '1 loaded · 2 off · 1 not loaded')
+  assert.equal(extensionCountLabel(extensionCounts([])), '0 loaded')
+})
+
+test('Extensions menu header uses the count helper and each row gets an accessible shared toggle', () => {
+  assert.match(menu, /extensionCounts\(/)
+  assert.match(menu, /extensionCountLabel\(counts\)/)
+  assert.match(menu, /data-extension-count-label/)
+  assert.doesNotMatch(menu, /\{loadedCount\}<\/span>/)
+  // Rows toggle through the host, keep per-id busy/error state, and refresh
+  // action info after the call settles.
+  assert.match(menu, /from '\.\/ExtToggle'/)
+  assert.match(menu, /<ExtToggle/)
+  assert.match(menu, /setExtensionEnabled\(ext\.id, next\)/)
+  assert.match(menu, /toggleErrors\[ext\.id\]/)
+  assert.match(menu, /data-extension-enabled=\{rowEnabled \? 'true' : 'false'\}/)
+  assert.match(menu, /const enabledKey = extList\.map\(/)
+  assert.match(menu, /\[spaceId, extKey, enabledKey, infoNonce\]/)
+  // The panel reuses the same switch instead of keeping its own copy.
+  const panel = read('../src/renderer/src/components/ExtensionsPanel.tsx')
+  assert.match(panel, /from '\.\/ExtToggle'/)
+  assert.doesNotMatch(panel, /const ExtToggle\s*:/)
+  assert.match(panel, /<ExtToggle/)
+  const toggle = read('../src/renderer/src/components/ExtToggle.tsx')
+  assert.match(toggle, /role="switch"/)
+  assert.match(toggle, /aria-checked=\{checked\}/)
+  assert.match(toggle, /aria-busy=\{loading \? true : undefined\}/)
+  assert.match(toggle, /focus-visible:ring-/)
+  assert.match(toggle, /Loader2/)
+  assert.match(toggle, /role="alert"/)
+  assert.match(toggle, /data-ext-toggle-error/)
+})
+
+test('per-extension load errors are captured in the host and surfaced in both UIs', () => {
+  const installed = sliceBetween(types, 'export interface InstalledExtension {', '}')
+  assert.match(installed, /loadError\?: string/)
+  const actionInfo = sliceBetween(types, 'export interface ExtensionActionInfo {', '}')
+  assert.match(actionInfo, /loadError\?: string/)
+  // Host records failures per partition+id and clears them on success.
+  assert.match(extMain, /private loadErrors = new Map<string, string>\(\)/)
+  assert.match(extMain, /private async probeStoreLoadFailures\(/)
+  assert.equal((extMain.match(/await this\.probeStoreLoadFailures\(/g) || []).length, 2)
+  assert.match(extMain, /this\.recordLoadError\(partition, rec\.id, err\)/)
+  assert.match(extMain, /this\.recordLoadError\(partition, ext\.id, err\)/)
+  assert.match(extMain, /loadError: this\.getLoadError\(partition, id\)/)
+  assert.match(extMain, /loadError: this\.loadErrorForInstalled\(idEntry\.name\)/)
+  // Both the menu row and the settings card show the error inline (not title-only).
+  assert.match(menu, /data-extension-load-error-text=\{ext\.id\}/)
+  assert.match(menu, /role="alert"/)
+  assert.match(menu, /Could not load: \{loadError\}/)
+  const panel = read('../src/renderer/src/components/ExtensionsPanel.tsx')
+  assert.match(panel, /data-extension-load-error=\{ext\.id\}/)
+  assert.match(panel, /Could not load: \{ext\.loadError\}/)
 })

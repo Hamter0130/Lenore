@@ -1164,6 +1164,11 @@ export interface InstalledExtension {
    * wire (see LIMITED_EXTENSION_APIS). Omitted when there are none.
    */
   limitedApis?: LimitedExtensionApi[]
+  /**
+   * Last Chromium error when this extension failed to load into a Space
+   * session. Omitted when the last load succeeded (or was never attempted).
+   */
+  loadError?: string
 }
 
 /** Result of activating an extension's toolbar action in the active Space. */
@@ -1219,6 +1224,11 @@ export interface ExtensionActionInfo {
   issue?: string
   /** True when the active Space is ephemeral, so extension state is wiped when the Space closes */
   ephemeral?: boolean
+  /**
+   * Chromium's error when this extension is enabled but failed to load in the
+   * active Space's session, so "not loaded" can say why instead of guessing.
+   */
+  loadError?: string
 }
 
 export interface AppInfo {
