@@ -200,6 +200,17 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
     window.setTimeout(() => void refresh(), 250)
   }
 
+  // Retry a failed CDM install: turning DRM off and back on re-runs the
+  // startup gate for this session when possible, and stays honest about the
+  // restart Electron needs when the updater only started at launch.
+  const retryDrm = (): void => {
+    window.lenore.updateSettings({ drmPlayback: false })
+    window.setTimeout(() => {
+      window.lenore.updateSettings({ drmPlayback: true })
+      void refresh()
+    }, 300)
+  }
+
   const applyIsolation = (isolation: 'persistent' | 'ephemeral'): void => {
     if (!privacy) return
     void run('isolation', async () => {
@@ -478,6 +489,20 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
                           DRM playback is on. Widevine CDM is downloading or being verified in the
                           background; the component updater returns to offline mode once it
                           finishes.
+                        </>
+                      ) : privacy.drmError ? (
+                        <>
+                          <span data-privacy-drm-error>
+                            Widevine CDM install failed: {privacy.drmError}{' '}
+                          </span>
+                          <button
+                            type="button"
+                            data-privacy-drm-retry
+                            onClick={retryDrm}
+                            className="text-emerald-300 hover:text-emerald-200 underline underline-offset-2"
+                          >
+                            Retry
+                          </button>
                         </>
                       ) : privacy.drmReady ? (
                         <>

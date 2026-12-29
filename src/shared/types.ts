@@ -840,6 +840,14 @@ export interface BrowserSettings {
    * update connection). Turning it on fetches/refreshes the CDM on demand.
    */
   drmPlayback?: boolean
+  /**
+   * First-launch Widevine opt-in prompt (see src/main/drmOptIn.ts). Undefined
+   * means "not asked yet" on a fresh profile; the renderer asks once and then
+   * stores true (on either answer) so it never asks again.
+   * Deliberately kept out of the first-run setup flow for now so it can be
+   * lifted into it later.
+   */
+  drmOptInPromptSeen?: boolean
   /** Block WebRTC IP leaks & telemetry pings */
   lenorePrivacyHardening: boolean
   /** DNS mode: 'system' (OS resolver, default) or 'secure' (DNS-over-HTTPS only) */
@@ -1337,6 +1345,10 @@ export interface PrivacyPanelState {
   drmInstalling: boolean
   /** Enabling DRM needs a restart before the component updater can run */
   drmRestartRequired: boolean
+  /** Last CDM install error, so the Privacy panel can show a failed state */
+  drmError: string | null
+  /** First-launch Widevine opt-in still needs to be asked (not seen, DRM off) */
+  drmOptInPending: boolean
   /** Whether tracking-parameter stripping is enabled by default */
   stripTrackingParams: boolean
   /** Tracking parameters stripped this session (names only, never full URLs) */

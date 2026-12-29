@@ -159,6 +159,7 @@ import { LenoreMiniView } from './components/LenoreMiniView'
 import { PasswordsSheet } from './components/PasswordsSheet'
 import { PeekFrame } from './components/PeekFrame'
 import { PrivacyPanel } from './components/PrivacyPanel'
+import { DrmOptInBanner } from './components/DrmOptInBanner'
 import { SettingsModal } from './components/SettingsModal'
 import { ShieldsPopup } from './components/ShieldsPopup'
 import { Sidebar } from './components/Sidebar'
@@ -247,6 +248,9 @@ const MainBrowserShell: React.FC = () => {
   const [boostsOpen, setBoostsOpen] = useState(false)
   const [atcOpen, setAtcOpen] = useState(false)
   const [privacyOpen, setPrivacyOpen] = useState(false)
+  // Keeps the Widevine opt-in banner mounted to offer the restart after Yes,
+  // even though the persisted pending flag flips off immediately.
+  const [drmOptInRestartOffered, setDrmOptInRestartOffered] = useState(false)
   const [passwordsOpen, setPasswordsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null)
   const [toast, setToast] = useState<{ text: string; kind: 'ok' | 'error' } | null>(null)
@@ -1649,6 +1653,20 @@ const MainBrowserShell: React.FC = () => {
 
       {privacyOpen && (
         <PrivacyPanel accent={activeTheme.accent} onClose={() => setPrivacyOpen(false)} />
+      )}
+
+      {(shieldsState?.privacy.drmOptInPending || drmOptInRestartOffered) && !privacyOpen && (
+        <DrmOptInBanner
+          restartOffered={drmOptInRestartOffered}
+          onYes={() => {
+            void window.lenore.updateSettings({ drmPlayback: true, drmOptInPromptSeen: true })
+            setDrmOptInRestartOffered(true)
+          }}
+          onDismiss={() => {
+            void window.lenore.updateSettings({ drmOptInPromptSeen: true })
+            setDrmOptInRestartOffered(false)
+          }}
+        />
       )}
 
       {passwordsOpen && (

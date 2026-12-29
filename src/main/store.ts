@@ -120,6 +120,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   enableUblockOrigin: true,
   enableNativeBlocker: true,
   drmPlayback: false,
+  drmOptInPromptSeen: false,
   lenorePrivacyHardening: true,
   dnsMode: 'system',
   dnsProvider: 'cloudflare',

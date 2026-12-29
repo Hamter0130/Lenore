@@ -627,10 +627,99 @@ async function searchField(ctx) {
   }
 }
 
+
+async function drmOptIn(ctx) {
+  const s = await H.startApp(ctx, 'drm-optin')
+  try {
+    // Fresh temp profile: the one-time banner appears exactly once.
+    await waitFor(
+      async () => Boolean(await s.shell.eval("Boolean(document.querySelector('[data-drm-optin-banner]'))")),
+      { label: 'drm opt-in banner on fresh profile', timeout: 20000 }
+    )
+    assert.ok(
+      (await s.shell.eval("document.querySelector('[data-drm-optin-banner]').textContent")).includes('Spotify'),
+      'banner explains Spotify/Netflix protected playback'
+    )
+    let privacy = await s.shell.eval('window.lenore.getPrivacyState()')
+    assert.equal(privacy.drmOptInPending, true)
+    assert.equal(privacy.drmPlayback, false)
+
+    // Not now: nothing downloads (drmPlayback stays off) and it never reappears.
+    await s.shell.eval("document.querySelector('[data-drm-optin-no]').click()")
+    await waitFor(
+      async () => !(await s.shell.eval("Boolean(document.querySelector('[data-drm-optin-banner]'))")),
+      { label: 'banner dismissed after Not now', timeout: 10000 }
+    )
+    privacy = await s.shell.eval('window.lenore.getPrivacyState()')
+    assert.equal(privacy.drmPlayback, false, 'Not now must not enable DRM')
+    assert.equal(privacy.drmOptInPending, false, 'Not now must persist dismissal')
+    await sleep(1200)
+    assert.equal(
+      await s.shell.eval("Boolean(document.querySelector('[data-drm-optin-banner]'))"),
+      false,
+      'banner must not reappear after dismissal'
+    )
+
+    // Relaunch in the same temp profile: still dismissed, still nothing downloaded.
+    // Close/kill the old instance first (same pattern as the vault scenarios).
+    try { s.tracker.close() } catch {}
+    try { s.shell.close() } catch {}
+    try { A.killProfileProcesses(s.prof.marker) } catch {}
+    await sleep(600)
+    const s2 = await H.relaunch(ctx, s)
+    try {
+      await sleep(2500)
+      assert.equal(
+        await s2.shell.eval("Boolean(document.querySelector('[data-drm-optin-banner]'))"),
+        false,
+        'banner must stay dismissed after relaunch'
+      )
+      const privacy2 = await s2.shell.eval('window.lenore.getPrivacyState()')
+      assert.equal(privacy2.drmPlayback, false)
+      assert.equal(privacy2.drmOptInPending, false)
+    } finally {
+      await H.stopApp(s2)
+    }
+  } finally {
+    // First instance was already closed/killed above for the relaunch.
+    if (s.app && A.isAlive(s.app)) {
+      try { await H.stopApp(s) } catch {}
+    }
+  }
+}
+
+async function drmOptInYes(ctx) {
+  const s = await H.startApp(ctx, 'drm-optin-yes')
+  try {
+    await waitFor(
+      async () => Boolean(await s.shell.eval("Boolean(document.querySelector('[data-drm-optin-banner]'))")),
+      { label: 'drm opt-in banner (yes path)', timeout: 20000 }
+    )
+    await s.shell.eval("document.querySelector('[data-drm-optin-yes]').click()")
+    await waitFor(
+      async () =>
+        (await s.shell.eval("Boolean(document.querySelector('[data-drm-optin-restart]'))")) === true,
+      { label: 'restart offer after Yes', timeout: 10000 }
+    )
+    // Yes persists the existing drmPlayback setting (download happens at next launch).
+    const privacy = await s.shell.eval('window.lenore.getPrivacyState()')
+    assert.equal(privacy.drmPlayback, true)
+    assert.equal(privacy.drmOptInPending, false)
+    assert.match(
+      await s.shell.eval("document.querySelector('[data-drm-optin-restart]').textContent"),
+      /Restart now/
+    )
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
 export const CORE_SCENARIOS = [
   { name: 'wrong-origins', run: wrongOrigins, watchdogMs: 180000 },
   { name: 'iframes', run: iframes, watchdogMs: 150000 },
   { name: 'navigation-during-fill', run: navigationDuringFill, watchdogMs: 180000 },
   { name: 'autofill-suggestions', run: autofillSuggestions, watchdogMs: 150000 },
-  { name: 'search-field', run: searchField, watchdogMs: 150000 }
+  { name: 'search-field', run: searchField, watchdogMs: 150000 },
+  { name: 'drm-optin', run: drmOptIn, watchdogMs: 180000 },
+  { name: 'drm-optin-yes', run: drmOptInYes, watchdogMs: 150000 }
 ]

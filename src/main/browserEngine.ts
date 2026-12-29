@@ -121,6 +121,7 @@ import {
 import { buildAssetUrl, unwrapAssetUrl } from './assets'
 import { buildPrivacyServices } from './privacy'
 import { configureDrm, getDrmStatus } from './drm'
+import { shouldPromptDrmOptIn } from './drmOptIn'
 import { permissionManager, type SitePermissionAction, type SitePermissionId } from './permissions'
 import { attachPageContextMenu } from './contextMenu'
 import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
@@ -12252,6 +12253,8 @@ export class BrowserEngine {
       drmReady: drm.ready,
       drmInstalling: drm.installing,
       drmRestartRequired: drm.restartRequired,
+      drmError: drm.lastError,
+      drmOptInPending: shouldPromptDrmOptIn(settings),
       stripTrackingParams:
         settings.shieldsEnabled !== false && settings.shieldsStripTrackingParams !== false,
       strippedParams: { total: summary.strippedTotal, names: summary.strippedNames },
