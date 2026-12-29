@@ -30,3 +30,16 @@ profile/
 # Real-app E2E test build output and temp profiles
 .e2e-out/
 tests/e2e/.profiles/
+
+# secrets, env files and local keys/certificates
+.env
+.env.*
+*.pfx
+!tests/e2e/fixtures/cert.pfx
+*.p12
+*.pem
+*.key
+*.crt
+# Exception: tests/e2e/fixtures/cert.pfx stays tracked on purpose as a
+# throwaway self-signed local E2E HTTPS test fixture (passphrase is in
+# tests/e2e/servers.mjs). It is not a code-signing certificate.
