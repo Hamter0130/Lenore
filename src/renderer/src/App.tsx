@@ -251,6 +251,9 @@ const MainBrowserShell: React.FC = () => {
   // Keeps the Widevine opt-in banner mounted to offer the restart after Yes,
   // even though the persisted pending flag flips off immediately.
   const [drmOptInRestartOffered, setDrmOptInRestartOffered] = useState(false)
+  // Last prompted site name, kept so the post-Yes restart offer can still
+  // name the site after the prompt flag clears.
+  const lastDrmPromptNameRef = useRef<string | null>(null)
   const [passwordsOpen, setPasswordsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null)
   const [toast, setToast] = useState<{ text: string; kind: 'ok' | 'error' } | null>(null)
@@ -1655,19 +1658,35 @@ const MainBrowserShell: React.FC = () => {
         <PrivacyPanel accent={activeTheme.accent} onClose={() => setPrivacyOpen(false)} />
       )}
 
-      {(shieldsState?.privacy.drmOptInPending || drmOptInRestartOffered) && !privacyOpen && (
-        <DrmOptInBanner
-          restartOffered={drmOptInRestartOffered}
-          onYes={() => {
-            void window.lenore.updateSettings({ drmPlayback: true, drmOptInPromptSeen: true })
-            setDrmOptInRestartOffered(true)
-          }}
-          onDismiss={() => {
-            void window.lenore.updateSettings({ drmOptInPromptSeen: true })
-            setDrmOptInRestartOffered(false)
-          }}
-        />
-      )}
+      {(() => {
+        const prompt = shieldsState?.privacy.drmOptInPrompt
+        // Site-triggered (main process, active tab only): show the prompt, or
+        // keep it mounted after Yes to offer the restart. One banner max.
+        if ((!prompt && !drmOptInRestartOffered) || privacyOpen) return null
+        const siteName = prompt?.name ?? lastDrmPromptNameRef.current ?? 'This site'
+        if (prompt) lastDrmPromptNameRef.current = prompt.name
+        return (
+          <DrmOptInBanner
+            siteName={siteName}
+            restartOffered={drmOptInRestartOffered}
+            onYes={() => {
+              void window.lenore.updateSettings({ drmPlayback: true })
+              setDrmOptInRestartOffered(true)
+            }}
+            onDismiss={() => {
+              if (prompt) {
+                void window.lenore.updateSettings({
+                  drmOptInDismissedHosts: [
+                    ...(snapshot?.settings.drmOptInDismissedHosts ?? []),
+                    prompt.host
+                  ]
+                })
+              }
+              setDrmOptInRestartOffered(false)
+            }}
+          />
+        )
+      })()}
 
       {passwordsOpen && (
         <PasswordsSheet onClose={() => setPasswordsOpen(false)} onToast={showToast} />

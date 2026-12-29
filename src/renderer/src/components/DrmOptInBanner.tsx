@@ -1,24 +1,25 @@
 /**
- * One-time first-launch Widevine opt-in banner.
+ * Widevine opt-in banner for a known protected-playback site.
  *
- * Shown only while shieldsState.privacy.drmOptInPending is true (fresh
- * profile, DRM off, never asked), and kept mounted by the parent for the
- * restart offer after "Yes" via the controlled `restartOffered` prop.
- * "Yes" persists drmPlayback=true + prompt-seen (the Widevine module then
- * downloads via the component updater on the next launch, after the offered
- * restart) and "Not now" only marks it seen, so nothing downloads and the
- * prompt never appears again. Deliberately a standalone component so
- * first-run setup can lift it later.
+ * Shown only while shieldsState.privacy.drmOptInPrompt is non-null — the
+ * main process decided (from the active tab real URL, exact hostname) that
+ * DRM is off and this listed site was not dismissed. "Yes" persists
+ * drmPlayback=true (the Widevine module then downloads via the component
+ * updater on the next launch, after the offered restart); "Not now" records
+ * this exact hostname so that site never prompts again. The parent keeps
+ * the banner mounted for the restart offer after Yes via the controlled
+ * `restartOffered` prop. Standalone so first-run setup can lift it later.
  */
 import { Lock } from 'lucide-react'
 
 interface Props {
+  siteName: string
   restartOffered: boolean
   onYes: () => void
   onDismiss: () => void
 }
 
-export function DrmOptInBanner({ restartOffered, onYes, onDismiss }: Props) {
+export function DrmOptInBanner({ siteName, restartOffered, onYes, onDismiss }: Props) {
   return (
     <div
       data-drm-optin-banner
@@ -37,10 +38,9 @@ export function DrmOptInBanner({ restartOffered, onYes, onDismiss }: Props) {
             </p>
           ) : (
             <p className="mt-1 text-xs leading-relaxed text-zinc-300">
-              Services like Spotify and Netflix play protected audio and video through Google&apos;s
-              Widevine module. Lenore never downloads it unless you say yes: enabling it downloads
-              the module (about 23&nbsp;MB) and needs a restart. You can change this anytime in
-              Privacy settings.
+              {siteName} plays protected content through Google&apos;s Widevine module. Lenore never
+              downloads it unless you say yes: enabling it downloads the module (about 23&nbsp;MB)
+              and needs a restart. You can change this anytime in Privacy settings.
             </p>
           )}
         </div>

@@ -23,6 +23,7 @@ import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../s
 import { normalizeWallpaperPalette, paletteFromTheme, parseCssColor } from '../shared/themeTokens'
 import { normalizeThemePickerFields, setPickerTuning } from '../shared/coloredPicker'
 import { normalizeWebsiteTheme } from './websiteTheme'
+import { normalizeDismissedHosts } from './drmOptIn'
 import { capDownloadsKeepingHandedOff } from '../shared/downloads'
 import { normalizeMemoryBadgeThreshold } from '../shared/memoryFormat'
 import {
@@ -120,7 +121,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   enableUblockOrigin: true,
   enableNativeBlocker: true,
   drmPlayback: false,
-  drmOptInPromptSeen: false,
+  drmOptInDismissedHosts: [],
   lenorePrivacyHardening: true,
   dnsMode: 'system',
   dnsProvider: 'cloudflare',
@@ -960,6 +961,8 @@ class StoreManager {
             liquidGlass: normalizeLiquidGlassTuning(rawSettings.liquidGlass),
             homeWallpaper: normalizedWallpaper,
             savedWallpapers: normalizedSaved,
+            // Widevine opt-in dismissals: exact hostnames only; junk becomes [].
+            drmOptInDismissedHosts: normalizeDismissedHosts(rawSettings.drmOptInDismissedHosts),
             // Never-save origins: corrupt/malformed input becomes an empty list.
             vaultNeverSaveOrigins: normalizeNeverSaveOrigins(
               rawSettings.vaultNeverSaveOrigins

@@ -121,7 +121,7 @@ import {
 import { buildAssetUrl, unwrapAssetUrl } from './assets'
 import { buildPrivacyServices } from './privacy'
 import { configureDrm, getDrmStatus } from './drm'
-import { shouldPromptDrmOptIn } from './drmOptIn'
+import { drmPromptForUrl, normalizeDismissedHosts } from './drmOptIn'
 import { permissionManager, type SitePermissionAction, type SitePermissionId } from './permissions'
 import { attachPageContextMenu } from './contextMenu'
 import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
@@ -210,7 +210,7 @@ import {
   hardenPrivilegedWebContents,
   resolveDevRendererUrl
 } from './navigationGuard'
-import { isTestCertificateTrusted } from '@lenore/test-support'
+import { drmExtraSiteHosts, isTestCertificateTrusted } from '@lenore/test-support'
 import {
   FUTURISTIC_FLYOUT_SLACK,
   SIDEBAR_COLLAPSED_WIDTH,
@@ -12254,7 +12254,7 @@ export class BrowserEngine {
       drmInstalling: drm.installing,
       drmRestartRequired: drm.restartRequired,
       drmError: drm.lastError,
-      drmOptInPending: shouldPromptDrmOptIn(settings),
+      drmOptInPrompt: this.drmOptInPromptForActiveTab(settings),
       stripTrackingParams:
         settings.shieldsEnabled !== false && settings.shieldsStripTrackingParams !== false,
       strippedParams: { total: summary.strippedTotal, names: summary.strippedNames },
@@ -12317,6 +12317,21 @@ export class BrowserEngine {
   }
 
   /** Fresh privacy state: refreshes uBlock list stats for the active Space first. */
+  /**
+   * Widevine opt-in prompt for the ACTIVE tab only, decided here in the main
+   * process from the tab's real (store) URL. Recomputed on every privacy
+   * snapshot (navigations, tab switches, settings changes all rebroadcast),
+   * so redirects and tab switches update it without any page injection.
+   */
+  private drmOptInPromptForActiveTab(
+    settings: { drmPlayback?: boolean; drmOptInDismissedHosts?: unknown }
+  ): { host: string; name: string } | null {
+    const store = storeManager.get()
+    const tab = store.activeTabId ? store.tabs.find((t) => t.id === store.activeTabId) : null
+    if (!tab) return null
+    return drmPromptForUrl(tab.url, settings, drmExtraSiteHosts())
+  }
+
   async getPrivacyStateFresh(): Promise<PrivacyPanelState> {
     const store = storeManager.get()
     const space = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
@@ -14161,6 +14176,12 @@ export class BrowserEngine {
     }
     if (patch.websiteTheme !== undefined) {
       this.setWebsiteTheme(patch.websiteTheme)
+    }
+    if (patch.drmOptInDismissedHosts !== undefined) {
+      store.settings.drmOptInDismissedHosts = normalizeDismissedHosts(
+        patch.drmOptInDismissedHosts
+      )
+      this.broadcastSnapshot()
     }
     if (patch.drmPlayback !== undefined) {
       // Widevine / component updater gate: turning it off stops the component
