@@ -839,6 +839,54 @@ async function drmOptInYes(ctx) {
     await H.stopApp(s);
   }
 }
+async function workerIdentity(ctx) {
+  const s = await H.startApp(ctx, 'worker-identity')
+  try {
+    clearPingLog()
+    // Loopback HTTP is a trustworthy origin for ServiceWorkers; the HTTPS
+    // fixture's self-signed certificate blocks ServiceWorker script fetches.
+    const url = 'http://127.0.0.1:18080/worker-identity?t=' + Date.now()
+    await s.shell.eval(
+      'window.lenore.createTab({ url: ' + JSON.stringify(url) + ', tier: "today", activate: true })'
+    )
+    const tab = await A.connectTab(s.port, 'worker-identity')
+    const state = await waitFor(
+      async () => {
+        const parsed = JSON.parse((await tab.eval('JSON.stringify(window.__ua || {})')) || '{}')
+        if (parsed.sharedError || parsed.serviceError) return parsed
+        if (parsed.page && parsed.shared && parsed.service) return parsed
+        return null
+      },
+      { label: 'page, SharedWorker and ServiceWorker UAs', timeout: 20000, interval: 100 }
+    )
+    assert.equal(state.sharedError, undefined, 'SharedWorker must start: ' + state.sharedError)
+    assert.equal(state.serviceError, undefined, 'ServiceWorker must register: ' + state.serviceError)
+    for (const kind of ['page', 'shared', 'service']) {
+      assert.match(String(state[kind] || ''), /Chrome\/\d+\.\d+\.\d+\.\d+/, kind + ' UA must be Chrome-shaped')
+      assert.doesNotMatch(String(state[kind] || ''), /Electron|Lenore/i, kind + ' UA must not leak Electron/Lenore')
+    }
+    assert.equal(state.shared, state.page, 'SharedWorker UA must match the page UA')
+    assert.equal(state.service, state.page, 'ServiceWorker UA must match the page UA')
+
+    const requests = await waitFor(
+      () => {
+        const found = { page: null, shared: null, service: null }
+        for (const entry of pingLog) {
+          const m = /^workerRequestUa:(page|shared|service)=(.*)$/.exec(entry)
+          if (m) found[m[1]] = m[2]
+        }
+        return found.page && found.shared && found.service ? found : null
+      },
+      { label: 'worker fetch request UAs', timeout: 10000, interval: 100 }
+    )
+    for (const kind of ['page', 'shared', 'service']) {
+      assert.equal(requests[kind], state.page, kind + ' request User-Agent must match the page UA')
+    }
+  } finally {
+    await H.stopApp(s)
+  }
+}
+
 export const CORE_SCENARIOS = [
   { name: 'wrong-origins', run: wrongOrigins, watchdogMs: 180000 },
   { name: 'iframes', run: iframes, watchdogMs: 150000 },
@@ -846,5 +894,6 @@ export const CORE_SCENARIOS = [
   { name: 'autofill-suggestions', run: autofillSuggestions, watchdogMs: 150000 },
   { name: 'search-field', run: searchField, watchdogMs: 150000 },
   { name: 'drm-optin', run: drmOptIn, watchdogMs: 180000 },
-  { name: 'drm-optin-yes', run: drmOptInYes, watchdogMs: 150000 }
+  { name: 'drm-optin-yes', run: drmOptInYes, watchdogMs: 150000 },
+  { name: 'worker-identity', run: workerIdentity, watchdogMs: 120000 }
 ]

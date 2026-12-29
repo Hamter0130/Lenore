@@ -249,6 +249,50 @@ const DONE_SCRIPT = `
   document.getElementById('done-text').textContent = 'Redirected to ' + location.href;
 `
 
+const UA_SHARED_WORKER_JS = `
+self.onconnect = function (event) {
+  var port = event.ports[0];
+  port.onmessage = function () {
+    fetch('/ping?workerFetch=shared&includeUa=1').catch(function () {});
+    port.postMessage({ ua: navigator.userAgent });
+  };
+};
+`
+
+const UA_SERVICE_WORKER_JS = `
+self.addEventListener('install', function () { self.skipWaiting(); });
+self.addEventListener('activate', function (event) { event.waitUntil(self.clients.claim()); });
+self.addEventListener('message', function (event) {
+  if (event.source) event.source.postMessage({ ua: navigator.userAgent });
+  fetch('/ping?workerFetch=service&includeUa=1').catch(function () {});
+});
+`
+
+const UA_PAGE_SCRIPT = `
+  window.__ua = { page: navigator.userAgent };
+  function recordUa(kind, ua) {
+    window.__ua[kind] = ua;
+    var el = document.getElementById('ua-result');
+    if (el) el.textContent = JSON.stringify(window.__ua);
+  }
+  fetch('/ping?workerFetch=page&includeUa=1');
+  try {
+    var shared = new SharedWorker('/ua-worker.js');
+    shared.port.onmessage = function (ev) { recordUa('shared', ev.data.ua); };
+    shared.port.start();
+    shared.port.postMessage('ua');
+  } catch (e) { recordUa('sharedError', String(e)); }
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', function (ev) { recordUa('service', ev.data.ua); });
+    navigator.serviceWorker.register('/ua-sw.js').then(function (reg) {
+      return navigator.serviceWorker.ready.then(function () {
+        var target = navigator.serviceWorker.controller || reg.active;
+        if (target) target.postMessage('ua');
+      });
+    }).catch(function (e) { recordUa('serviceError', String(e)); });
+  }
+`
+
 export const pingLog = [];
 export function clearPingLog() {
   pingLog.length = 0;
@@ -257,9 +301,21 @@ export function clearPingLog() {
 function handler(req, res) {
   const url = new URL(req.url, 'https://localhost')
   if (url.pathname === '/ping') {
+    if (url.searchParams.get('includeUa') === '1') {
+      pingLog.push('workerRequestUa:' + url.searchParams.get('workerFetch') + '=' + (req.headers['user-agent'] || ''))
+    }
     pingLog.push(url.search.replace(/^\?/, ''));
     res.writeHead(204, { 'cache-control': 'no-store' })
     res.end()
+    return
+  }
+  if (url.pathname === '/ua-worker.js' || url.pathname === '/ua-sw.js') {
+    res.writeHead(200, {
+      'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'no-store',
+      'service-worker-allowed': '/'
+    })
+    res.end(url.pathname === '/ua-worker.js' ? UA_SHARED_WORKER_JS : UA_SERVICE_WORKER_JS)
     return
   }
   if (url.pathname.startsWith('/download/')) {
@@ -328,6 +384,13 @@ function handler(req, res) {
   }
   if (url.pathname === '/drm-page') {
     return send(page({ title: 'DRM test page', body: '<main><h1>DRM test page</h1></main>' }))
+  }
+  if (url.pathname === '/worker-identity') {
+    return send(page({
+      title: 'Worker identity',
+      body: '<main><div class="card"><h1>Worker identity</h1><pre id="ua-result"></pre></div></main>',
+      script: UA_PAGE_SCRIPT
+    }))
   }
   if (url.pathname === '/done') {
     return send(page({ title: 'Done', body: DONE_BODY, script: DONE_SCRIPT }))

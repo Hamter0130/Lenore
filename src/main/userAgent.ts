@@ -12,9 +12,15 @@ import type { Session } from 'electron'
 // - `<major>` comes from Chromium's own version (`process.versions.chrome`),
 //   so it stays current across Electron upgrades and matches the Chrome major
 //   in the native `Sec-CH-UA` client hints.
-// - This only calls `session.setUserAgent`; it registers NO session.webRequest
-//   listener, so uBlock Origin keeps exclusive ownership of the network event
-//   pipeline (see adblocker.applyPrivacyHeaders for why that matters).
+// - This calls `session.setUserAgent` and `app.userAgentFallback`; it registers
+//   NO session.webRequest listener, so uBlock Origin keeps exclusive ownership
+//   of the network event pipeline (see adblocker.applyPrivacyHeaders for why
+//   that matters).
+// - Both surfaces are required: session overrides cover pages, dedicated
+//   workers and fetches, while SharedWorker / ServiceWorker contexts read the
+//   browser-process fallback. Leaving the fallback as Electron's default sends
+//   `Electron/...` from those workers while the page says Chrome, which
+//   Cloudflare Turnstile rejects with error 600010.
 
 /** Used only when `process.versions.chrome` is missing or unparseable. */
 export const FALLBACK_CHROME_MAJOR = '120'
@@ -77,6 +83,30 @@ export function applySessionUserAgent(ses: Session, userAgent = buildChromeUserA
     ses.setUserAgent(userAgent)
   } catch (err) {
     console.warn('[Privacy] Could not set the Space session User-Agent:', err)
+  }
+  return userAgent
+}
+
+/** Minimal shape of Electron's `app` needed to set the process-wide UA fallback. */
+export interface UserAgentFallbackTarget {
+  userAgentFallback: string
+}
+
+/**
+ * Sets the process-wide fallback UA that Chromium uses for worker contexts
+ * (SharedWorker, ServiceWorker) and any session without its own override. Must
+ * run before the first window or session exists and must match the per-session
+ * UA, otherwise the browser presents two identities to challenge providers.
+ * Never throws.
+ */
+export function applyGlobalUserAgentFallback(
+  target: UserAgentFallbackTarget,
+  userAgent = buildChromeUserAgent()
+): string {
+  try {
+    target.userAgentFallback = userAgent
+  } catch (err) {
+    console.warn('[Privacy] Could not set the global User-Agent fallback:', err)
   }
   return userAgent
 }

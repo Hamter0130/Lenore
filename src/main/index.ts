@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url'
 import { getAppIcon } from './appIcon'
 import { BrowserEngine } from './browserEngine'
 import { applyShieldLaunchSwitches } from './shields'
+import { applyGlobalUserAgentFallback, buildChromeUserAgent } from './userAgent'
 import { ASSET_SCHEME, registerAssetProtocol } from './assets'
 import { applyDnsSettings } from './dns'
 import { storeManager } from './store'
@@ -196,6 +197,11 @@ if (!smokeRequested) {
 }
 
 function bootstrapApp(): void {
+  // PRIV-01: set the process-wide UA fallback before any session or worker
+  // exists. Session overrides alone leave SharedWorker/ServiceWorker requests
+  // on Electron's default UA, which makes Cloudflare Turnstile fail (600010).
+  applyGlobalUserAgentFallback(app, buildChromeUserAgent())
+
   // Match the AppUserModelID baked into the Start-menu/desktop shortcuts so
   // Windows groups and badges the taskbar button under Lenore's own icon.
   if (process.platform === 'win32') app.setAppUserModelId('com.lenore.browser')
