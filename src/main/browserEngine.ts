@@ -19,6 +19,7 @@ import {
 } from 'electron'
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -109,14 +110,28 @@ import {
 } from '../shared/arcImport'
 import {
   MAX_BOOKMARKS_HTML_BYTES,
+  ONBOARDING_BROWSERS,
   detectBrowsers,
   formatBookmarksImportMessage,
   parseBookmarksHtml,
   resolveOnboardingPlan,
   type BookmarksHtmlImportResult,
+  type OnboardingBrowserId,
   type OnboardingBrowserInfo,
   type OnboardingFinishResult
 } from '../shared/onboarding'
+import {
+  countImportedSettings,
+  type BrowserImportResult,
+  type BrowserImportSelection
+} from '../shared/browserImport'
+import {
+  bookmarksFromProfile,
+  discoverBrowserProfiles,
+  publicBrowserProfiles,
+  settingsFromProfile,
+  type DiscoveredBrowserProfile
+} from './browserProfiles'
 import {
   addCaseCard,
   createCaseId,
@@ -137,7 +152,6 @@ import { attachPageContextMenu } from './contextMenu'
 import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
 import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../shared/dns'
 import { normalizeFingerprintMode } from '../shared/fingerprintMode'
-import { normalizePlatformStyle, platformStyleFromHost } from '../shared/platformStyle'
 import {
   normalizeWebsiteTheme,
   prepaintWebsiteViewBackground,
@@ -292,7 +306,7 @@ import {
   type VaultPageSuggestState
 } from '../shared/vaultAutofill'
 import { applyBoostsToWebContents, ZAP_MODE_SCRIPT } from './boostEngine'
-import { storeManager, withWallpaperPalette } from './store'
+import { getDataDir, storeManager, withWallpaperPalette } from './store'
 
 interface LiveViewEntry {
   tabId: string
@@ -13870,16 +13884,230 @@ export class BrowserEngine {
   // ---------------------------------------------------------------------------
 
   /**
-   * Lists the supported browsers and whether their executable is installed.
-   * Only standard install paths are probed; profile directories are never read.
+   * Lists the supported browsers, whether their executable is installed, and
+   * the read-only profile summaries discovered for the Import step. Executable
+   * detection only probes standard install paths; profile discovery only reads
+   * allow-listed bookmark/preference/extension files (see browserProfiles.ts).
    */
   detectOnboardingBrowsers(): OnboardingBrowserInfo[] {
+    const env = process.env as Record<string, string | undefined>
+    const home = app.getPath('home')
     return detectBrowsers(
       (candidate) => existsSync(candidate),
       process.platform,
-      process.env as Record<string, string | undefined>,
-      app.getPath('home')
-    )
+      env,
+      home
+    ).map((info) => {
+      let profiles: DiscoveredBrowserProfile[] = []
+      try {
+        profiles = discoverBrowserProfiles(info.id, process.platform, env, home)
+      } catch {
+        profiles = []
+      }
+      return {
+        ...info,
+        detected: info.detected || profiles.length > 0,
+        profiles: publicBrowserProfiles(profiles)
+      }
+    })
+  }
+
+  /**
+   * Imports the selected read-only data from one browser profile into Lenore:
+   *  - bookmarks into the active Space (deduped, tracking params stripped),
+   *  - search engine and startup pages into Lenore settings,
+   *  - extension folders copied into Lenore's own data directory and loaded,
+   *  - Arc spaces/folders/pinned tabs from StorableSidebar.json when the Arc
+   *    sidebar box is ticked (on by default).
+   * The selection is validated against a fresh discovery pass so only profiles
+   * found by the allow-listed scanner can be read. History, passwords, cookies
+   * and web-data databases are never opened and nothing is written back to the
+   * source browser.
+   */
+  async importFromBrowserProfile(payload: unknown): Promise<BrowserImportResult> {
+    const fail = (message: string): BrowserImportResult => ({ ok: false, message })
+    const raw =
+      payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : null
+    if (!raw) return fail('Choose a browser profile to import from.')
+    const browser = ONBOARDING_BROWSERS.find((item) => item.id === raw.browserId)
+    if (!browser) return fail('That browser is not supported for import.')
+    const browserId: OnboardingBrowserId = browser.id
+    const profileId = typeof raw.profileId === 'string' ? raw.profileId.trim() : ''
+    if (!profileId || profileId.length > 120) return fail('Choose a browser profile to import from.')
+    const selection: BrowserImportSelection = {
+      browserId,
+      profileId,
+      bookmarks: raw.bookmarks === true,
+      settings: raw.settings === true,
+      extensions: raw.extensions === true,
+      arcSidebar: raw.arcSidebar !== false
+    }
+    const wantsArcSidebar = browserId === 'arc' && selection.arcSidebar !== false
+    if (
+      !selection.bookmarks &&
+      !selection.settings &&
+      !selection.extensions &&
+      !wantsArcSidebar
+    ) {
+      return fail('Choose at least one thing to import.')
+    }
+
+    const env = process.env as Record<string, string | undefined>
+    const home = app.getPath('home')
+    let discovered: DiscoveredBrowserProfile[] = []
+    try {
+      discovered = discoverBrowserProfiles(browserId, process.platform, env, home)
+    } catch {
+      discovered = []
+    }
+    const entry = discovered.find((candidate) => candidate.profile.id === profileId)
+    if (!entry) {
+      return fail(
+        `${browser.name} profile is no longer available. Nothing was changed.`
+      )
+    }
+
+    const store = storeManager.get()
+    const warnings: string[] = []
+    let bookmarksAdded = 0
+    let settingsApplied = 0
+    let extensionsImported = 0
+    let arcSpaces = 0
+    let arcFolders = 0
+    let arcPinnedTabs = 0
+
+    if (selection.bookmarks) {
+      const items = bookmarksFromProfile(entry)
+      const existing = new Set(store.bookmarks.map((bookmark) => bookmark.url))
+      const activeSpaceId = store.activeSpaceId
+      const now = Date.now()
+      for (const item of items) {
+        const url = stripTrackingParams(item.url, true).url
+        if (!url || existing.has(url)) continue
+        existing.add(url)
+        store.bookmarks.unshift({
+          id: randomUUID(),
+          title: item.title,
+          url,
+          spaceId: activeSpaceId,
+          createdAt: now + bookmarksAdded
+        })
+        bookmarksAdded += 1
+      }
+    }
+
+    if (selection.settings) {
+      const parsed = settingsFromProfile(entry)
+      const patch: Partial<BrowserSettings> = {}
+      if (parsed.searchEngineUrl) patch.searchEngineUrl = parsed.searchEngineUrl
+      if (parsed.startupBehavior) {
+        patch.startupBehavior = parsed.startupBehavior
+        if (parsed.startupBehavior === 'urls') {
+          const urls = (parsed.startupUrls || [])
+            .filter((url) => /^https?:\/\//i.test(url))
+            .slice(0, 50)
+          if (urls.length > 0) patch.startupUrls = urls
+          else patch.startupBehavior = 'newtab'
+        }
+      }
+      settingsApplied =
+        (patch.searchEngineUrl ? 1 : 0) + (patch.startupBehavior ? 1 : 0)
+      if (settingsApplied > 0) this.updateSettings(patch)
+    }
+
+    if (selection.extensions) {
+      if (browserId === 'firefox' || browserId === 'zen') {
+        warnings.push(
+          `${browser.name} extensions are packed .xpi add-ons and cannot be copied automatically.`
+        )
+      } else {
+        for (const ext of entry.extensionDirs) {
+          try {
+            const version = basename(ext.dir)
+            const dest = join(
+              getDataDir(),
+              'ImportedExtensions',
+              browserId,
+              ext.id,
+              version
+            )
+            rmSync(dest, { recursive: true, force: true })
+            cpSync(ext.dir, dest, { recursive: true })
+            await extensionManager.loadUnpacked(dest)
+            extensionsImported += 1
+          } catch (err) {
+            const label = /^[A-Za-z0-9_-]+$/.test(ext.id) ? ext.id : 'extension'
+            warnings.push(
+              `Could not import ${label}: ${err instanceof Error ? err.message : String(err)}`
+            )
+          }
+        }
+      }
+    }
+
+    // Arc: Spaces, folders and pinned tabs come over from the profile's
+    // StorableSidebar.json when the user keeps the Arc sidebar box ticked.
+    if (browserId === 'arc' && selection.arcSidebar !== false && entry.arcSidebarPath) {
+      try {
+        const info = statSync(entry.arcSidebarPath)
+        if (!info.isFile() || info.size > 64 * 1024 * 1024) {
+          throw new Error('Arc sidebar file is missing or too large.')
+        }
+        const parsedSidebar: unknown = JSON.parse(readFileSync(entry.arcSidebarPath, 'utf-8'))
+        const plan = parseArcSidebar(parsedSidebar)
+        if (plan.spaces.length > 0) {
+          const arcResult = await this.applyArcImport(plan)
+          arcSpaces = arcResult.spaces ?? 0
+          arcFolders = arcResult.folders ?? 0
+          arcPinnedTabs = arcResult.pinnedTabs ?? 0
+        } else {
+          warnings.push('Arc sidebar had no Spaces to bring over.')
+        }
+      } catch (err) {
+        warnings.push(
+          `Could not import Arc Spaces: ${err instanceof Error ? err.message : String(err)}`
+        )
+      }
+    }
+
+    if (bookmarksAdded > 0) {
+      storeManager.scheduleSave()
+      if (arcSpaces === 0) this.broadcastSnapshot()
+    }
+
+    const parts: string[] = []
+    if (bookmarksAdded > 0) {
+      parts.push(`${bookmarksAdded} ${bookmarksAdded === 1 ? 'bookmark' : 'bookmarks'}`)
+    }
+    if (settingsApplied > 0) {
+      parts.push(`${settingsApplied} ${settingsApplied === 1 ? 'setting' : 'settings'}`)
+    }
+    if (extensionsImported > 0) {
+      parts.push(
+        `${extensionsImported} ${extensionsImported === 1 ? 'extension' : 'extensions'}`
+      )
+    }
+    if (arcSpaces > 0) {
+      parts.push(`${arcSpaces} Arc ${arcSpaces === 1 ? 'Space' : 'Spaces'}`)
+    }
+    const source = `${browser.name} profile "${entry.profile.name}"`
+    const message =
+      parts.length > 0
+        ? `Imported ${parts.join(', ')} from ${source}.`
+        : `Nothing new to import from ${source}.`
+    return {
+      ok: true,
+      message,
+      bookmarksAdded,
+      settingsApplied,
+      extensionsImported,
+      arcSpaces,
+      arcFolders,
+      arcPinnedTabs,
+      warnings: warnings.length > 0 ? warnings : undefined
+    }
   }
 
   /**
@@ -13984,8 +14212,24 @@ export class BrowserEngine {
       const store = storeManager.get()
       const space = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
       if (space) {
-        this.updateSpace(space.id, { theme: plan.theme })
+        // Setup no longer offers a glass picker. Keep the Space's existing
+        // glass finish (the default on a fresh profile, or the user's saved
+        // choice) when applying the chosen preset; Theme Studio edits it.
+        const existingGlass = space.theme?.glassStyle
+        const theme = existingGlass
+          ? { ...plan.theme, glassStyle: normalizeGlassStyle(existingGlass) }
+          : plan.theme
+        this.updateSpace(space.id, { theme })
         themeApplied = true
+      }
+    }
+    if (plan.spaceIsolation) {
+      const store = storeManager.get()
+      const space = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+      const currentIsolation: SpaceIsolation =
+        space?.isolation === 'ephemeral' ? 'ephemeral' : 'persistent'
+      if (space && currentIsolation !== plan.spaceIsolation) {
+        void this.setSpaceIsolation(space.id, plan.spaceIsolation)
       }
     }
     // Persist the completion flag last so the workspace appears with the
@@ -14498,13 +14742,6 @@ export class BrowserEngine {
     if (patch.firstRunCompleted !== undefined) {
       // First-run onboarding flag: strict boolean, only explicit true completes.
       store.settings.firstRunCompleted = patch.firstRunCompleted === true
-    }
-    if (patch.platformStyle !== undefined) {
-      // OS style: strict id, invalid values fall back to the host default.
-      store.settings.platformStyle = normalizePlatformStyle(
-        patch.platformStyle,
-        platformStyleFromHost(process.platform)
-      )
     }
     if (patch.shortcutPreset !== undefined) {
       store.settings.shortcutPreset = normalizeShortcutPreset(patch.shortcutPreset)

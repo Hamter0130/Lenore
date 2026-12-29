@@ -22,6 +22,13 @@ export const DEFAULT_WINDOW_HEIGHT = 900
 export const MIN_WINDOW_WIDTH = 920
 export const MIN_WINDOW_HEIGHT = 620
 
+/** Compact first-run setup window (device-independent pixels). */
+export const SETUP_WINDOW_WIDTH = 1000
+export const SETUP_WINDOW_HEIGHT = 700
+export const SETUP_WINDOW_MIN_WIDTH = 560
+export const SETUP_WINDOW_MIN_HEIGHT = 420
+export const SETUP_WINDOW_MARGIN = 28
+
 /** Structural validation for main-window bounds read from store.json. */
 export function normalizeWindowBounds(raw: unknown): WindowBounds | null {
   if (!raw || typeof raw !== 'object') return null
@@ -95,6 +102,48 @@ export function resolveWindowBounds(
     height: Math.round(clampedHeight)
   }
 }
+/**
+ * Compact, centered bounds for the first-run setup window. Electron bounds and
+ * display work areas are already in device-independent pixels, so 125% / 150%
+ * display scaling is handled by the OS. The window shrinks to stay inside
+ * smaller work areas (with a tighter margin when space is tight), and the
+ * browser's saved bounds are never derived from these values.
+ */
+export function setupWindowBounds(workArea: WorkArea | null): WindowBounds {
+  if (!workArea || workArea.width <= 0 || workArea.height <= 0) {
+    return { x: 0, y: 0, width: SETUP_WINDOW_WIDTH, height: SETUP_WINDOW_HEIGHT }
+  }
+  const tight =
+    workArea.width < SETUP_WINDOW_WIDTH + SETUP_WINDOW_MARGIN * 2 + 24 ||
+    workArea.height < SETUP_WINDOW_HEIGHT + SETUP_WINDOW_MARGIN * 2 + 24
+  const margin = tight ? 12 : SETUP_WINDOW_MARGIN
+  const width = Math.max(1, Math.round(Math.min(SETUP_WINDOW_WIDTH, workArea.width - margin * 2)))
+  const height = Math.max(
+    1,
+    Math.round(Math.min(SETUP_WINDOW_HEIGHT, workArea.height - margin * 2))
+  )
+  return {
+    x: Math.round(workArea.x + (workArea.width - width) / 2),
+    y: Math.round(workArea.y + (workArea.height - height) / 2),
+    width,
+    height
+  }
+}
+
+/**
+ * Minimum resizable size while the setup window is showing. It never exceeds
+ * the compact bounds, so a small display can still shrink the window to fit.
+ */
+export function setupWindowMinSize(bounds: Pick<WindowBounds, 'width' | 'height'>): {
+  width: number
+  height: number
+} {
+  return {
+    width: Math.min(SETUP_WINDOW_MIN_WIDTH, Math.max(1, Math.round(bounds.width))),
+    height: Math.min(SETUP_WINDOW_MIN_HEIGHT, Math.max(1, Math.round(bounds.height)))
+  }
+}
+
 /**
  * Default bounds for a first launch (or when saved bounds can no longer be
  * used). Keeps the designed 1420x900 window when it fits the primary display,

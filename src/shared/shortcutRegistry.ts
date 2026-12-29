@@ -665,6 +665,17 @@ export function normalizeCombo(combo: string): string | null {
   return parsed ? formatCombo(parsed) : null
 }
 
+/**
+ * Windows-only shortcut hint label ("Ctrl+Shift+T"). Lenore runs on Windows,
+ * so hints always use Ctrl-based text; invalid input is returned untouched so
+ * hints never disappear.
+ */
+export function formatShortcutHint(combo: string): string {
+  if (typeof combo !== 'string' || !combo) return combo
+  const parsed = parseCombo(combo)
+  return parsed ? formatCombo(parsed) : combo
+}
+
 /** Build a canonical combo from a keyboard event-like input. */
 export function comboFromInput(input: ShortcutInput): string | null {
   const rawKey = input.key || ''

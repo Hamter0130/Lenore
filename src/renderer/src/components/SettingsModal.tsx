@@ -47,6 +47,7 @@ import {
   themeWithWallpaper
 } from '../../../shared/themes'
 import { formatMemoryMb, normalizeMemoryBadgeThreshold } from '../../../shared/memoryFormat'
+import { SEARCH_ENGINE_PRESETS } from '../../../shared/searchEngines'
 import { handedOffEngineLabel, handedOffLabel } from '../../../shared/downloads'
 import {
   GRAIN_INTENSITY_MAX,
@@ -101,6 +102,7 @@ import {
   effectiveLinkModifiers,
   findAllConflicts,
   findConflictForCombo,
+  formatShortcutHint,
   getAltGrWarnings,
   getEffectiveCombos,
   hasOverride,
@@ -116,8 +118,6 @@ import {
   type ShortcutPresetId
 } from '../../../shared/shortcutRegistry'
 import { ExtensionsPanel } from './ExtensionsPanel'
-import { formatShortcutForPlatform } from '../../../shared/platformStyle'
-import { usePlatformStyle } from '../platformStyleContext'
 import watermarkUrl from '../assets/lenore-watermark.png'
 
 /** Strict value for the journal sticker picker (unknown -> 'auto'). */
@@ -722,21 +722,11 @@ const AppearanceSection: React.FC<{
 // General (Search & Startup)
 // ---------------------------------------------------------------------------
 
-const SEARCH_ENGINES: { name: string; url: string }[] = [
-  { name: 'DuckDuckGo (Private)', url: 'https://duckduckgo.com/?q=%s' },
-  { name: 'Google', url: 'https://www.google.com/search?q=%s' },
-  { name: 'Brave Search', url: 'https://search.brave.com/search?q=%s' },
-  { name: 'Startpage', url: 'https://www.startpage.com/sp/search?query=%s' },
-  { name: 'Kagi', url: 'https://kagi.com/search?q=%s' },
-  { name: 'Ecosia', url: 'https://www.ecosia.org/search?q=%s' },
-  { name: 'Bing', url: 'https://www.bing.com/search?q=%s' }
-]
-
 const GeneralSection: React.FC<{ settings: BrowserSettings; activeTab: BrowserTab | null }> = ({
   settings,
   activeTab
 }) => {
-  const presetMatch = SEARCH_ENGINES.find((e) => e.url === settings.searchEngineUrl)
+  const presetMatch = SEARCH_ENGINE_PRESETS.find((e) => e.url === settings.searchEngineUrl)
   const selectValue = presetMatch ? presetMatch.url : 'custom'
 
   const [customSearch, setCustomSearch] = useState(settings.searchEngineUrl)
@@ -807,7 +797,7 @@ const GeneralSection: React.FC<{ settings: BrowserSettings; activeTab: BrowserTa
               }}
               className="bg-zinc-900 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-emerald-400/60 min-w-[180px]"
             >
-              {SEARCH_ENGINES.map((engine) => (
+              {SEARCH_ENGINE_PRESETS.map((engine) => (
                 <option key={engine.url} value={engine.url}>
                   {engine.name}
                 </option>
@@ -2992,7 +2982,6 @@ const AboutSection: React.FC<{
 // ---------------------------------------------------------------------------
 
 const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ settings }) => {
-  const platformStyle = usePlatformStyle()
   const preset = normalizeShortcutPreset(settings.shortcutPreset)
   const overrides = useMemo(
     () => normalizeShortcutOverrides(settings.shortcutOverrides),
@@ -3258,7 +3247,7 @@ const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ set
                   altGrWarnings.length === 1 ? '' : 's'
                 } (${altGrWarnings
                   .slice(0, 3)
-                  .map((warning) => formatShortcutForPlatform(warning.combo, platformStyle))
+                  .map((warning) => formatShortcutHint(warning.combo))
                   .join(', ')}${altGrWarnings.length > 3 ? ', …' : ''}). Remap or clear them below if that happens on your layout.`
               : 'None of your active shortcuts currently use Ctrl+Alt+<letter>.'}
           </div>
@@ -3272,7 +3261,7 @@ const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ set
             <div>
               <div className="st-shortcut-alert-title">
                 <kbd className="st-kbd">
-                  {formatShortcutForPlatform(pendingConflict.combo, platformStyle)}
+                  {formatShortcutHint(pendingConflict.combo)}
                 </kbd>{' '}
                 is already used by{' '}
                 {pendingConflict.conflict.label}
@@ -3313,7 +3302,7 @@ const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ set
                 {conflicts.map((conflict) => (
                   <div key={conflict.combo}>
                     <kbd className="st-kbd">
-                      {formatShortcutForPlatform(conflict.combo, platformStyle)}
+                      {formatShortcutHint(conflict.combo)}
                     </kbd>{' '}
                     {conflict.actionIds.map((id) => SHORTCUT_LABELS.get(id) || id).join(' · ')}
                   </div>
@@ -3399,7 +3388,7 @@ const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ set
                       ) : combos.length > 0 ? (
                         combos.map((combo) => (
                           <kbd key={combo} className="st-kbd">
-                            {formatShortcutForPlatform(combo, platformStyle)}
+                            {formatShortcutHint(combo)}
                           </kbd>
                         ))
                       ) : (

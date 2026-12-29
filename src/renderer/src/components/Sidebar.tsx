@@ -49,8 +49,7 @@ import { useMemorySnapshot } from '../useMemorySnapshot'
 import homeLogoUrl from '../assets/lenore-flame.png'
 import { MediaBar } from './MediaBar'
 import { groupMenuAnchor } from './TabGroupMenu'
-import { formatShortcutForPlatform } from '../../../shared/platformStyle'
-import { usePlatformStyle } from '../platformStyleContext'
+import { formatShortcutHint } from '../../../shared/shortcutRegistry'
 
 interface SidebarProps {
   snapshot: AppViewSnapshot
@@ -112,7 +111,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenPrivacy,
   onOpenPasswords
 }) => {
-  const platformStyle = usePlatformStyle()
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null)
@@ -817,7 +815,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button
           onClick={onOpenCommandBar}
           className={`w-9 h-9 rounded-xl border flex items-center justify-center transition ${tileBg}`}
-          title={`Command Bar (${formatShortcutForPlatform('Ctrl+T', platformStyle)})`}
+          title={`Command Bar (${formatShortcutHint('Ctrl+T')})`}
         >
           <Search className="w-4 h-4" />
         </button>
@@ -978,7 +976,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             onClick={() => window.lenore.updateSettings({ tabLayout: 'notch' })}
             className={headerBtnClass}
-            title={`Switch to Horizontal Compact Tabs (${formatShortcutForPlatform('Ctrl+Shift+S', platformStyle)})`}
+            title={`Switch to Horizontal Compact Tabs (${formatShortcutHint('Ctrl+Shift+S')})`}
           >
             <PanelTop className="w-3.5 h-3.5" />
           </button>
@@ -1045,7 +1043,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <Search className="w-3.5 h-3.5 opacity-65" />
         <span className={`flex-1 text-left truncate ${textMuted}`}>Search or enter URL...</span>
         <kbd className="text-[10px] font-mono opacity-65 px-1.5 py-0.5 rounded bg-black/15">
-          {formatShortcutForPlatform('Ctrl+T', platformStyle)}
+          {formatShortcutHint('Ctrl+T')}
         </kbd>
       </button>
 

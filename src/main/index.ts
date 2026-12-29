@@ -63,8 +63,11 @@ import {
   defaultWindowBounds,
   normalizeWindowBounds,
   resolveWindowBounds,
+  setupWindowBounds,
+  setupWindowMinSize,
   type WindowBounds
 } from '../shared/windowState'
+import { shouldShowFirstRun } from '../shared/onboarding'
 import { EXIT_FULLSCREEN_ACTION } from '../shared/fullscreenExitOverlay'
 import {
   OVERLAY_SCROLLBAR_RELAUNCH_ENV,
@@ -154,6 +157,9 @@ app.commandLine.appendSwitch('no-pings')
 app.commandLine.appendSwitch('enable-quic')
 
 let mainWindow: BrowserWindow | null = null
+// True while the main window is presenting the compact first-run setup. Its
+// geometry is temporary: it is never persisted as the browser window state.
+let setupWindowActive = false
 let engine: BrowserEngine | null = null
 let vaultAuth: VaultAuthController | null = null
 let vaultManager: VaultManager | null = null
@@ -590,6 +596,10 @@ function osMicaAvailable(): boolean {
 /** Snapshot a window's normal bounds and maximized state into the store. */
 function persistWindowGeometry(win: BrowserWindow | null): void {
   if (!win || win.isDestroyed() || win.isFullScreen()) return
+  // The compact setup window is not the browser window: ignore its size,
+  // position and maximize state so Finish/Skip (or quitting midway) always
+  // returns to the user's saved browser geometry.
+  if (setupWindowActive) return
   const normal = win.getNormalBounds()
   const data = storeManager.get()
   data.windowBounds = {
@@ -652,6 +662,51 @@ function applyWindowBounds(win: BrowserWindow, target: WindowBounds): void {
   win.setBounds(bestRequest)
 }
 
+/** Bounds the normal browser window should return to on Finish/Skip. */
+function browserWindowBounds(): WindowBounds {
+  const persisted = storeManager.get()
+  const saved = resolveWindowBounds(
+    normalizeWindowBounds(persisted.windowBounds),
+    screen.getAllDisplays().map((display) => display.workArea)
+  )
+  return saved ?? defaultWindowBounds(screen.getPrimaryDisplay().workArea)
+}
+
+/**
+ * Temporarily turns the main window into the compact, centered first-run
+ * setup window (used for a fresh profile and when setup is replayed from
+ * Settings). No new IPC surface: the window stays the same BrowserWindow.
+ */
+function enterSetupWindow(win: BrowserWindow): void {
+  if (win.isDestroyed() || setupWindowActive) return
+  setupWindowActive = true
+  const workArea = screen.getDisplayMatching(win.getBounds()).workArea
+  const bounds = setupWindowBounds(workArea)
+  const min = setupWindowMinSize(bounds)
+  if (win.isFullScreen()) win.setFullScreen(false)
+  if (win.isMaximized()) win.unmaximize()
+  win.setMinimumSize(min.width, min.height)
+  win.setMaximizable(false)
+  win.setFullScreenable(false)
+  applyWindowBounds(win, bounds)
+}
+
+/**
+ * After Finish or Skip, restores the normal minimum size and the browser's
+ * saved bounds / maximized state. The setup geometry was never persisted.
+ */
+function leaveSetupWindow(win: BrowserWindow): void {
+  if (win.isDestroyed() || !setupWindowActive) return
+  setupWindowActive = false
+  const restoreMaximized = storeManager.get().windowMaximized === true
+  const target = browserWindowBounds()
+  win.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+  win.setMaximizable(true)
+  win.setFullScreenable(true)
+  applyWindowBounds(win, target)
+  if (restoreMaximized) win.maximize()
+}
+
 function createMainWindow(): BrowserWindow {
   // Note: the backdrop material needs `backgroundColor: '#00000000'` with
   // `backgroundMaterial`, never `transparent: true` (layered windows disable
@@ -662,21 +717,28 @@ function createMainWindow(): BrowserWindow {
   // is only a dim, system-tinted derivative of the wallpaper and reads almost
   // opaque under any theme tint.
   const persisted = storeManager.get()
-  const savedBounds = resolveWindowBounds(
-    normalizeWindowBounds(persisted.windowBounds),
-    screen.getAllDisplays().map((display) => display.workArea)
-  )
-  const initialBounds =
-    savedBounds ?? defaultWindowBounds(screen.getPrimaryDisplay().workArea)
-  const restoreMaximized = persisted.windowMaximized === true
+  const workAreas = screen.getAllDisplays().map((display) => display.workArea)
+  const primaryWorkArea = screen.getPrimaryDisplay().workArea
+  const setupMode = shouldShowFirstRun(persisted.settings)
+  const savedBounds = resolveWindowBounds(normalizeWindowBounds(persisted.windowBounds), workAreas)
+  const browserBounds = savedBounds ?? defaultWindowBounds(primaryWorkArea)
+  // Fresh profiles open at the compact setup size, centered on the primary
+  // display; Finish/Skip later restores the normal browser bounds/state.
+  const compactBounds = setupMode ? setupWindowBounds(primaryWorkArea) : null
+  const compactMin = compactBounds ? setupWindowMinSize(compactBounds) : null
+  const initialBounds = compactBounds ?? browserBounds
+  const restoreMaximized = !setupMode && persisted.windowMaximized === true
+  setupWindowActive = setupMode
   const useOsMica = osMicaAvailable()
   const win = new BrowserWindow({
     x: initialBounds.x,
     y: initialBounds.y,
     width: initialBounds.width,
     height: initialBounds.height,
-    minWidth: MIN_WINDOW_WIDTH,
-    minHeight: MIN_WINDOW_HEIGHT,
+    minWidth: compactMin ? compactMin.width : MIN_WINDOW_WIDTH,
+    minHeight: compactMin ? compactMin.height : MIN_WINDOW_HEIGHT,
+    maximizable: !setupMode,
+    fullscreenable: !setupMode,
     frame: false,
     titleBarStyle: 'hidden',
     backgroundColor: useOsMica ? '#00000000' : '#0e0e14',
@@ -719,7 +781,7 @@ function createMainWindow(): BrowserWindow {
   // normal bounds are kept while maximized so unmaximizing after a restart
   // returns to the size the user last had.
   const rememberGeometry = (): void => {
-    if (!geometryReady) return
+    if (!geometryReady || setupWindowActive) return
     persistWindowGeometry(win)
     storeManager.scheduleSave()
   }
@@ -838,6 +900,8 @@ function registerIpc(eng: BrowserEngine): void {
     if (!win) return
     if (action === 'minimize') win.minimize()
     else if (action === 'maximize') {
+      // The compact setup window stays compact; only the browser maximizes.
+      if (setupWindowActive) return
       if (win.isMaximized()) win.unmaximize()
       else win.maximize()
     } else if (action === 'close') win.close()
@@ -1206,12 +1270,25 @@ function registerIpc(eng: BrowserEngine): void {
   )
   handle('lenore:app-info', () => eng.getAppInfo())
 
-  // First-run onboarding: shell-only channels with validated payloads. The
-  // bookmarks importer only reads a file the user explicitly picks and never
-  // touches another browser's profile; finish/skip is validated in main.
+  // First-run onboarding: shell-only channels with validated payloads. With a
+  // browser-profile selection the importer reads only allow-listed files from
+  // the discovered profile; without a payload (the small "Other browser"
+  // option) it opens a picker for an exported bookmarks HTML file. Either way
+  // history/passwords/cookies are never touched and nothing is written to
+  // another browser. Finish/skip is validated in main.
   handle('lenore:onboarding-detect-browsers', () => eng.detectOnboardingBrowsers())
-  handle('lenore:onboarding-import-bookmarks', () => eng.importBookmarksHtmlFromFile())
-  handle('lenore:onboarding-complete', (_e, payload: unknown) => eng.completeOnboarding(payload))
+  handle('lenore:onboarding-import-bookmarks', (_e, payload?: unknown) =>
+    payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? eng.importFromBrowserProfile(payload)
+      : eng.importBookmarksHtmlFromFile()
+  )
+  handle('lenore:onboarding-complete', (_e, payload: unknown) => {
+    const result = eng.completeOnboarding(payload)
+    // Finish or Skip ends the compact setup presentation: restore the normal
+    // browser minimum size and the saved window bounds / maximized state.
+    if (result && result.ok && mainWindow) leaveSetupWindow(mainWindow)
+    return result
+  })
 
   // SEC-01 Phase 2: `update-settings` is scoped per role. The shell keeps full
   // settings writes; overlays (sidebar collapse / auto-hide / tab layout) and
@@ -1229,6 +1306,19 @@ function registerIpc(eng: BrowserEngine): void {
       warnSettingsScope(role, ['vaultNeverSaveOrigins'])
     }
     if (Object.keys(scoped).length > 0) eng.updateSettings(scoped)
+    // Replaying setup from Settings resets firstRunCompleted; the window
+    // temporarily becomes the compact setup window again (and restores the
+    // moment setup is finished, skipped, or the app closes).
+    if (role === 'shell' && scoped.firstRunCompleted === false && mainWindow && !setupWindowActive) {
+      enterSetupWindow(mainWindow)
+    } else if (
+      role === 'shell' &&
+      scoped.firstRunCompleted === true &&
+      mainWindow &&
+      setupWindowActive
+    ) {
+      leaveSetupWindow(mainWindow)
+    }
     // Purely presentational: the autofill overlay window mirrors the shell's
     // UI skin (default / journal) and reloads its document when it changes.
     if ('experimentalJournalUi' in scoped) vaultOverlay?.refreshSkin()

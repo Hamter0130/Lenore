@@ -45,6 +45,7 @@ import type {
   OnboardingFinishPayload,
   OnboardingFinishResult
 } from '../../shared/onboarding'
+import type { BrowserImportResult, BrowserImportSelection } from '../../shared/browserImport'
 import type { VaultAuthMode, VaultOpenAuthResult, VaultStatus } from '../../shared/vaultAuth'
 import type {
   VaultChangedEvent,
@@ -125,9 +126,16 @@ export const shellBridge = {
   deleteSpace: (spaceId: string): void => ipcRenderer.send('lenore:delete-space', spaceId),
   expandPeek: (): Promise<void> => ipcRenderer.invoke('lenore:expand-peek'),
   getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('lenore:app-info'),
-  /** First-run onboarding: safe install-path detection (never profile reads). */
+  /** First-run onboarding: install detection plus read-only profile summaries. */
   detectOnboardingBrowsers: (): Promise<OnboardingBrowserInfo[]> =>
     ipcRenderer.invoke('lenore:onboarding-detect-browsers'),
+  /**
+   * Import selected bookmarks/settings/extensions (and Arc Spaces) from one
+   * discovered browser profile. Uses the existing onboarding channel; the
+   * payload is validated against a fresh discovery pass in main.
+   */
+  importFromBrowserProfile: (selection: BrowserImportSelection): Promise<BrowserImportResult> =>
+    ipcRenderer.invoke('lenore:onboarding-import-bookmarks', selection),
   /** Pick a bookmarks HTML export the user chooses and import its http(s) links. */
   importBookmarksHtmlFromFile: (): Promise<BookmarksHtmlImportResult> =>
     ipcRenderer.invoke('lenore:onboarding-import-bookmarks'),

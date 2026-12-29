@@ -4,8 +4,7 @@ import type { AppSnapshot, SettingsTab, Space } from '../../../shared/types'
 import { FUTURISTIC_SIDEBAR_WIDTH, SIDEBAR_COLLAPSED_WIDTH } from '../../../shared/sidebarStyle'
 import { parseThemeColor } from '../themeAccent'
 import { SpaceEditForm } from './SpaceEditPopover'
-import { formatShortcutForPlatform } from '../../../shared/platformStyle'
-import { usePlatformStyle } from '../platformStyleContext'
+import { formatShortcutHint } from '../../../shared/shortcutRegistry'
 
 export type FtPopoverPlacement =
   /** Inside the expanded 260px panel, anchored to the footer card. */
@@ -60,7 +59,6 @@ export const FtSpacePopover: React.FC<FtSpacePopoverProps> = ({
   onCreateSpace,
   onOpenPasswords
 }) => {
-  const platformStyle = usePlatformStyle()
   const positionStyle: React.CSSProperties =
     placement === 'fill'
       ? {}
@@ -204,7 +202,7 @@ export const FtSpacePopover: React.FC<FtSpacePopoverProps> = ({
         <Keyboard className="h-3.5 w-3.5 shrink-0 opacity-80" />
         <span className="flex-1">Shortcuts</span>
         <kbd className="ft-kbd font-mono text-[9px]">
-          {formatShortcutForPlatform('Ctrl+T', platformStyle)}
+          {formatShortcutHint('Ctrl+T')}
         </kbd>
       </button>
 

@@ -2,12 +2,11 @@
 // detection candidates and the Netscape bookmarks HTML parser. Fake data only.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   ONBOARDING_BROWSERS,
-  ONBOARDING_GLASS_STYLES,
   ONBOARDING_IMPORT_KINDS,
   ONBOARDING_LOOK_PRESETS,
   ONBOARDING_STEPS,
@@ -15,20 +14,16 @@ import {
   decodeHtmlEntities,
   detectBrowsers,
   formatBookmarksImportMessage,
+  mixHexColors,
   normalizeBookmarkImportUrl,
   normalizeOnboardingFingerprintMode,
   parseBookmarksHtml,
   resolveOnboardingPlan,
   shouldShowFirstRun
 } from '../src/shared/onboarding.ts'
-import {
-  DEFAULT_PLATFORM_STYLE,
-  PLATFORM_STYLES,
-  formatShortcutForPlatform,
-  normalizePlatformStyle,
-  platformStyleFromHost,
-  platformStyleLabel
-} from '../src/shared/platformStyle.ts'
+import { formatShortcutHint } from '../src/shared/shortcutRegistry.ts'
+import { contrastForUiMode } from '../src/shared/themes.ts'
+import { clampAccentForContrast } from '../src/shared/themeTokens.ts'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (rel) => readFileSync(join(root, rel), 'utf8')
@@ -49,26 +44,18 @@ test('firstRunCompleted gating: only an explicit false shows the wizard', () => 
 
 test('store defaults and migration: fresh profiles start false, legacy stores become true', () => {
   const store = read('src/main/store.ts')
-  // Fresh store defaults: host-derived OS style and onboarding armed.
+  // Fresh store defaults: onboarding armed, no OS-style setting.
   assert.match(
     store,
-    /savedWallpapers: \[\],[\s\S]{0,140}platformStyle: platformStyleFromHost\(process\.platform\),[\s\S]{0,80}firstRunCompleted: false,[\s\S]{0,80}vaultNeverSaveOrigins: \[\]/
+    /savedWallpapers: \[\],[\s\S]{0,80}firstRunCompleted: false,[\s\S]{0,80}vaultNeverSaveOrigins: \[\]/
   )
   // Load normalization: only an explicit stored false keeps the wizard armed.
   assert.match(store, /firstRunCompleted: rawSettings\.firstRunCompleted !== false/)
-  // OS style is validated on load and falls back to the host default.
-  assert.match(
-    store,
-    /platformStyle: normalizePlatformStyle\(\s*rawSettings\.platformStyle,\s*platformStyleFromHost\(process\.platform\)/
-  )
-  // Engine sanitizes the flag to a strict boolean and OS style to a known id.
+  assert.doesNotMatch(store, /platformStyle|PlatformStyle/)
+  // Engine sanitizes the flag to a strict boolean and has no OS style handler.
   const engine = read('src/main/browserEngine.ts')
   assert.match(engine, /patch\.firstRunCompleted === true/)
-  assert.match(engine, /patch\.platformStyle !== undefined/)
-  assert.match(
-    engine,
-    /normalizePlatformStyle\(\s*patch\.platformStyle,\s*platformStyleFromHost\(process\.platform\)/
-  )
+  assert.doesNotMatch(engine, /platformStyle|PlatformStyle/)
 })
 
 // ---------------------------------------------------------------------------
@@ -87,8 +74,6 @@ test('skip forces safe defaults even when a hostile payload supplies other choic
   assert.equal(plan.fingerprintMode, 'standard')
   assert.equal(plan.drmPlayback, false)
   assert.equal(plan.theme, null)
-  assert.equal(plan.platformStyle, DEFAULT_PLATFORM_STYLE)
-  // Skipping leaves the host-derived OS style already stored on the profile.
   assert.equal('platformStyle' in plan.settingsPatch, false)
   assert.deepEqual(plan.settingsPatch, {
     firstRunCompleted: true,
@@ -97,29 +82,29 @@ test('skip forces safe defaults even when a hostile payload supplies other choic
   })
 })
 
-test('finish applies validated privacy choices, OS style and theme preset', () => {
+test('finish applies validated privacy choices and theme preset', () => {
   const plan = resolveOnboardingPlan({
     skipped: false,
     fingerprintMode: 'extreme',
     drmPlayback: true,
     themePresetId: 'lenore-twilight',
-    glassStyle: 'frosted',
-    platformStyle: 'macos'
+    glassStyle: 'frosted'
   })
   assert.equal(plan.skipped, false)
   assert.equal(plan.fingerprintMode, 'extreme')
   assert.equal(plan.drmPlayback, true)
-  assert.equal(plan.platformStyle, 'macos')
   assert.deepEqual(plan.settingsPatch, {
     firstRunCompleted: true,
     shieldsFingerprintMode: 'extreme',
-    drmPlayback: true,
-    platformStyle: 'macos'
+    drmPlayback: true
   })
   assert.ok(plan.theme)
   assert.equal(plan.theme.id, 'lenore-twilight')
   assert.equal(plan.theme.name, 'Lenore Twilight')
-  assert.equal(plan.theme.glassStyle, 'frosted')
+  // Setup no longer picks a glass finish: a glassStyle in the payload is
+  // ignored and the preset's current default travels with the theme (the
+  // engine then preserves the Space's existing finish when applying it).
+  assert.equal(plan.theme.glassStyle, 'acrylic')
   assert.ok(Array.isArray(plan.theme.colors) && plan.theme.colors.length >= 2)
   // The plan is a copy, never a reference to the shared preset object.
   assert.notEqual(plan.theme, ONBOARDING_LOOK_PRESETS)
@@ -134,73 +119,60 @@ test('finish without explicit choices falls back to Standard, DRM off and no the
     assert.equal(plan.settingsPatch.firstRunCompleted, true)
     assert.equal(plan.settingsPatch.shieldsFingerprintMode, 'standard')
     assert.equal(plan.settingsPatch.drmPlayback, false)
-    assert.equal(plan.platformStyle, 'windows')
-    assert.equal(plan.settingsPatch.platformStyle, 'windows')
+    assert.equal('platformStyle' in plan.settingsPatch, false)
   }
 })
 
-test('OS style choice: valid ids persist, junk falls back to Windows, skip leaves it untouched', () => {
-  for (const id of ['windows', 'macos', 'linux']) {
-    const plan = resolveOnboardingPlan({ skipped: false, platformStyle: id })
-    assert.equal(plan.platformStyle, id)
-    assert.equal(plan.settingsPatch.platformStyle, id)
-  }
-  for (const junk of ['mac', 'darwin', 'MACOS', 'Linux', 42, null, undefined, {}]) {
-    const plan = resolveOnboardingPlan({ skipped: false, platformStyle: junk })
-    assert.equal(plan.platformStyle, 'windows')
-    assert.equal(plan.settingsPatch.platformStyle, 'windows')
-  }
-  const skipped = resolveOnboardingPlan({ skipped: true, platformStyle: 'macos' })
-  assert.equal(skipped.platformStyle, DEFAULT_PLATFORM_STYLE)
-  assert.equal('platformStyle' in skipped.settingsPatch, false)
-})
-
-test('platform style defaults, normalization and shortcut hint formatting', () => {
-  assert.equal(DEFAULT_PLATFORM_STYLE, 'windows')
-  assert.deepEqual(
-    PLATFORM_STYLES.map((s) => s.id),
-    ['windows', 'macos', 'linux']
-  )
-  for (const option of PLATFORM_STYLES) {
-    assert.ok(option.label)
-    assert.ok(option.description)
-  }
-  assert.equal(platformStyleFromHost('darwin'), 'macos')
-  assert.equal(platformStyleFromHost('linux'), 'linux')
-  assert.equal(platformStyleFromHost('win32'), 'windows')
-  assert.equal(platformStyleFromHost('freebsd'), 'windows')
-  assert.equal(platformStyleFromHost(undefined), 'windows')
-  assert.equal(normalizePlatformStyle('macos'), 'macos')
-  assert.equal(normalizePlatformStyle('nope'), 'windows')
-  assert.equal(normalizePlatformStyle('nope', 'linux'), 'linux')
-  assert.equal(normalizePlatformStyle(undefined, 'macos'), 'macos')
-  assert.equal(platformStyleLabel('macos'), 'macOS')
-  assert.equal(platformStyleLabel('junk'), 'Windows')
-
-  // macOS hints use Apple symbols in Apple modifier order.
-  assert.equal(formatShortcutForPlatform('Ctrl+T', 'macos'), '⌘T')
-  assert.equal(formatShortcutForPlatform('Ctrl+Shift+T', 'macos'), '⇧⌘T')
-  assert.equal(formatShortcutForPlatform('Alt+Ctrl+N', 'macos'), '⌥⌘N')
-  assert.equal(formatShortcutForPlatform('Ctrl+Left', 'macos'), '⌘←')
-  assert.equal(formatShortcutForPlatform('Ctrl+Shift+\\', 'macos'), '⇧⌘\\')
-  // Windows and Linux keep canonical Ctrl+... labels.
-  assert.equal(formatShortcutForPlatform('Ctrl+Shift+T', 'windows'), 'Ctrl+Shift+T')
-  assert.equal(formatShortcutForPlatform('Alt+Ctrl+N', 'linux'), 'Ctrl+Alt+N')
+test('OS style is retired: Windows-only shortcut hints, no platform-style module anywhere', () => {
+  // Lenore is Windows-only: hints always use canonical Ctrl-based labels.
+  assert.equal(formatShortcutHint('Ctrl+T'), 'Ctrl+T')
+  assert.equal(formatShortcutHint('Ctrl+Shift+T'), 'Ctrl+Shift+T')
+  assert.equal(formatShortcutHint('Alt+Ctrl+N'), 'Ctrl+Alt+N')
+  assert.equal(formatShortcutHint('Ctrl+Shift+\\'), 'Ctrl+Shift+\\')
+  assert.equal(formatShortcutHint('Ctrl+Left'), 'Ctrl+Left')
+  assert.doesNotMatch(formatShortcutHint('Ctrl+T'), /[⌘⌥⇧]/)
   // Invalid combos are returned untouched so labels never vanish.
-  assert.equal(formatShortcutForPlatform('', 'macos'), '')
-  assert.equal(formatShortcutForPlatform('Ctrl+', 'macos'), 'Ctrl+')
-  assert.equal(formatShortcutForPlatform('Hyper+Q', 'macos'), 'Hyper+Q')
+  assert.equal(formatShortcutHint(''), '')
+  assert.equal(formatShortcutHint('Ctrl+'), 'Ctrl+')
+  assert.equal(formatShortcutHint('Hyper+Q'), 'Hyper+Q')
+
+  // The old OS-style modules are gone and nothing references them.
+  assert.equal(existsSync(join(root, 'src/shared/platformStyle.ts')), false)
+  assert.equal(existsSync(join(root, 'src/renderer/src/platformStyleContext.ts')), false)
+  for (const file of [
+    'src/renderer/src/App.tsx',
+    'src/renderer/src/components/FirstRunWizard.tsx',
+    'src/renderer/src/components/SettingsModal.tsx',
+    'src/renderer/src/components/Sidebar.tsx',
+    'src/renderer/src/components/FuturisticSidebar.tsx',
+    'src/renderer/src/components/FtSpacePopover.tsx',
+    'src/renderer/src/components/TopBarTabs.tsx',
+    'src/renderer/src/components/NotchTabStrip.tsx',
+    'src/shared/onboarding.ts',
+    'src/shared/types.ts',
+    'src/main/store.ts'
+  ]) {
+    const source = read(file)
+    assert.doesNotMatch(source, /platformStyle|PlatformStyle|formatShortcutForPlatform|data-os-style/, file)
+  }
 })
 
-test('onboarding steps and import kinds exclude History / Passwords stubs', () => {
+test('six onboarding steps, with import kinds excluding History / Passwords imports', () => {
   assert.deepEqual(
     ONBOARDING_STEPS.map((s) => s.id),
-    ['import', 'os', 'privacy', 'look']
+    ['welcome', 'import', 'layout', 'privacy', 'polish', 'done']
   )
-  for (const step of ONBOARDING_STEPS) assert.ok(step.label)
+  assert.deepEqual(
+    ONBOARDING_STEPS.map((s) => s.label),
+    ['Welcome', 'Import', 'Layout', 'Privacy', 'Polish', 'Done']
+  )
+  for (const step of ONBOARDING_STEPS) {
+    assert.ok(step.label)
+    assert.ok(step.title)
+  }
   assert.deepEqual(
     ONBOARDING_IMPORT_KINDS.map((k) => k.id),
-    ['bookmarks', 'arc']
+    ['bookmarks', 'settings', 'extensions']
   )
   for (const kind of ONBOARDING_IMPORT_KINDS) {
     assert.ok(kind.label)
@@ -211,7 +183,7 @@ test('onboarding steps and import kinds exclude History / Passwords stubs', () =
   assert.doesNotMatch(onboarding, /'history'|'passwords'/)
 })
 
-test('finish rejects non-preset, wallpaper and malformed theme/glass values', () => {
+test('finish rejects non-preset, wallpaper and malformed theme values and ignores glassStyle', () => {
   const wallpaper = resolveOnboardingPlan({ skipped: false, themePresetId: 'wallpaper' })
   assert.equal(wallpaper.theme, null)
   const tint = resolveOnboardingPlan({ skipped: false, themePresetId: 'wallpaper-tint' })
@@ -221,19 +193,16 @@ test('finish rejects non-preset, wallpaper and malformed theme/glass values', ()
   const objectId = resolveOnboardingPlan({ skipped: false, themePresetId: { id: 'lenore-dark' } })
   assert.equal(objectId.theme, null)
 
-  const badGlass = resolveOnboardingPlan({
-    skipped: false,
-    themePresetId: 'lenore-dark',
-    glassStyle: 'not-a-glass'
-  })
-  assert.equal(badGlass.theme?.glassStyle, 'acrylic')
-  // Retired 'liquid' lens migrates to frosted like normalizeGlassStyle.
-  const legacyGlass = resolveOnboardingPlan({
-    skipped: false,
-    themePresetId: 'lenore-dark',
-    glassStyle: 'liquid'
-  })
-  assert.equal(legacyGlass.theme?.glassStyle, 'frosted')
+  // Glass is not a setup choice anymore: every glassStyle value (valid, retired
+  // or malformed) is ignored and the preset keeps its default finish.
+  for (const glassStyle of ['not-a-glass', 'liquid', 'frosted', 'liquid-glass', undefined]) {
+    const plan = resolveOnboardingPlan({
+      skipped: false,
+      themePresetId: 'lenore-dark',
+      glassStyle
+    })
+    assert.equal(plan.theme?.glassStyle, 'acrylic')
+  }
 
   // Fingerprint/DRM values outside their exact opt-ins stay safe.
   const junk = resolveOnboardingPlan({
@@ -258,11 +227,15 @@ test('look presets and glass styles come from the real Settings options', () => 
     assert.ok(preset.name)
     assert.ok(preset.gradient && preset.gradient.length > 0)
     assert.ok(preset.accent.startsWith('#'))
+    assert.ok(preset.toneMode === 'light' || preset.toneMode === 'dark')
   }
-  assert.deepEqual(
-    ONBOARDING_GLASS_STYLES.map((g) => g.value),
-    ['solid', 'acrylic', 'frosted', 'liquid-glass']
-  )
+  // The Look step offers both Dark UI and Light UI starting themes.
+  assert.ok(ONBOARDING_LOOK_PRESETS.some((p) => p.toneMode === 'dark'))
+  assert.ok(ONBOARDING_LOOK_PRESETS.some((p) => p.toneMode === 'light'))
+  // The setup-only glass picker metadata is gone (Theme Studio keeps glass).
+  const onboarding = read('src/shared/onboarding.ts')
+  assert.doesNotMatch(onboarding, /ONBOARDING_GLASS_STYLES/)
+  assert.doesNotMatch(onboarding, /glassStyle\?:/)
 })
 
 // ---------------------------------------------------------------------------
@@ -281,11 +254,13 @@ test('browser detection marks installed executables and never throws', () => {
     list.map((b) => b.id),
     ONBOARDING_BROWSERS.map((b) => b.id)
   )
-  assert.deepEqual(list.map((b) => b.id), ['chrome', 'brave', 'edge', 'firefox', 'zen'])
+  assert.deepEqual(list.map((b) => b.id), ['chrome', 'brave', 'edge', 'firefox', 'zen', 'arc'])
   assert.deepEqual(
     list.filter((b) => b.detected).map((b) => b.id),
     ['brave', 'edge', 'firefox']
   )
+  // Install-path detection returns no profile summaries of its own.
+  assert.equal(list.every((b) => Array.isArray(b.profiles) && b.profiles.length === 0), true)
 
   // A stat failure counts as not detected.
   const throwing = detectBrowsers(
@@ -300,7 +275,7 @@ test('browser detection marks installed executables and never throws', () => {
 
   // No browser executable -> all listed but undetected.
   const none = detectBrowsers(() => false, 'darwin', {}, '/Users/fake')
-  assert.equal(none.length, 5)
+  assert.equal(none.length, 6)
   assert.equal(none.some((b) => b.detected), false)
 })
 
@@ -313,8 +288,10 @@ test('detection candidates are install locations only, never browser profile dat
   }
   for (const platform of platforms) {
     const candidates = browserInstallCandidates(platform, env, platform === 'win32' ? 'C:\\Users\\Fake' : '/home/fake')
-    for (const id of ['chrome', 'brave', 'edge', 'firefox', 'zen']) {
-      assert.ok(candidates[id].length > 0, platform + ' ' + id)
+    for (const id of ['chrome', 'brave', 'edge', 'firefox', 'zen', 'arc']) {
+      if (id !== 'arc') assert.ok(candidates[id].length > 0, platform + ' ' + id)
+      if (id === 'arc' && platform === 'win32') assert.ok(candidates[id].length > 0)
+      assert.ok(Array.isArray(candidates[id]), platform + ' ' + id)
       for (const candidate of candidates[id]) {
         assert.doesNotMatch(
           candidate,
@@ -492,12 +469,17 @@ test('new onboarding IPC channels are allowlisted for the shell role only', () =
   const main = read('src/main/index.ts')
   assert.match(main, /handle\('lenore:onboarding-detect-browsers'/)
   assert.match(main, /handle\('lenore:onboarding-import-bookmarks'/)
-  assert.match(main, /handle\('lenore:onboarding-complete', \(_e, payload: unknown\) => eng\.completeOnboarding\(payload\)\)/)
+  assert.match(
+    main,
+    /handle\('lenore:onboarding-complete', \(_e, payload: unknown\) => \{\s*const result = eng\.completeOnboarding\(payload\)/
+  )
 })
 
 test('onboarding bridge methods live only in the shell preload', () => {
   const shell = read('src/preload/bridge/shell.ts')
   assert.match(shell, /detectOnboardingBrowsers:/)
+  assert.match(shell, /importFromBrowserProfile:/)
+  assert.match(shell, /ipcRenderer\.invoke\('lenore:onboarding-import-bookmarks', selection\)/)
   assert.match(shell, /importBookmarksHtmlFromFile:/)
   assert.match(shell, /completeOnboarding:/)
   assert.match(shell, /ipcRenderer\.invoke\('lenore:onboarding-complete', payload\)/)
@@ -514,10 +496,20 @@ test('onboarding bridge methods live only in the shell preload', () => {
   }
 })
 
-test('engine validates finish payloads and imports only user-picked HTML files', () => {
+test('engine validates finish payloads and imports only from allow-listed profile data or user-picked HTML', () => {
   const engine = read('src/main/browserEngine.ts')
   assert.match(engine, /completeOnboarding\(payload: unknown\): OnboardingFinishResult/)
   assert.match(engine, /resolveOnboardingPlan\(payload\)/)
+  // Setup no longer picks a glass finish: applying a preset keeps the Space's
+  // existing glassStyle (default for fresh profiles, saved choice for users).
+  assert.match(
+    engine,
+    /const existingGlass = space\.theme\?\.glassStyle[\s\S]{0,220}glassStyle: normalizeGlassStyle\(existingGlass\)/
+  )
+  assert.match(
+    engine,
+    /const theme = existingGlass\s*\?\s*\{ \.\.\.plan\.theme, glassStyle: normalizeGlassStyle\(existingGlass\) \}\s*:\s*plan\.theme/
+  )
   assert.match(engine, /async importBookmarksHtmlFromFile\(\)/)
   assert.match(engine, /parseBookmarksHtml\(readFileSync\(filePath, 'utf-8'\)\)/)
   assert.match(engine, /title: 'Import bookmarks'/)
@@ -526,8 +518,27 @@ test('engine validates finish payloads and imports only user-picked HTML files',
   assert.match(engine, /Arc sidebar export \(StorableSidebar\.json\)/)
   assert.match(engine, /parseArcSidebar\(/)
   assert.match(engine, /applyArcImport\(/)
-  // The wizard never touches browser profile directories or databases.
-  assert.doesNotMatch(engine, /User Data|Login Data|logins\.json|places\.sqlite/i)
+  // Browser-profile import: selected data is validated against a fresh
+  // read-only discovery pass, extensions are copied only into Lenore's own
+  // data directory, and Arc Spaces/folders/pinned tabs come over from
+  // StorableSidebar.json when the Arc sidebar option is kept on.
+  assert.match(engine, /async importFromBrowserProfile\(payload: unknown\): Promise<BrowserImportResult>/)
+  assert.match(engine, /discoverBrowserProfiles\(browserId, process\.platform, env, home\)/)
+  assert.match(engine, /publicBrowserProfiles\(profiles\)/)
+  assert.match(engine, /bookmarksFromProfile\(entry\)/)
+  assert.match(engine, /settingsFromProfile\(entry\)/)
+  assert.match(engine, /stripTrackingParams\(item\.url, true\)/)
+  assert.match(engine, /cpSync\(ext\.dir, dest, \{ recursive: true \}\)/)
+  assert.match(engine, /join\(\s*getDataDir\(\),\s*'ImportedExtensions',/)
+  assert.match(engine, /await extensionManager\.loadUnpacked\(dest\)/)
+  assert.match(engine, /arcSidebar: raw\.arcSidebar !== false/)
+  assert.match(engine, /const wantsArcSidebar = browserId === 'arc' && selection\.arcSidebar !== false/)
+  assert.match(engine, /browserId === 'arc' && selection\.arcSidebar !== false && entry\.arcSidebarPath/)
+  // Never touches history, password, cookie or web-data databases.
+  assert.doesNotMatch(
+    engine,
+    /'History'|'Login Data'|'Cookies'|'Web Data'|'places\.sqlite'|'logins\.json'|'key4\.db'/
+  )
 })
 
 test('shell shows the wizard from firstRunCompleted, blocks page views, and reopens from Settings', () => {
@@ -548,72 +559,576 @@ test('shell shows the wizard from firstRunCompleted, blocks page views, and reop
   assert.match(wizard, /aria-modal="true"/)
   assert.match(wizard, /Extreme mode can break web apps/)
   assert.match(wizard, /Skip setup/)
-  assert.match(wizard, /Get started/)
+  assert.match(wizard, /data-onboarding-start/)
   assert.match(wizard, /importBookmarksHtmlFromFile/)
   assert.match(wizard, /completeOnboarding/)
   // DRM defaults off in the wizard's initial state.
   assert.match(wizard, /useState\(settings\.drmPlayback === true\)/)
   assert.match(wizard, /data-onboarding-extreme-warning/)
-  // No History / Passwords prototype stubs remain.
+  // No History / Passwords prototype stubs remain; the password manager is
+  // only a one-line note with no enable/disable switch in setup.
   assert.doesNotMatch(wizard, /Prototype importer stub|Prototype|ONBOARDING_IMPORT_KINDS/)
   assert.doesNotMatch(wizard, /HistoryIcon|KeyRound|LucideHistory/)
   assert.doesNotMatch(wizard, /\bHistory\b/)
-  assert.doesNotMatch(wizard, /\bPasswords\b/)
-  // Real file-picked importers: bookmarks HTML + Arc sidebar JSON.
-  assert.match(wizard, /importArcFromFile/)
-  assert.match(wizard, /data-onboarding-import-arc/)
+  assert.match(wizard, /Password manager: Lenore Vault stays off until you create one in Settings/)
+  assert.doesNotMatch(wizard, /enableVault|setEnableVault|vaultEnabled|passwordManagerEnabled/)
+  // Escape never finishes or skips setup: only the Skip setup button does.
+  assert.doesNotMatch(wizard, /['"]Escape['"]/)
+  assert.doesNotMatch(wizard, /onKeyDown=\{\(event\) => \{[^}]*goNext|onKeyDown=\{\(event\) => \{[^}]*goBack/)
+  // Installed-browser cards with profile picker + per-feature toggles import
+  // read-only data through the profile importer; the small "Other browser"
+  // link keeps the HTML export importer reachable.
+  assert.match(wizard, /importFromBrowserProfile/)
+  assert.match(wizard, /data-onboarding-browser=/)
+  assert.match(wizard, /data-onboarding-profile=/)
+  assert.match(wizard, /data-onboarding-feature=/)
+  assert.match(wizard, /data-onboarding-browser-import=/)
+  assert.match(wizard, /data-onboarding-browser-panel=/)
   assert.match(wizard, /data-onboarding-import-bookmarks/)
-  assert.match(wizard, /StorableSidebar\.json/)
-  // Opening hero reuses the homepage morph logo and respects reduced motion.
-  assert.match(wizard, /LenoreMorphLogo/)
-  assert.match(wizard, /controlledGoal=\{heroStage === 'flame' \? 0 : 1\}/)
-  assert.match(wizard, /prefers-reduced-motion: reduce/)
+  assert.match(wizard, /data-onboarding-import-arc/)
+  assert.match(wizard, /importArcFromFile/)
+  assert.match(wizard, /StorableSidebar/)
+  assert.match(wizard, /Import bookmarks HTML file/)
+  assert.match(wizard, /Import Arc StorableSidebar\.json/)
+  assert.match(wizard, /Arc sidebar/)
+  assert.match(wizard, /Detected/)
+  assert.match(wizard, /Not found/)
+  assert.match(wizard, /browsing history, saved passwords and cookies are\s+never opened or\s+imported/i)
+  // Welcome morph: canvas animation, ink follows the Light/Dark UI mode, and
+  // Start stays locked until the one-shot animation finishes.
+  assert.match(wizard, /<WelcomeAnimation/)
+  assert.match(wizard, /ink=\{isLight \? '#000' : '#fff'\}/)
+  assert.match(wizard, /onDone=\{\(\) => setHeroReady\(true\)\}/)
+  assert.match(wizard, /disabled=\{!heroReady \|\| busy\}/)
+  assert.match(wizard, /prefersReducedMotion\(\)/)
+  assert.match(wizard, /data-hero-ready=/)
+  // The setup IS the window: welcome and step headers carry their own
+  // minimize/close controls wired to the existing window-action channel.
+  assert.match(wizard, /className="fr-winbar"/)
+  assert.match(wizard, /className="fr-wins"/)
+  assert.equal((wizard.match(/data-fr-win="minimize"/g) || []).length, 2)
+  assert.equal((wizard.match(/data-fr-win="close"/g) || []).length, 2)
+  assert.match(wizard, /window\.lenore\.windowAction\('minimize'\)/)
+  assert.match(wizard, /window\.lenore\.windowAction\('close'\)/)
+  assert.match(wizard, /resolveUiMode\(activeSpace\?\.theme\) === 'light'/)
+  assert.match(wizard, /data-mode=\{isLight \? 'light' : 'dark'\}/)
   assert.match(wizard, /Surf in Style\./)
-  assert.match(wizard, /data-hero-stage=/)
-  // OS choice step with honest copy about what it controls.
-  assert.match(wizard, /data-onboarding-os=/)
-  assert.match(wizard, /PLATFORM_STYLES\.map/)
-  assert.match(wizard, /data-onboarding-os-note/)
-  assert.match(wizard, /shortcut hints/i)
-  assert.match(wizard, /custom buttons on the right/i)
-  assert.match(wizard, /platformStyle/)
+  assert.match(wizard, /Six quick steps/)
+  // Welcome shows only the centered Poe quote in place of the old subtitle:
+  // italic muted line with a smaller, dimmer attribution.
+  assert.doesNotMatch(wizard, /A calm, private/)
+  assert.match(wizard, /<figure className="fr-hero-sub fr-hero-quote">/)
+  assert.match(
+    wizard,
+    /<blockquote className="fr-hero-quote-text">[\s\S]{0,140}rare and radiant maiden whom the angels name Lenore\./
+  )
+  assert.match(wizard, /<figcaption className="fr-hero-quote-by">[\s\S]{0,40}Edgar Allan Poe/)
+  // Setup no longer offers a Glass finish picker; the existing Space glass
+  // stays as-is (sent nowhere in the finish payload) and Theme Studio keeps it.
+  assert.doesNotMatch(wizard, /Glass finish/)
+  assert.doesNotMatch(wizard, /data-onboarding-glass/)
+  assert.doesNotMatch(wizard, /setGlassStyle/)
+  assert.doesNotMatch(wizard, /ONBOARDING_GLASS_STYLES/)
+  assert.doesNotMatch(wizard, /completeOnboarding\([\s\S]{0,400}glassStyle/)
+  assert.match(wizard, /themePresetId: presetId/)
+  assert.match(wizard, /data-glass=\{currentGlassStyle\}/)
+  assert.match(wizard, /normalizeGlassStyle\(activeSpace\?\.theme\?\.glassStyle\)/)
+  assert.match(wizard, /Polish your look/)
+  assert.doesNotMatch(wizard, /Theme &amp; glass look/)
+  // No System/OS step, no old morph logo, and exactly six step panels.
+  assert.doesNotMatch(wizard, /LenoreMorphLogo|controlledGoal|data-hero-stage|data-os-style/)
+  assert.doesNotMatch(wizard, /PLATFORM_STYLES|platformStyle|data-onboarding-os/)
+  assert.doesNotMatch(wizard, /\{step === 6 &&/)
+  assert.match(wizard, /\{!showShell && \(/)
+  for (const index of [1, 2, 3, 4, 5]) {
+    assert.match(wizard, new RegExp('\\{step === ' + index + ' &&'))
+  }
+  // Arc cards note that spaces, folders and pinned tabs come over with the
+  // Arc sidebar; the wizard offers Bookmarks plus Arc sidebar, not Settings or
+  // Extensions (the engine still supports those for other callers).
+  assert.match(wizard, /spaces, folders and pinned tabs — come over with the Arc sidebar/i)
+  assert.match(wizard, /Bookmarks/)
+  assert.match(wizard, /data-onboarding-feature=\{`\$\{selectedBrowser\.id\}-bookmarks`\}/)
+  assert.match(wizard, /data-onboarding-feature=\{`\$\{selectedBrowser\.id\}-arc-sidebar`\}/)
+  assert.doesNotMatch(wizard, /data-onboarding-feature=[^\n]*extensions/)
+  assert.doesNotMatch(wizard, /'arc'\s*\|\s*'bookmarks'/)
 })
 
-test('first-run takeover hides shell chrome and OS style wires shortcut hints', () => {
-  const app = read('src/renderer/src/App.tsx')
-  assert.match(app, /data-first-run=\{showFirstRun \? 'true' : undefined\}/)
-  assert.match(app, /data-os-style=\{platformStyle\}/)
-  assert.match(app, /PlatformStyleContext\.Provider value=\{platformStyle\}/)
-  assert.match(app, /formatShortcutForPlatform\('Ctrl\+T', platformStyle\)/)
-  assert.match(app, /formatShortcutForPlatform\('Ctrl\+S', platformStyle\)/)
-
+test('welcome animation matches the reference timing and stops after one pass', () => {
+  const anim = read('src/renderer/src/components/WelcomeAnimation.tsx')
+  // Real morph (flame -> LENORE -> tagline), traced from the bundled face.
+  assert.match(anim, /WELCOME_GLYPHS\.map/)
+  assert.match(anim, /Space Grotesk Welcome/)
+  assert.match(anim, /prepareLetters\(glyphs\)/)
+  assert.match(anim, /prepareTag\(glyphs\)/)
+  assert.match(anim, /if \(!m\)/)
+  assert.match(anim, /if \(m\) drawTag\(m\)/)
+  assert.match(anim, /const lift = -26 \* Math\.sin\(Math\.PI \* k\)/)
+  assert.match(anim, /const k = ease\(\(m - 0\.018 \* i\) \/ \(1 - 0\.018 \* \(T\.length - 1\)\)\)/)
+  // Reference spring/timing constants.
+  assert.match(anim, /const t = still \? 9 : \(now - start\) \/ 1000/)
+  assert.match(anim, /goal = t > 0\.9 \? 1 : 0/)
+  assert.match(anim, /const m = still \? 1 : Math\.max\(0, Math\.min\(1, \(t - 2\.9\) \/ 1\.4\)\)/)
+  assert.match(anim, /v \+= \(64 \* \(goal - p\) - 16 \* v\) \* \(dt \/ 4\)/)
+  assert.match(anim, /t < 4\.5/)
+  assert.match(anim, /prefers-reduced-motion: reduce/)
+  // The loop stops (no replay on click/keys) and there is no brown demo backdrop.
+  assert.doesNotMatch(anim, /addEventListener\('click'|addEventListener\('keydown'|Press Enter to replay/)
+  assert.doesNotMatch(anim, /#7d6a68|#5c4433|#2e2018/)
+  // The reference font is bundled locally, not fetched from a CDN.
   const css = read('src/renderer/src/index.css')
-  assert.match(
-    css,
-    /\[data-lenore-shell\]\[data-first-run='true'\] > \*:not\(\.fr-overlay\)\s*\{\s*display: none !important;/
-  )
-  assert.match(css, /\.fr-overlay\s*\{[\s\S]{0,900}isolation: isolate/)
-  assert.match(css, /\.fr-shell\s*\{[\s\S]{0,900}backdrop-filter: blur\(22px\)/)
-  assert.match(css, /\.fr-grain\s*\{/)
-  assert.match(css, /\.fr-hero-mark \.home-morph-logo\s*\{/)
-  assert.match(
-    css,
-    /@media \(prefers-reduced-transparency: reduce\)\s*\{\s*\.fr-grain\s*\{\s*display: none;/
-  )
+  assert.match(css, /@font-face\s*\{[^}]*font-family: "Space Grotesk Welcome";[^}]*space-grotesk-bold\.woff2/)
+  assert.equal(existsSync(join(root, 'src/renderer/src/assets/fonts/space-grotesk-bold.woff2')), true)
+})
+
+test('first-run takeover hides shell chrome and uses Windows-only shortcut hints', () => {
+  const app = read('src/renderer/src/App.tsx')
+  const wizard = read('src/renderer/src/components/FirstRunWizard.tsx')
+  assert.match(app, /data-first-run=\{showFirstRun \? 'true' : undefined\}/)
+  assert.match(app, /formatShortcutHint\('Ctrl\+T'\)/)
+  assert.match(app, /formatShortcutHint\('Ctrl\+S'\)/)
+  assert.doesNotMatch(app, /data-os-style|PlatformStyleContext|formatShortcutForPlatform/)
+  const appShell = app.slice(app.indexOf('return ('))
+  assert.doesNotMatch(appShell, /platformStyle/)
 
   const settings = read('src/renderer/src/components/SettingsModal.tsx')
-  assert.match(settings, /formatShortcutForPlatform\(combo, platformStyle\)/)
-  assert.match(settings, /usePlatformStyle\(\)/)
+  assert.match(settings, /formatShortcutHint\(combo\)/)
   const sidebar = read('src/renderer/src/components/Sidebar.tsx')
-  assert.match(sidebar, /formatShortcutForPlatform\('Ctrl\+T', platformStyle\)/)
-  assert.match(sidebar, /formatShortcutForPlatform\('Ctrl\+Shift\+S', platformStyle\)/)
+  assert.match(sidebar, /formatShortcutHint\('Ctrl\+T'\)/)
+  assert.match(sidebar, /formatShortcutHint\('Ctrl\+Shift\+S'\)/)
   const futuristic = read('src/renderer/src/components/FuturisticSidebar.tsx')
-  assert.match(futuristic, /formatShortcutForPlatform\('Ctrl\+T', platformStyle\)/)
-  assert.match(futuristic, /formatShortcutForPlatform\('Ctrl\+S', platformStyle\)/)
+  assert.match(futuristic, /formatShortcutHint\('Ctrl\+T'\)/)
+  assert.match(futuristic, /formatShortcutHint\('Ctrl\+S'\)/)
   const popover = read('src/renderer/src/components/FtSpacePopover.tsx')
-  assert.match(popover, /formatShortcutForPlatform\('Ctrl\+T', platformStyle\)/)
+  assert.match(popover, /formatShortcutHint\('Ctrl\+T'\)/)
   const topTabs = read('src/renderer/src/components/TopBarTabs.tsx')
-  assert.match(topTabs, /formatShortcutForPlatform\('Ctrl\+Shift\+S', platformStyle\)/)
+  assert.match(topTabs, /formatShortcutHint\('Ctrl\+Shift\+S'\)/)
   const notch = read('src/renderer/src/components/NotchTabStrip.tsx')
-  assert.match(notch, /formatShortcutForPlatform\('Ctrl\+Shift\+S', platformStyle\)/)
+  assert.match(notch, /formatShortcutHint\('Ctrl\+Shift\+S'\)/)
+  for (const source of [settings, sidebar, futuristic, popover, topTabs, notch]) {
+    assert.doesNotMatch(source, /usePlatformStyle|formatShortcutForPlatform/)
+  }
+
+  const css = read('src/renderer/src/index.css')
+  const frStart = css.indexOf('   First-run onboarding wizard')
+  const frAbout = css.indexOf('/* ---------- Settings > About: replay setup row ---------- */')
+  assert.ok(frStart > 0 && frAbout > frStart)
+  const frCss = css.slice(frStart, frAbout)
+  assert.match(
+    frCss,
+    /\[data-lenore-shell\]\[data-first-run='true'\] > \*:not\(\.fr-overlay\)\s*\{\s*display: none !important;/
+  )
+  // Zen night-sky backdrop: opaque deep layered radial/linear gradients with
+  // blurred nebula washes (--fr-ambient-a/b/c), fine film grain, no native
+  // acrylic reliance, no live backdrop blur and no outer card shell.
+  assert.doesNotMatch(frCss, /backdrop-filter/)
+  assert.doesNotMatch(frCss, /--fr-shell-/)
+  assert.doesNotMatch(frCss, /--fr-wash|--fr-glow|#9c1e2c|#5b4a80/)
+  assert.doesNotMatch(frCss, /\.fr-logo\s*\{[^}]*linear-gradient/)
+  assert.match(
+    frCss,
+    /\.fr-overlay\s*\{[\s\S]{0,2800}background:[\s\S]{0,400}radial-gradient\([\s\S]{0,900}linear-gradient\(155deg, #0d0b18/
+  )
+  assert.match(frCss, /--fr-ambient-a: #8b5cf6;/)
+  assert.match(frCss, /--fr-ambient-b: #4f6df5;/)
+  assert.match(frCss, /--fr-ambient-c: #3f8f9e;/)
+  assert.match(frCss, /\.fr-ambient\s*\{[\s\S]{0,500}filter: blur\(44px\)/)
+  assert.match(
+    frCss,
+    /\.fr-ambient\s*\{[\s\S]{0,900}color-mix\(in srgb, var\(--fr-ambient-a\)/
+  )
+  assert.match(
+    frCss,
+    /\.fr-overlay\[data-mode='light'\]\s*\{[\s\S]{0,1800}background:[\s\S]{0,300}radial-gradient\([\s\S]{0,700}linear-gradient\(155deg, #fbf9f7/
+  )
+  // Grain: neutral canvas tile + SVG turbulence film layer.
+  assert.match(frCss, /\.fr-grain\s*\{[\s\S]{0,260}opacity: var\(--lenore-grain-opacity, 0\.034\);/)
+  assert.match(frCss, /\.fr-grain--film\s*\{[\s\S]{0,600}feTurbulence/)
+  assert.match(
+    frCss,
+    /\.fr-overlay\[data-mode='light'\] \.fr-grain\s*\{[\s\S]{0,120}opacity: calc\(var\(--lenore-grain-opacity, 0\.034\) \* 0\.8\);/
+  )
+  // Header and footer are transparent over the backdrop.
+  assert.match(frCss, /\.fr-head\s*\{[\s\S]{0,400}background: transparent;/)
+  assert.match(frCss, /\.fr-foot\s*\{[\s\S]{0,400}background: transparent;/)
+  // The Polish step drives the ambient tint from the previewed palette; only
+  // step 4 sets the ambient vars inline.
+  assert.match(wizard, /data-ambient=\{step === 4 \? previewPreset\.id : undefined\}/)
+  assert.match(wizard, /step === 4[\s\S]{0,220}'--fr-ambient-a': previewPreset\.ambient\[0\]/)
+  assert.match(wizard, /'--fr-ambient-b': previewPreset\.ambient\[1\]/)
+  assert.match(wizard, /'--fr-ambient-c': previewPreset\.ambient\[2\]/)
+  assert.doesNotMatch(wizard, /ambientAccent/)
+  // The shell root drops its own gradient while the wizard overlays it.
+  assert.match(app, /background: showFirstRun \? 'transparent' : themeBackground/)
+  assert.match(frCss, /\.fr-overlay\s*\{[\s\S]{0,2800}isolation: isolate/)
+  assert.doesNotMatch(frCss, /\.fr-overlay\s*\{[^}]*padding:/)
+  assert.match(frCss, /\.fr-grain\s*\{[\s\S]{0,400}background-repeat: repeat;[\s\S]{0,120}background-size: 128px 128px;/)
+  assert.match(frCss, /\.fr-overlay\[data-mode='light'\]\s*\{/)
+  assert.match(frCss, /\.fr-hero-canvas\s*\{/)
+  assert.match(
+    frCss,
+    /\.fr-shell\s*\{[\s\S]{0,500}width: 100%;[\s\S]{0,200}height: 100%;[\s\S]{0,500}border: 0;[\s\S]{0,200}border-radius: 0;[\s\S]{0,200}background: transparent;[\s\S]{0,120}box-shadow: none;/
+  )
+  assert.doesNotMatch(frCss, /\.fr-shell\s*\{[^}]*width: min\(/)
+  // Compact window dragging + minimize/close controls stay clickable.
+  assert.match(frCss, /\.fr-overlay\[data-hero='true'\]\s*\{\s*-webkit-app-region: drag;\s*\}/)
+  assert.match(frCss, /\.fr-head\s*\{[\s\S]{0,500}-webkit-app-region: drag;/)
+  assert.match(frCss, /\.fr-winbar\s*\{[\s\S]{0,400}pointer-events: none;/)
+  assert.match(frCss, /\.fr-winbtn\s*\{[\s\S]{0,500}-webkit-app-region: no-drag;/)
+  assert.match(frCss, /\.fr-winbar-controls,\s*\.fr-wins\s*\{[\s\S]{0,200}-webkit-app-region: no-drag;/)
+  assert.match(frCss, /\.fr-preview\[data-tone='light'\]\s*\{/)
+  // Welcome quote styling: italic muted quote text, smaller/dimmer attribution.
+  assert.match(frCss, /\.fr-hero-quote\s*\{[\s\S]{0,200}text-align: center;/)
+  assert.match(frCss, /\.fr-hero-quote-text\s*\{[\s\S]{0,80}font-style: italic;/)
+  assert.match(
+    frCss,
+    /\.fr-hero-quote-by\s*\{[\s\S]{0,140}font-size: 11\.5px;[\s\S]{0,120}color: var\(--fr-subtle\);/
+  )
+  // The Look step has no glass picker left; its two columns are centered.
+  assert.doesNotMatch(frCss, /\.fr-glass-chip/)
+  assert.doesNotMatch(frCss, /\.fr-glass-row/)
+  assert.match(frCss, /\.fr-look-layout\s*\{[\s\S]{0,200}align-items: center;/)
+  // The shorter Look panel is vertically centered to close up the removed
+  // glass picker's empty space.
+  assert.match(frCss, /\.fr-body--look\s*\{[\s\S]{0,120}flex-direction: column;/)
+  assert.match(frCss, /\.fr-body--look > \.fr-panel\s*\{[\s\S]{0,100}margin-top: auto;[\s\S]{0,60}margin-bottom: auto;/)
+  assert.match(wizard, /fr-body--look/)
+
+  // Responsive rules + reduced transparency live after the Settings row block.
+  const frTail = css.slice(frAbout)
+  assert.doesNotMatch(frTail, /\.fr-glass-chip/)
+  assert.doesNotMatch(frTail, /\.fr-glass-row/)
+  assert.match(frTail, /@media \(max-width: 920px\)\s*\{[\s\S]{0,300}\.fr-look-layout\s*\{[\s\S]{0,120}grid-template-columns: minmax\(0, 1fr\);/)
+  assert.match(frTail, /@media \(max-width: 820px\)\s*\{[\s\S]{0,900}\.fr-choice-grid\s*\{[\s\S]{0,120}grid-template-columns: minmax\(0, 1fr\);/)
+  assert.match(
+    frTail,
+    /\.fr-browser-grid\s*\{[\s\S]{0,120}grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/
+  )
+  assert.match(frTail, /@media \(max-width: 600px\)\s*\{/)
+  assert.match(frTail, /@media \(max-height: 660px\)\s*\{/)
+  assert.match(frTail, /@media \(max-height: 540px\)\s*\{/)
+  assert.doesNotMatch(frTail, /\.fr-overlay\s*\{[^}]*padding:/)
+  assert.match(
+    frTail,
+    /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.fr-shell,[\s\S]{0,200}animation: none;/
+  )
+  const reducedTransparency = frTail.slice(
+    frTail.indexOf('@media (prefers-reduced-transparency: reduce)')
+  )
+  assert.match(
+    reducedTransparency,
+    /^@media \(prefers-reduced-transparency: reduce\)\s*\{\s*\.fr-grain,\s*\.fr-grain--film,\s*\.fr-ambient\s*\{\s*display: none;\s*\}\s*\.fr-overlay\s*\{\s*background: #0a090d;\s*\}\s*\.fr-overlay\[data-mode='light'\]\s*\{\s*background: #f6f1e9;\s*\}\s*\.fr-preview-sidebar/
+  )
+  // The reduced-transparency fallback is an opaque full window, never a card.
+  assert.doesNotMatch(reducedTransparency, /\.fr-shell\s*\{/)
+  assert.doesNotMatch(frTail, /#100e15|#fbf7f2/)
+})
+
+test('first-run setup is a compact centered window that restores the browser afterwards', () => {
+  const main = read('src/main/index.ts')
+  const shared = read('src/shared/windowState.ts')
+  const preloadShell = read('src/preload/bridge/shell.ts')
+  const wizard = read('src/renderer/src/components/FirstRunWizard.tsx')
+
+  // Shared geometry helpers: compact fixed size, clamped/centered in DIP so
+  // 125% / 150% scaling and small work areas shrink the setup window.
+  assert.match(shared, /SETUP_WINDOW_WIDTH = 1000/)
+  assert.match(shared, /SETUP_WINDOW_HEIGHT = 700/)
+  assert.match(shared, /SETUP_WINDOW_MIN_WIDTH = 560/)
+  assert.match(shared, /SETUP_WINDOW_MIN_HEIGHT = 420/)
+  assert.match(shared, /export function setupWindowBounds\(/)
+  assert.match(shared, /export function setupWindowMinSize\(/)
+
+  // Fresh profiles open the existing main window at the compact setup bounds
+  // with a compact minimum size and no maximize/fullscreen.
+  assert.match(main, /const setupMode = shouldShowFirstRun\(persisted\.settings\)/)
+  assert.match(main, /const compactBounds = setupMode \? setupWindowBounds\(primaryWorkArea\) : null/)
+  assert.match(main, /const compactMin = compactBounds \? setupWindowMinSize\(compactBounds\) : null/)
+  assert.match(main, /const initialBounds = compactBounds \?\? browserBounds/)
+  assert.match(main, /minWidth: compactMin \? compactMin\.width : MIN_WINDOW_WIDTH/)
+  assert.match(main, /minHeight: compactMin \? compactMin\.height : MIN_WINDOW_HEIGHT/)
+  assert.match(main, /maximizable: !setupMode/)
+  assert.match(main, /fullscreenable: !setupMode/)
+  assert.match(main, /setupWindowActive = setupMode/)
+  // Existing users (firstRunCompleted true) keep saved/default browser bounds
+  // and their saved maximize state.
+  assert.match(main, /const restoreMaximized = !setupMode && persisted\.windowMaximized === true/)
+
+  // Setup geometry is temporary and never persisted as browser window state.
+  assert.match(main, /function persistWindowGeometry[\s\S]{0,500}if \(setupWindowActive\) return/)
+  assert.match(main, /if \(!geometryReady \|\| setupWindowActive\) return/)
+
+  // Leaving setup restores the normal minimum size plus saved bounds/state.
+  assert.match(
+    main,
+    /function leaveSetupWindow\(win: BrowserWindow\): void \{[\s\S]{0,700}win\.setMinimumSize\(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT\)[\s\S]{0,300}applyWindowBounds\(win, target\)[\s\S]{0,160}if \(restoreMaximized\) win\.maximize\(\)/
+  )
+  // Finish and Skip both complete onboarding (result.ok), which restores the browser.
+  assert.match(
+    main,
+    /handle\('lenore:onboarding-complete',[\s\S]{0,500}if \(result && result\.ok && mainWindow\) leaveSetupWindow\(mainWindow\)/
+  )
+  // Finish and Skip both go through the wizard's completeOnboarding call.
+  assert.match(wizard, /window\.lenore\.completeOnboarding\(/)
+  assert.match(wizard, /onFinished\?\.\(skipped\)/)
+
+  // Replaying setup from Settings re-enters the compact window; setting
+  // firstRunCompleted true exits it again.
+  assert.match(
+    main,
+    /scoped\.firstRunCompleted === false && mainWindow && !setupWindowActive[\s\S]{0,140}enterSetupWindow\(mainWindow\)/
+  )
+  assert.match(
+    main,
+    /scoped\.firstRunCompleted === true &&[\s\S]{0,100}setupWindowActive[\s\S]{0,100}leaveSetupWindow\(mainWindow\)/
+  )
+  assert.match(main, /function enterSetupWindow\(win: BrowserWindow\): void \{[\s\S]{0,600}win\.setMaximizable\(false\)[\s\S]{0,200}applyWindowBounds\(win, bounds\)/)
+
+  // The setup window stays compact, while minimize/close use the existing
+  // window-action channel: no new IPC surface was added.
+  assert.match(main, /on\('lenore:window-action',[\s\S]{0,700}if \(setupWindowActive\) return/)
+  assert.match(main, /if \(action === 'minimize'\) win\.minimize\(\)/)
+  assert.match(main, /else if \(action === 'close'\) win\.close\(\)/)
+  assert.doesNotMatch(main, /ipcMain\.(handle|on)\([^)]*setup/i)
+  assert.doesNotMatch(preloadShell, /setupWindow|setup-window|setupWindowMode/i)
+  assert.match(preloadShell, /windowAction: \(action: 'minimize' \| 'maximize' \| 'close'\): void =>\s*ipcRenderer\.send\('lenore:window-action', action\)/)
+})
+// ---------------------------------------------------------------------------
+// Six-step setup: skip safety, validated plan fields, keyboard + CSS rules
+// ---------------------------------------------------------------------------
+
+test('skip ignores layout, privacy, DNS, isolation and theme fields entirely', () => {
+  const plan = resolveOnboardingPlan({
+    skipped: true,
+    tabLayout: 'topbar',
+    edgeToEdge: 'hide-both',
+    searchEngineUrl: 'https://search.example/?q=%s',
+    spaceIsolation: 'ephemeral',
+    shieldsEnabled: false,
+    shieldsHttpsUpgrade: false,
+    shieldsBlockFingerprinting: false,
+    enableUblockOrigin: false,
+    enableNativeBlocker: false,
+    dnsMode: 'secure',
+    dnsProvider: 'custom',
+    dnsCustomServer: 'https://dns.example/dns-query',
+    themePresetId: 'lenore-light',
+    themeToneMode: 'light',
+    themeAccent: '#123456',
+    fingerprintMode: 'extreme',
+    drmPlayback: true
+  })
+  assert.equal(plan.skipped, true)
+  assert.equal(plan.theme, null)
+  assert.equal(plan.spaceIsolation, null)
+  assert.deepEqual(plan.settingsPatch, {
+    firstRunCompleted: true,
+    shieldsFingerprintMode: 'standard',
+    drmPlayback: false
+  })
+})
+
+test('finish validates layout, blocker booleans, isolation, DNS and search fields', () => {
+  const plan = resolveOnboardingPlan({
+    skipped: false,
+    tabLayout: 'notch',
+    edgeToEdge: 'hide-sidebar',
+    searchEngineUrl: 'https://search.example/find?q=%s&src=lenore',
+    spaceIsolation: 'ephemeral',
+    shieldsEnabled: false,
+    shieldsHttpsUpgrade: true,
+    shieldsBlockFingerprinting: false,
+    enableUblockOrigin: true,
+    enableNativeBlocker: false,
+    dnsMode: 'secure',
+    dnsProvider: 'quad9',
+    dnsCustomServer: 'https://dns.example/dns-query',
+    fingerprintMode: 'extreme'
+  })
+  assert.equal(plan.spaceIsolation, 'ephemeral')
+  assert.deepEqual(plan.settingsPatch, {
+    firstRunCompleted: true,
+    shieldsFingerprintMode: 'extreme',
+    drmPlayback: false,
+    tabLayout: 'notch',
+    edgeToEdge: 'hide-sidebar',
+    searchEngineUrl: 'https://search.example/find?q=%s&src=lenore',
+    shieldsEnabled: false,
+    shieldsHttpsUpgrade: true,
+    shieldsBlockFingerprinting: false,
+    enableUblockOrigin: true,
+    enableNativeBlocker: false,
+    dnsMode: 'secure',
+    dnsProvider: 'quad9',
+    dnsCustomServer: 'https://dns.example/dns-query'
+  })
+})
+
+test('finish drops malformed layout, privacy, isolation, DNS and search values', () => {
+  const plan = resolveOnboardingPlan({
+    skipped: false,
+    tabLayout: 'bottom',
+    edgeToEdge: 'hide-everything',
+    searchEngineUrl: 'not a url',
+    spaceIsolation: 'forever',
+    shieldsEnabled: 'false',
+    shieldsHttpsUpgrade: 0,
+    shieldsBlockFingerprinting: null,
+    enableUblockOrigin: 'yes',
+    enableNativeBlocker: [],
+    dnsMode: 'off',
+    dnsProvider: 'evil-dns',
+    dnsCustomServer: 'http://insecure.example/dns-query'
+  })
+  assert.equal(plan.spaceIsolation, null)
+  assert.deepEqual(plan.settingsPatch, {
+    firstRunCompleted: true,
+    shieldsFingerprintMode: 'standard',
+    drmPlayback: false
+  })
+})
+
+test('custom DNS provider requires a valid https DoH server; system/secure modes validate', () => {
+  const customOk = resolveOnboardingPlan({
+    skipped: false,
+    dnsMode: 'secure',
+    dnsProvider: 'custom',
+    dnsCustomServer: 'https://dns.example/dns-query'
+  })
+  assert.equal(customOk.settingsPatch.dnsMode, 'secure')
+  assert.equal(customOk.settingsPatch.dnsProvider, 'custom')
+  assert.equal(customOk.settingsPatch.dnsCustomServer, 'https://dns.example/dns-query')
+
+  const customMissing = resolveOnboardingPlan({
+    skipped: false,
+    dnsMode: 'secure',
+    dnsProvider: 'custom',
+    dnsCustomServer: 'http://insecure.example/dns-query'
+  })
+  assert.equal(customMissing.settingsPatch.dnsMode, 'secure')
+  assert.equal('dnsProvider' in customMissing.settingsPatch, false)
+  assert.equal('dnsCustomServer' in customMissing.settingsPatch, false)
+
+  const system = resolveOnboardingPlan({
+    skipped: false,
+    dnsMode: 'system',
+    dnsProvider: 'cloudflare'
+  })
+  assert.equal(system.settingsPatch.dnsMode, 'system')
+  assert.equal(system.settingsPatch.dnsProvider, 'cloudflare')
+})
+
+test('theme tone and accent are validated, clamped and copied from the preset', () => {
+  const light = resolveOnboardingPlan({
+    skipped: false,
+    themePresetId: 'lenore-dark',
+    themeToneMode: 'light',
+    themeAccent: '#7dd3fc'
+  })
+  assert.ok(light.theme)
+  assert.equal(light.theme.id, 'lenore-dark')
+  assert.equal(light.theme.toneMode, 'light')
+  assert.equal(light.theme.contrast, contrastForUiMode('light'))
+  assert.equal(light.theme.accent, clampAccentForContrast('#7dd3fc', contrastForUiMode('light')))
+  assert.notEqual(light.theme, ONBOARDING_LOOK_PRESETS[0])
+
+  // Invalid tone falls back to the preset tone; invalid accent falls back to
+  // the preset accent (still contrast-clamped).
+  const fallback = resolveOnboardingPlan({
+    skipped: false,
+    themePresetId: 'lenore-light',
+    themeToneMode: 'sepia',
+    themeAccent: 'red'
+  })
+  const preset = ONBOARDING_LOOK_PRESETS.find((item) => item.id === 'lenore-light')
+  assert.equal(fallback.theme.toneMode, preset.toneMode)
+  assert.equal(fallback.theme.contrast, contrastForUiMode(preset.toneMode))
+  assert.equal(
+    fallback.theme.accent,
+    clampAccentForContrast(preset.accent, contrastForUiMode(preset.toneMode))
+  )
+
+  // Shorthand hex is rejected too.
+  const shortHex = resolveOnboardingPlan({
+    skipped: false,
+    themePresetId: 'lenore-dark',
+    themeAccent: '#fff'
+  })
+  assert.equal(
+    shortHex.theme.accent,
+    clampAccentForContrast(
+      ONBOARDING_LOOK_PRESETS.find((item) => item.id === 'lenore-dark').accent,
+      contrastForUiMode('dark')
+    )
+  )
+})
+
+test('look presets expose ambient wash colours derived from their palette', () => {
+  assert.equal(mixHexColors('#000000', '#ffffff', 0.5), '#808080')
+  assert.equal(mixHexColors('#123456', '#ffffff', 0), '#123456')
+  assert.equal(mixHexColors('#123456', '#ffffff', 1), '#ffffff')
+  assert.equal(mixHexColors('nope', '#ffffff', 0.5), '#ffffff')
+  const seen = new Set()
+  for (const preset of ONBOARDING_LOOK_PRESETS) {
+    assert.equal(preset.ambient.length, 3)
+    for (const color of preset.ambient) assert.match(color, /^#[0-9a-f]{6}$/)
+    seen.add(preset.ambient.join(','))
+  }
+  assert.ok(seen.size > 1, 'different palettes should tint the backdrop differently')
+  const browserImport = read('src/shared/browserImport.ts')
+  assert.match(browserImport, /arcSidebar\?: boolean/)
+})
+
+test('six-step wizard: no Escape/global arrow stepping, changes local until Finish, live preview only', () => {
+  const wizard = read('src/renderer/src/components/FirstRunWizard.tsx')
+  // Only the final Finish/Skip call persists; preview and Back never write.
+  const lenoreCalls = wizard.match(/window\.lenore\.[a-zA-Z]+/g) || []
+  assert.equal(
+    lenoreCalls.every((call) =>
+      /completeOnboarding|importFromBrowserProfile|importBookmarksHtmlFromFile|importArcFromFile|windowAction/.test(call)
+    ),
+    true
+  )
+  // No global key listeners; arrow keys only on radio groups.
+  assert.doesNotMatch(wizard, /window\.addEventListener\(['"]keydown/)
+  assert.doesNotMatch(wizard, /document\.addEventListener\(['"]keydown/)
+  assert.doesNotMatch(wizard, /onKeyDown=\{(?!onRadioGroupKeyDown)/)
+  assert.equal((wizard.match(/onKeyDown=\{onRadioGroupKeyDown\}/g) || []).length, 8)
+  assert.match(wizard, /function onRadioGroupKeyDown\(/)
+  assert.match(wizard, /closest\?\.\('\[role="radio"\]'\)/)
+  // Back preserves state: no remount key and step only changes via setStep.
+  assert.doesNotMatch(wizard, /key=\{step\}/)
+  // Password manager note is text only (no switch) and no search keywords or
+  // address-bar options are added to setup.
+  assert.doesNotMatch(wizard, /searchKeywords|addressBarSettings|addressBarBehaviour|address bar behaviour/i)
+  // Privacy defaults come from the saved settings with safe fresh-profile
+  // fallbacks, and Extreme carries the may-break-sites label + warning.
+  for (const key of [
+    'shieldsEnabled',
+    'enableUblockOrigin',
+    'enableNativeBlocker',
+    'shieldsHttpsUpgrade',
+    'shieldsBlockFingerprinting'
+  ]) {
+    assert.match(wizard, new RegExp('settings\\.' + key + ' !== false'))
+  }
+  assert.match(wizard, /May break sites/)
+  assert.match(wizard, /data-onboarding-extreme-warning/)
+  // Live preview is driven by local tone/accent inline style.
+  assert.match(wizard, /--fr-accent/)
+  assert.match(wizard, /data-preview-tone=\{tone\}/)
+})
+
+test('setup labels stay visible: steps wrap instead of scrolling or hiding', () => {
+  const css = read('src/renderer/src/index.css')
+  const frStart = css.indexOf('   First-run onboarding wizard')
+  const frAbout = css.indexOf('/* ---------- Settings > About: replay setup row ---------- */')
+  const frCss = css.slice(frStart, frAbout)
+  const frTail = css.slice(frAbout)
+  assert.match(frCss, /\.fr-steps\s*\{[\s\S]{0,260}flex-wrap: wrap;/)
+  assert.doesNotMatch(frTail, /\.fr-steps\s*\{[^}]*overflow-x:\s*auto/)
+  assert.doesNotMatch(frTail, /\.fr-step-label\s*\{[^}]*display:\s*none/)
+  assert.match(frTail, /\.fr-privacy-top\s*\{[\s\S]{0,120}grid-template-columns: minmax\(0, 1fr\);/)
+  assert.match(frTail, /\.fr-summary-row\s*\{[\s\S]{0,120}grid-template-columns: minmax\(0, 1fr\);/)
+  assert.match(frTail, /\.fr-tour-grid,\s*\n\s*\.fr-toggle-grid\s*\{[\s\S]{0,80}grid-template-columns: minmax\(0, 1fr\);/)
 })

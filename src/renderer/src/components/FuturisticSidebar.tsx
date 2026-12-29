@@ -34,8 +34,7 @@ import { useMemorySnapshot } from '../useMemorySnapshot'
 import { FtSpacePopover } from './FtSpacePopover'
 import { groupMenuAnchor } from './TabGroupMenu'
 import homeLogoUrl from '../assets/lenore-flame.png'
-import { formatShortcutForPlatform } from '../../../shared/platformStyle'
-import { usePlatformStyle } from '../platformStyleContext'
+import { formatShortcutHint } from '../../../shared/shortcutRegistry'
 
 interface FuturisticSidebarProps {
   snapshot: AppViewSnapshot
@@ -109,7 +108,6 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
   onOpenPrivacy,
   onOpenPasswords
 }) => {
-  const platformStyle = usePlatformStyle()
   const [popoverOpen, setPopoverOpen] = useState(false)
   // Folder (tab group) context menu: the same menu the horizontal bars and the
   // classic sidebar use is painted by main in its own overlay view above the
@@ -511,7 +509,7 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
         onClick={onOpenCommandBar}
         {...tipProps({
           label: 'Search or enter URL',
-          shortcut: formatShortcutForPlatform('Ctrl+T', platformStyle)
+          shortcut: formatShortcutHint('Ctrl+T')
         })}
         aria-label="Search or Command Bar"
         className="ft-tile ft-tile-idle mt-2 flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-[12px] border transition-all duration-150"
@@ -534,7 +532,7 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
             onClick={onOpenCommandBar}
             {...tipProps({
               label: 'New Tab',
-              shortcut: formatShortcutForPlatform('Ctrl+T', platformStyle)
+              shortcut: formatShortcutHint('Ctrl+T')
             })}
             className="ft-tile ft-tile-idle flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-[12px] border transition-all"
             aria-label="New Tab"
@@ -768,7 +766,7 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
           type="button"
           data-ft-collapse
           onClick={() => window.lenore.updateSettings({ sidebarCollapsed: true })}
-          title={`Collapse to icon rail (${formatShortcutForPlatform('Ctrl+S', platformStyle)})`}
+          title={`Collapse to icon rail (${formatShortcutHint('Ctrl+S')})`}
           aria-label="Collapse to icon rail"
           className="ft-tile-idle flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-[9px] border transition-colors duration-150"
         >
@@ -781,7 +779,7 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
         type="button"
         data-ft-searchbar
         onClick={onOpenCommandBar}
-        title={`Search or enter URL (${formatShortcutForPlatform('Ctrl+T', platformStyle)})`}
+        title={`Search or enter URL (${formatShortcutHint('Ctrl+T')})`}
         className="ft-search mt-2.5 flex h-[36px] w-full shrink-0 items-center gap-2 rounded-full border px-3 text-left transition-colors duration-150"
       >
         <Search className="h-3.5 w-3.5 shrink-0 opacity-65" />
@@ -789,7 +787,7 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
           Search or enter URL...
         </span>
         <kbd className="ft-kbd shrink-0 font-mono text-[9.5px]">
-          {formatShortcutForPlatform('Ctrl+T', platformStyle)}
+          {formatShortcutHint('Ctrl+T')}
         </kbd>
       </button>
 

@@ -162,11 +162,7 @@ import { PrivacyPanel } from './components/PrivacyPanel'
 import { DrmOptInCard } from './components/DrmOptInCard'
 import { SettingsModal } from './components/SettingsModal'
 import { FirstRunWizard } from './components/FirstRunWizard'
-import {
-  formatShortcutForPlatform,
-  normalizePlatformStyle
-} from '../../shared/platformStyle'
-import { PlatformStyleContext } from './platformStyleContext'
+import { formatShortcutHint } from '../../shared/shortcutRegistry'
 import { shouldShowFirstRun } from '../../shared/onboarding'
 import { ShieldsPopup } from './components/ShieldsPopup'
 import { Sidebar } from './components/Sidebar'
@@ -435,8 +431,6 @@ const MainBrowserShell: React.FC = () => {
   // Fresh profiles (firstRunCompleted === false) open the setup wizard once.
   // Replay from Settings resets the flag to false; finishing/skipping stores true.
   const showFirstRun = shouldShowFirstRun(snapshot?.settings)
-  // OS style chosen in setup / Settings; drives shortcut hint labels only.
-  const platformStyle = normalizePlatformStyle(snapshot?.settings.platformStyle)
 
   const anyModalOpen =
     showFirstRun ||
@@ -973,11 +967,9 @@ const MainBrowserShell: React.FC = () => {
   }
 
   return (
-    <PlatformStyleContext.Provider value={platformStyle}>
-      <div
+        <div
         data-lenore-shell
         data-first-run={showFirstRun ? 'true' : undefined}
-        data-os-style={platformStyle}
         data-mode={isLightBg ? 'light' : 'dark'}
         data-appearance={isLightBg ? 'light' : 'dark'}
         data-oled={isOled ? 'true' : undefined}
@@ -990,7 +982,10 @@ const MainBrowserShell: React.FC = () => {
         }`}
         style={
           {
-            background: themeBackground,
+            // During first-run setup the overlay paints a neutral tint directly
+            // over the native window acrylic; drop the shell's own theme wash so
+            // the blurred desktop shows through instead of the gradient pools.
+            background: showFirstRun ? 'transparent' : themeBackground,
             '--lenore-grain-opacity': String(grainOpacity),
             '--lenore-transparency': String(transparencySetting / 100)
           } as React.CSSProperties
@@ -1217,7 +1212,7 @@ const MainBrowserShell: React.FC = () => {
                   })
                 }
                 className="lnr-chrome-btn p-1.5 rounded-lg transition"
-                title={`Toggle Sidebar (${formatShortcutForPlatform('Ctrl+S', platformStyle)})`}
+                title={`Toggle Sidebar (${formatShortcutHint('Ctrl+S')})`}
               >
                 <PanelLeft className="w-4 h-4" />
               </button>
@@ -1296,7 +1291,7 @@ const MainBrowserShell: React.FC = () => {
                   }}
                   onBlur={() => setUrlFocused(false)}
                   onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder={`Enter URL or press ${formatShortcutForPlatform('Ctrl+T', platformStyle)} for Command Bar...`}
+                  placeholder={`Enter URL or press ${formatShortcutHint('Ctrl+T')} for Command Bar...`}
                   className="flex-1 min-w-0 bg-transparent border-0 outline-none py-1 pr-3 pl-1 text-xs"
                 />
               </div>
@@ -1375,8 +1370,8 @@ const MainBrowserShell: React.FC = () => {
               }`}
               title={
                 inSplit
-                  ? `Close split view (${formatShortcutForPlatform('Ctrl+Shift+\\', platformStyle)})`
-                  : `Split view — two tabs side by side (${formatShortcutForPlatform('Ctrl+Shift+\\', platformStyle)})`
+                  ? `Close split view (${formatShortcutHint('Ctrl+Shift+\\')})`
+                  : `Split view — two tabs side by side (${formatShortcutHint('Ctrl+Shift+\\')})`
               }
             >
               <Columns2 className="w-3.5 h-3.5" />
@@ -1387,7 +1382,7 @@ const MainBrowserShell: React.FC = () => {
                 void window.lenore.openLenoreMini(activeTab?.url || undefined, activeSpace.id)
               }
               className="lnr-chrome-btn p-1.5 rounded-lg shrink-0 transition"
-              title={`Lenore Mini Window (${formatShortcutForPlatform('Alt+Ctrl+N', platformStyle)})`}
+              title={`Lenore Mini Window (${formatShortcutHint('Alt+Ctrl+N')})`}
             >
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
@@ -1850,7 +1845,6 @@ const MainBrowserShell: React.FC = () => {
         </span>
       </div>
       </div>
-    </PlatformStyleContext.Provider>
   )
 }
 

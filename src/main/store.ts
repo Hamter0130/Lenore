@@ -21,7 +21,6 @@ import { isHomeUrl } from '../shared/internalPages'
 import { normalizeFolders } from '../shared/tabGroups'
 import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../shared/dns'
 import { normalizeFingerprintMode } from '../shared/fingerprintMode'
-import { normalizePlatformStyle, platformStyleFromHost } from '../shared/platformStyle'
 import { normalizeWallpaperPalette, paletteFromTheme, parseCssColor } from '../shared/themeTokens'
 import { normalizeThemePickerFields, setPickerTuning } from '../shared/coloredPicker'
 import { normalizeWebsiteTheme } from './websiteTheme'
@@ -172,7 +171,6 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   pinnedExtensions: [],
   homeWallpaper: null,
   savedWallpapers: [],
-  platformStyle: platformStyleFromHost(process.platform),
   firstRunCompleted: false,
   vaultNeverSaveOrigins: []
 }
@@ -968,11 +966,6 @@ class StoreManager {
             liquidGlass: normalizeLiquidGlassTuning(rawSettings.liquidGlass),
             homeWallpaper: normalizedWallpaper,
             savedWallpapers: normalizedSaved,
-            // OS style: strict id; missing or corrupt values follow the host.
-            platformStyle: normalizePlatformStyle(
-              rawSettings.platformStyle,
-              platformStyleFromHost(process.platform)
-            ),
             // First-run onboarding: only an explicit false (fresh profile or
             // Settings replay) shows the wizard. Older stores without the key
             // already belong to set-up users, so they normalize to true.
