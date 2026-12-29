@@ -29,6 +29,18 @@ export const SETUP_WINDOW_MIN_WIDTH = 560
 export const SETUP_WINDOW_MIN_HEIGHT = 420
 export const SETUP_WINDOW_MARGIN = 28
 
+/**
+ * Finish/Skip exit, in two phases. Phase 1 eases the native window from the
+ * compact setup bounds to the browser bounds while the Done surface still
+ * covers the (hidden) workspace, so no heavy layout repaints during resize.
+ * Phase 2 fades the Done surface away over the full-size homepage.
+ * Keep in sync with the fr-exit / fr-done-out CSS animations
+ * (420 ms delay + 200 ms fade = 620 ms total).
+ */
+export const SETUP_EXIT_RESIZE_MS = 420
+export const SETUP_EXIT_FADE_MS = 200
+export const SETUP_EXIT_ANIMATION_MS = SETUP_EXIT_RESIZE_MS + SETUP_EXIT_FADE_MS
+
 /** Structural validation for main-window bounds read from store.json. */
 export function normalizeWindowBounds(raw: unknown): WindowBounds | null {
   if (!raw || typeof raw !== 'object') return null
@@ -167,5 +179,39 @@ export function defaultWindowBounds(workArea: WorkArea | null): WindowBounds {
     y: Math.round(workArea.y + (workArea.height - height) / 2),
     width,
     height
+  }
+}
+
+/** Cubic bezier progress on one axis for parameter u in [0, 1]. */
+function cubicBezierAxis(u: number, p1: number, p2: number): number {
+  const inv = 1 - u
+  return 3 * inv * inv * u * p1 + 3 * inv * u * u * p2 + u * u * u
+}
+
+/**
+ * Interpolates the main window from the compact setup bounds to the browser
+ * bounds on the same cubic-bezier(0.4, 0, 0.2, 1) curve as the frosted fr-exit
+ * fade, so the resize and the fade finish together. Progress is clamped.
+ */
+export function interpolateSetupExitBounds(
+  from: WindowBounds,
+  to: WindowBounds,
+  progress: number
+): WindowBounds {
+  const t = Math.max(0, Math.min(1, progress))
+  let low = 0
+  let high = 1
+  let u = t
+  for (let i = 0; i < 18; i++) {
+    u = (low + high) / 2
+    if (cubicBezierAxis(u, 0.4, 0.2) < t) low = u
+    else high = u
+  }
+  const eased = cubicBezierAxis(u, 0, 1)
+  return {
+    x: Math.round(from.x + (to.x - from.x) * eased),
+    y: Math.round(from.y + (to.y - from.y) * eased),
+    width: Math.round(from.width + (to.width - from.width) * eased),
+    height: Math.round(from.height + (to.height - from.height) * eased)
   }
 }

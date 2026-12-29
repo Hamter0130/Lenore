@@ -13906,7 +13906,9 @@ export class BrowserEngine {
       }
       return {
         ...info,
-        detected: info.detected || profiles.length > 0,
+        // "Detected" means a real, usable profile store exists. An installed
+        // executable (or an empty leftover profile folder) is not enough.
+        detected: profiles.length > 0,
         profiles: publicBrowserProfiles(profiles)
       }
     })
@@ -14231,6 +14233,15 @@ export class BrowserEngine {
       if (space && currentIsolation !== plan.spaceIsolation) {
         void this.setSpaceIsolation(space.id, plan.spaceIsolation)
       }
+    }
+    // A fresh profile opens with the starter Welcome Easel active behind the
+    // setup window. Finish/Skip should reveal the built-in homepage instead
+    // of that Easel. Split view is left alone; only the single starter tab is
+    // cleared so the shell's ready homepage renders.
+    const store = storeManager.get()
+    if (!store.splitTabs) {
+      const active = store.tabs.find((t) => t.id === store.activeTabId)
+      if (active?.easelId === 'easel-welcome') store.activeTabId = null
     }
     // Persist the completion flag last so the workspace appears with the
     // chosen theme and privacy defaults already applied.

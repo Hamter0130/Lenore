@@ -6,16 +6,9 @@ import {
   Download,
   FileJson,
   FileText,
-  Flame,
-  Globe,
-  Layers,
-  Leaf,
   Loader2,
   Minimize2,
-  Shield,
-  Waves,
-  X,
-  type LucideIcon
+  X
 } from 'lucide-react'
 import type {
   AppViewSnapshot,
@@ -32,8 +25,8 @@ import {
 } from '../../../shared/themes'
 import { clampAccentForContrast } from '../../../shared/themeTokens'
 import { normalizeEdgeToEdge } from '../../../shared/edgeToEdge'
+import { SETUP_EXIT_ANIMATION_MS } from '../../../shared/windowState'
 import {
-  DOH_PROVIDERS,
   normalizeDnsMode,
   normalizeDnsProvider,
   normalizeDohServer,
@@ -56,9 +49,13 @@ import {
   type OnboardingFinishPayload
 } from '../../../shared/onboarding'
 import {
+  describeBrowserBookmarksStatus,
   normalizeSearchTemplate,
   type BrowserImportProfile
 } from '../../../shared/browserImport'
+import type { DropdownOption } from '../../../shared/dropdown'
+import { BROWSER_BRAND_ICONS } from './BrowserBrandIcons'
+import { FrDropdown } from './FrDropdown'
 import { WelcomeAnimation } from './WelcomeAnimation'
 import watermarkUrl from '../assets/lenore-watermark.png'
 
@@ -93,16 +90,25 @@ function defaultSelection(
   }
 }
 
-// Calm, tinted glyph per browser so the selector cards read at a glance
-// without shipping third-party brand artwork.
-const BROWSER_VISUALS: Record<OnboardingBrowserId, { icon: LucideIcon; tint: string }> = {
-  chrome: { icon: Globe, tint: '#7cc4ff' },
-  brave: { icon: Shield, tint: '#fb8b6b' },
-  edge: { icon: Waves, tint: '#5fd0c4' },
-  firefox: { icon: Flame, tint: '#ffb35c' },
-  zen: { icon: Leaf, tint: '#9bd6a4' },
-  arc: { icon: Layers, tint: '#f09bb5' }
+// Tint per browser for the selector tile; the mark itself is the browser's
+// recognizable brand SVG from BrowserBrandIcons.
+const BROWSER_VISUALS: Record<OnboardingBrowserId, { tint: string }> = {
+  chrome: { tint: '#7cc4ff' },
+  brave: { tint: '#fb8b6b' },
+  edge: { tint: '#5fd0c4' },
+  firefox: { tint: '#ffb35c' },
+  zen: { tint: '#9bd6a4' },
+  arc: { tint: '#f09bb5' }
 }
+
+const SEARCH_ENGINE_OPTIONS: readonly DropdownOption[] = [
+  ...SEARCH_ENGINE_PRESETS.map((engine) => ({ value: engine.url, label: engine.name })),
+  { value: 'custom', label: 'Custom…', hint: 'Your own search URL' }
+]
+
+// Keep in sync with the fr-exit / fr-done-out CSS timing (SETUP_EXIT_RESIZE_MS
+// for the window bounds easing plus SETUP_EXIT_FADE_MS for the final fade).
+const EXIT_ANIMATION_MS = SETUP_EXIT_ANIMATION_MS
 
 const EXTREME_WARNING =
   'Extreme mode can break web apps: audio/video players, CAPTCHAs, date/time pickers, ' +
@@ -191,7 +197,8 @@ export interface FirstRunWizardProps {
  *    and a one-line password manager note;
  *  - Polish: palette, Light/Dark and accent with a live preview (no glass
  *    picker; the Space keeps its existing glass finish);
- *  - Done: summary of the choices, then Finish setup.
+ *  - Done: a single "You're all set" title and rounded arrow button; the
+ *    frosted setup fades/scales/blurs out over the browser workspace.
  *
  * Every choice lives in this component's state, so Back never loses it. Only
  * the final Finish call persists layout/privacy/theme changes; closing the
@@ -240,7 +247,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
   const [selections, setSelections] = useState<Record<string, BrowserCardSelection>>({})
   const [importBusy, setImportBusy] = useState<ImportBusy>(null)
   const [importNotice, setImportNotice] = useState<Notice | null>(null)
-  const [importedMessages, setImportedMessages] = useState<string[]>([])
 
   // ---- layout step (local until Finish) ----
   const [tabLayout, setTabLayout] = useState<TabLayoutChoice>(() =>
@@ -273,37 +279,32 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
   const resolvedSearchUrl =
     searchPresetUrl || (searchEngine === 'custom' ? normalizeSearchTemplate(customSearch) : null)
   const searchInvalid = !resolvedSearchUrl
-  const searchLabel =
-    SEARCH_ENGINE_PRESETS.find((e) => e.url === resolvedSearchUrl)?.name || 'Custom'
+  const tabLayoutLabel =
+    TAB_LAYOUT_OPTIONS.find((item) => item.value === tabLayout)?.label || tabLayout
+  const edgeLabel = EDGE_OPTIONS.find((item) => item.value === edgeToEdge)?.label || edgeToEdge
 
   // ---- privacy step (local until Finish; starts from saved/safe defaults) ----
-  const [shieldsEnabled, setShieldsEnabled] = useState(settings.shieldsEnabled !== false)
-  const [enableUblockOrigin, setEnableUblockOrigin] = useState(
-    settings.enableUblockOrigin !== false
-  )
-  const [enableNativeBlocker, setEnableNativeBlocker] = useState(
-    settings.enableNativeBlocker !== false
-  )
-  const [shieldsHttpsUpgrade, setShieldsHttpsUpgrade] = useState(
-    settings.shieldsHttpsUpgrade !== false
-  )
-  const [blockFingerprinting, setBlockFingerprinting] = useState(
-    settings.shieldsBlockFingerprinting !== false
-  )
+  // Setup only asks about fingerprinting mode. Shields, uBlock Origin, HTTPS
+  // upgrades, native blocking and Space isolation stay on their safe defaults
+  // (or the profile's saved values) and are edited later in Settings.
+  const [shieldsEnabled] = useState(settings.shieldsEnabled !== false)
+  const [enableUblockOrigin] = useState(settings.enableUblockOrigin !== false)
+  const [enableNativeBlocker] = useState(settings.enableNativeBlocker !== false)
+  const [shieldsHttpsUpgrade] = useState(settings.shieldsHttpsUpgrade !== false)
+  const [blockFingerprinting] = useState(settings.shieldsBlockFingerprinting !== false)
   const [fingerprintMode, setFingerprintMode] = useState<FingerprintProtectionMode>(
     settings.shieldsFingerprintMode === 'extreme' ? 'extreme' : 'standard'
   )
   const [drmPlayback] = useState(settings.drmPlayback === true)
-  const [spaceIsolation, setSpaceIsolation] = useState<SpaceIsolation>(() =>
+  const [spaceIsolation] = useState<SpaceIsolation>(() =>
     activeSpace?.isolation === 'ephemeral' ? 'ephemeral' : 'persistent'
   )
-  const [dnsMode, setDnsMode] = useState<DnsMode>(() => normalizeDnsMode(settings.dnsMode))
-  const [dnsProvider, setDnsProvider] = useState<DnsProviderId>(() =>
+  const [dnsMode] = useState<DnsMode>(() => normalizeDnsMode(settings.dnsMode))
+  const [dnsProvider] = useState<DnsProviderId>(() =>
     normalizeDnsProvider(settings.dnsProvider)
   )
-  const [dnsCustomServer, setDnsCustomServer] = useState(settings.dnsCustomServer || '')
+  const [dnsCustomServer] = useState(settings.dnsCustomServer || '')
   const normalizedDohServer = normalizeDohServer(dnsCustomServer)
-  const dnsInvalid = dnsMode === 'secure' && dnsProvider === 'custom' && !normalizedDohServer
 
   // ---- polish step: live preview only; committed with Finish ----
   const initialTone = useMemo<UiTone>(
@@ -337,7 +338,9 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
   } as React.CSSProperties
 
   const [busy, setBusy] = useState(false)
+  const [leaving, setLeaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const leaveTimerRef = useRef<number | null>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const heroHeadingRef = useRef<HTMLHeadingElement>(null)
   const grainTexture = useMemo(() => getGrainTexture(), [])
@@ -403,8 +406,18 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
     else heroHeadingRef.current?.focus({ preventScroll: true })
   }, [showShell, step])
 
+  useEffect(
+    () => () => {
+      if (leaveTimerRef.current !== null) {
+        window.clearTimeout(leaveTimerRef.current)
+        leaveTimerRef.current = null
+      }
+    },
+    []
+  )
+
   const startSetup = (): void => {
-    if (busy || !heroReady) return
+    if (busy || leaving || !heroReady) return
     setError(null)
     setHeroPlayed(true)
     setStep(1)
@@ -414,15 +427,11 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
     searchInvalid
       ? 'Enter a valid search URL template that starts with http:// or https:// and contains %s.'
       : null
-  const privacyError = (): string | null =>
-    dnsInvalid
-      ? 'Enter a full https:// DNS-over-HTTPS URL (for example https://dns.example/dns-query) or pick a provider.'
-      : null
 
   const finish = async (skipped: boolean): Promise<void> => {
-    if (busy) return
+    if (busy || leaving) return
     if (!skipped) {
-      const invalid = layoutError() || privacyError()
+      const invalid = layoutError()
       if (invalid) {
         setError(invalid)
         return
@@ -455,7 +464,18 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
           }
       const result = await window.lenore.completeOnboarding(payload)
       if (result && result.ok) {
-        onFinished?.(skipped)
+        if (prefersReducedMotion()) {
+          onFinished?.(skipped)
+          return
+        }
+        // Main eases the window to browser bounds while the Done surface
+        // covers the hidden workspace, then the surface fades away over the
+        // full-size homepage; unmount the wizard once both phases finish.
+        setLeaving(true)
+        leaveTimerRef.current = window.setTimeout(() => {
+          leaveTimerRef.current = null
+          onFinished?.(skipped)
+        }, EXIT_ANIMATION_MS)
       } else {
         setError('Lenore could not save your setup choices. Please try again.')
       }
@@ -516,7 +536,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
           kind: warnings.length > 0 ? 'info' : 'ok',
           text
         })
-        setImportedMessages((prev) => [...prev, text])
       } else {
         setImportNotice({
           kind: 'error',
@@ -538,7 +557,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
       const result = await window.lenore.importArcFromFile()
       if (result.ok) {
         setImportNotice({ kind: 'ok', text: result.message })
-        setImportedMessages((prev) => [...prev, result.message])
       } else {
         const cancelled = /cancel/i.test(result.message || '')
         setImportNotice({
@@ -561,7 +579,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
       const result = await window.lenore.importBookmarksHtmlFromFile()
       if (result.ok) {
         setImportNotice({ kind: 'ok', text: result.message })
-        setImportedMessages((prev) => [...prev, result.message])
       } else {
         const cancelled = /cancel/i.test(result.message || '')
         setImportNotice({
@@ -577,16 +594,9 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
   }
 
   const goNext = (): void => {
-    if (busy) return
+    if (busy || leaving) return
     if (stepMeta.id === 'layout') {
       const invalid = layoutError()
-      if (invalid) {
-        setError(invalid)
-        return
-      }
-    }
-    if (stepMeta.id === 'privacy') {
-      const invalid = privacyError()
       if (invalid) {
         setError(invalid)
         return
@@ -596,7 +606,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
     setStep((s) => Math.min(ONBOARDING_STEPS.length - 1, s + 1))
   }
   const goBack = (): void => {
-    if (busy) return
+    if (busy || leaving) return
     setError(null)
     setStep((s) => Math.max(0, s - 1))
   }
@@ -610,17 +620,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
     setTone(preset.toneMode === 'light' ? 'light' : 'dark')
   }
 
-  const tabLayoutLabel =
-    TAB_LAYOUT_OPTIONS.find((item) => item.value === tabLayout)?.label || tabLayout
-  const edgeLabel = EDGE_OPTIONS.find((item) => item.value === edgeToEdge)?.label || edgeToEdge
-  const activeSpaceName = activeSpace?.name || 'this Space'
-  const dnsProviderName =
-    dnsProvider === 'custom'
-      ? 'Custom server'
-      : DOH_PROVIDERS.find((p) => p.id === dnsProvider)?.name || dnsProvider
-  const dnsSummary =
-    dnsMode === 'secure' ? 'Secure DoH · ' + dnsProviderName : 'System DNS'
-
   return (
     <div
       className="fr-overlay"
@@ -630,6 +629,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
       data-onboarding-wizard
       data-mode={isLight ? 'light' : 'dark'}
       data-step={showShell ? stepMeta.id : 'welcome'}
+      data-leaving={leaving ? 'true' : undefined}
       data-hero={showShell ? undefined : 'true'}
       data-hero-ready={!showShell ? (heroReady ? 'true' : 'false') : undefined}
       data-ambient={step === 4 ? previewPreset.id : undefined}
@@ -823,7 +823,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                     <div className="fr-browser-grid" data-onboarding-browser-list>
                       {browsers.map((browser) => {
                         const visual = BROWSER_VISUALS[browser.id] || BROWSER_VISUALS.chrome
-                        const VisualIcon = visual.icon
+                        const BrandIcon =
+                          BROWSER_BRAND_ICONS[browser.id] || BROWSER_BRAND_ICONS.chrome
                         const available = browser.detected || browser.profiles.length > 0
                         const selected = selectedBrowserId === browser.id
                         return (
@@ -843,7 +844,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                             style={{ '--fr-tint': visual.tint } as React.CSSProperties}
                           >
                             <span className="fr-browser-icon" aria-hidden="true">
-                              <VisualIcon className="fr-ico" />
+                              <BrandIcon className="fr-ico fr-brand-ico" />
                             </span>
                             <span className="fr-browser-tile-text">
                               <span className="fr-browser-name">{browser.name}</span>
@@ -882,7 +883,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                         const features = profile?.features
                         const visual =
                           BROWSER_VISUALS[selectedBrowser.id] || BROWSER_VISUALS.chrome
-                        const VisualIcon = visual.icon
+                        const BrandIcon =
+                          BROWSER_BRAND_ICONS[selectedBrowser.id] || BROWSER_BRAND_ICONS.chrome
                         const busyThis = importBusy === selectedBrowser.id
                         const arcSpaces = profile?.arcSpaces ?? 0
                         const arcSidebarAvailable = selectedBrowser.id === 'arc' && arcSpaces > 0
@@ -911,7 +913,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                                 <div className="fr-import-panel-head">
                                   <div className="fr-import-panel-id">
                                     <span className="fr-browser-icon" aria-hidden="true">
-                                      <VisualIcon className="fr-ico" />
+                                      <BrandIcon className="fr-ico fr-brand-ico" />
                                     </span>
                                     <div className="fr-import-panel-titles">
                                       <h2 className="fr-import-panel-title">
@@ -992,10 +994,11 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                                     />
                                     <span className="fr-option-text">
                                       <span className="fr-option-name">Bookmarks</span>
-                                      <span className="fr-option-meta">
-                                        {features.bookmarks > 0
-                                          ? `${features.bookmarks} found`
-                                          : 'None found'}
+                                      <span
+                                        className="fr-option-meta"
+                                        data-bookmark-status={profile.bookmarksStatus || undefined}
+                                      >
+                                        {describeBrowserBookmarksStatus(profile)}
                                       </span>
                                     </span>
                                   </label>
@@ -1190,31 +1193,21 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                       </p>
                     </div>
                     <div className="fr-setting-control fr-setting-control--search">
-                      <label className="fr-sr-only" htmlFor="fr-search-engine">
-                        Search engine
-                      </label>
-                      <select
+                      <FrDropdown
                         id="fr-search-engine"
-                        className="fr-select"
+                        ariaLabel="Search engine"
                         value={searchEngine}
-                        onChange={(event) => {
-                          const next = event.target.value
+                        options={SEARCH_ENGINE_OPTIONS}
+                        onChange={(next) => {
                           setError(null)
                           if (next === 'custom' && !customSearch && searchEngine !== 'custom') {
                             setCustomSearch(searchEngine)
                           }
                           setSearchEngine(next)
                         }}
-                        disabled={busy}
-                        data-onboarding-search-engine
-                      >
-                        {SEARCH_ENGINE_PRESETS.map((engine) => (
-                          <option key={engine.url} value={engine.url}>
-                            {engine.name}
-                          </option>
-                        ))}
-                        <option value="custom">Custom…</option>
-                      </select>
+                        disabled={busy || leaving}
+                        onboardingDataAttr="data-onboarding-search-engine"
+                      />
                     </div>
                     {searchEngine === 'custom' && (
                       <div className="fr-setting-block">
@@ -1292,319 +1285,80 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                   Privacy and Spaces
                 </h1>
                 <p className="fr-lede">
-                  Lenore starts from safe defaults: Shields, blockers and HTTPS upgrades are on and
-                  fingerprinting protection is Standard. Change any of it below or later per site.
+                  Choose how strongly Lenore hides your browser fingerprint. Everything else starts
+                  with safe defaults and can be tuned later in Settings.
                 </p>
 
-                <div className="fr-privacy-top">
-                  <div className="fr-card fr-privacy-card">
-                    <div className="fr-privacy-card-head">
-                      <h2 className="fr-subhead">Space login separation</h2>
-                      <span className="fr-note">{activeSpaceName}</span>
+                <div className="fr-card fr-privacy-focus">
+                  <div className="fr-privacy-focus-head">
+                    <div className="fr-privacy-focus-copy">
+                      <h2 className="fr-subhead">Fingerprinting protection</h2>
+                      <p className="fr-card-note">
+                        Standard is recommended for everyday browsing. Extreme hides more, but can
+                        break some sites.
+                      </p>
                     </div>
-                    <p className="fr-card-note">
-                      Every Space already keeps its own cookies and logins, so accounts from one
-                      Space never leak into another.
-                    </p>
                     <div
-                      className="fr-choice-grid"
+                      className="fr-segmented"
                       role="radiogroup"
-                      aria-label="Space isolation"
+                      aria-label="Fingerprinting protection"
                       onKeyDown={onRadioGroupKeyDown}
                     >
                       <button
                         type="button"
                         role="radio"
-                        aria-checked={spaceIsolation === 'persistent'}
-                        tabIndex={spaceIsolation === 'persistent' ? 0 : -1}
-                        className="fr-choice fr-choice--compact"
-                        data-selected={spaceIsolation === 'persistent' ? 'true' : undefined}
+                        aria-checked={fingerprintMode === 'standard'}
+                        tabIndex={fingerprintMode === 'standard' ? 0 : -1}
+                        className="fr-seg-btn"
+                        data-selected={fingerprintMode === 'standard' ? 'true' : undefined}
                         onClick={() => {
                           setError(null)
-                          setSpaceIsolation('persistent')
+                          setFingerprintMode('standard')
                         }}
-                        data-onboarding-isolation="persistent"
+                        data-onboarding-fingerprint="standard"
                       >
-                        <span className="fr-choice-top">
-                          <span className="fr-choice-name">Persistent</span>
-                          <span className="fr-pill fr-pill--good">Default</span>
-                        </span>
-                        <span className="fr-choice-desc">
-                          Logins and site data survive restarts.
-                        </span>
+                        Standard
                       </button>
                       <button
                         type="button"
                         role="radio"
-                        aria-checked={spaceIsolation === 'ephemeral'}
-                        tabIndex={spaceIsolation === 'ephemeral' ? 0 : -1}
-                        className="fr-choice fr-choice--compact"
-                        data-selected={spaceIsolation === 'ephemeral' ? 'true' : undefined}
+                        aria-checked={fingerprintMode === 'extreme'}
+                        tabIndex={fingerprintMode === 'extreme' ? 0 : -1}
+                        className="fr-seg-btn"
+                        data-selected={fingerprintMode === 'extreme' ? 'true' : undefined}
                         onClick={() => {
                           setError(null)
-                          setSpaceIsolation('ephemeral')
+                          setFingerprintMode('extreme')
                         }}
-                        data-onboarding-isolation="ephemeral"
+                        data-onboarding-fingerprint="extreme"
                       >
-                        <span className="fr-choice-top">
-                          <span className="fr-choice-name">Ephemeral</span>
-                        </span>
-                        <span className="fr-choice-desc">
-                          Fresh cookies and logins each visit; cleared on leaving.
-                        </span>
+                        Extreme
+                        <span className="fr-pill fr-pill--warn">May break sites</span>
                       </button>
                     </div>
                   </div>
-
-                  <div className="fr-card fr-privacy-card">
-                    <div className="fr-privacy-card-head">
-                      <h2 className="fr-subhead">Ad &amp; tracker blocking</h2>
-                      <span className="fr-note">Safe defaults</span>
-                    </div>
-                    <div className="fr-toggle-grid">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={shieldsEnabled}
-                        className="fr-toggle-row fr-toggle-row--compact"
-                        onClick={() => {
-                          setError(null)
-                          setShieldsEnabled((v) => !v)
-                        }}
-                        data-onboarding-shields={shieldsEnabled ? 'on' : 'off'}
-                      >
-                        <span className="fr-toggle-label">Lenore Shields</span>
-                        <span className="fr-switch" aria-hidden="true">
-                          <span className="fr-switch-thumb" />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={enableUblockOrigin}
-                        className="fr-toggle-row fr-toggle-row--compact"
-                        onClick={() => {
-                          setError(null)
-                          setEnableUblockOrigin((v) => !v)
-                        }}
-                        data-onboarding-ublock={enableUblockOrigin ? 'on' : 'off'}
-                      >
-                        <span className="fr-toggle-label">uBlock Origin</span>
-                        <span className="fr-switch" aria-hidden="true">
-                          <span className="fr-switch-thumb" />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={enableNativeBlocker}
-                        className="fr-toggle-row fr-toggle-row--compact"
-                        onClick={() => {
-                          setError(null)
-                          setEnableNativeBlocker((v) => !v)
-                        }}
-                        data-onboarding-native-blocker={enableNativeBlocker ? 'on' : 'off'}
-                      >
-                        <span className="fr-toggle-label">Native blocker</span>
-                        <span className="fr-switch" aria-hidden="true">
-                          <span className="fr-switch-thumb" />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={shieldsHttpsUpgrade}
-                        className="fr-toggle-row fr-toggle-row--compact"
-                        onClick={() => {
-                          setError(null)
-                          setShieldsHttpsUpgrade((v) => !v)
-                        }}
-                        data-onboarding-https-upgrade={shieldsHttpsUpgrade ? 'on' : 'off'}
-                      >
-                        <span className="fr-toggle-label">HTTPS upgrades</span>
-                        <span className="fr-switch" aria-hidden="true">
-                          <span className="fr-switch-thumb" />
-                        </span>
-                      </button>
-                    </div>
-                  </div>
+                  {fingerprintMode === 'extreme' && (
+                    <p
+                      className="fr-warning fr-privacy-warning"
+                      role="alert"
+                      data-onboarding-extreme-warning
+                    >
+                      {EXTREME_WARNING}
+                    </p>
+                  )}
                 </div>
 
-                <div className="fr-card fr-settings-card fr-privacy-settings">
-                  <div className="fr-setting-row">
-                    <div className="fr-setting-label">
-                      <h2 className="fr-subhead">Fingerprinting protection</h2>
-                      <p className="fr-setting-desc">Recommended: Standard</p>
-                    </div>
-                    <div className="fr-setting-control fr-setting-control--privacy">
-                      <div
-                        className="fr-segmented"
-                        role="radiogroup"
-                        aria-label="Fingerprinting protection"
-                        onKeyDown={onRadioGroupKeyDown}
-                      >
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={fingerprintMode === 'standard'}
-                          tabIndex={fingerprintMode === 'standard' ? 0 : -1}
-                          className="fr-seg-btn"
-                          data-selected={fingerprintMode === 'standard' ? 'true' : undefined}
-                          onClick={() => {
-                            setError(null)
-                            setFingerprintMode('standard')
-                          }}
-                          data-onboarding-fingerprint="standard"
-                        >
-                          Standard
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={fingerprintMode === 'extreme'}
-                          tabIndex={fingerprintMode === 'extreme' ? 0 : -1}
-                          className="fr-seg-btn"
-                          data-selected={fingerprintMode === 'extreme' ? 'true' : undefined}
-                          onClick={() => {
-                            setError(null)
-                            setFingerprintMode('extreme')
-                          }}
-                          data-onboarding-fingerprint="extreme"
-                        >
-                          Extreme
-                          <span className="fr-pill fr-pill--warn">May break sites</span>
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={blockFingerprinting}
-                        className="fr-toggle-row fr-toggle-row--compact fr-toggle-row--inline"
-                        onClick={() => {
-                          setError(null)
-                          setBlockFingerprinting((v) => !v)
-                        }}
-                        data-onboarding-block-fingerprinting={blockFingerprinting ? 'on' : 'off'}
-                      >
-                        <span className="fr-toggle-label">Block fingerprinting</span>
-                        <span className="fr-switch" aria-hidden="true">
-                          <span className="fr-switch-thumb" />
-                        </span>
-                      </button>
-                    </div>
-                    {fingerprintMode === 'extreme' && (
-                      <p
-                        className="fr-warning fr-setting-block"
-                        role="alert"
-                        data-onboarding-extreme-warning
-                      >
-                        {EXTREME_WARNING}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="fr-setting-row fr-setting-row--stack">
-                    <div className="fr-setting-label">
-                      <h2 className="fr-subhead">Secure DNS</h2>
-                      <p className="fr-setting-desc">App-wide</p>
-                    </div>
-                    <div className="fr-setting-control fr-setting-control--dns">
-                      <div
-                        className="fr-segmented"
-                        role="radiogroup"
-                        aria-label="DNS mode"
-                        onKeyDown={onRadioGroupKeyDown}
-                      >
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={dnsMode === 'system'}
-                          tabIndex={dnsMode === 'system' ? 0 : -1}
-                          className="fr-seg-btn"
-                          data-selected={dnsMode === 'system' ? 'true' : undefined}
-                          onClick={() => {
-                            setError(null)
-                            setDnsMode('system')
-                          }}
-                          data-onboarding-dns-mode="system"
-                        >
-                          System DNS
-                        </button>
-                        <button
-                          type="button"
-                          role="radio"
-                          aria-checked={dnsMode === 'secure'}
-                          tabIndex={dnsMode === 'secure' ? 0 : -1}
-                          className="fr-seg-btn"
-                          data-selected={dnsMode === 'secure' ? 'true' : undefined}
-                          onClick={() => {
-                            setError(null)
-                            setDnsMode('secure')
-                          }}
-                          data-onboarding-dns-mode="secure"
-                        >
-                          Secure DoH
-                        </button>
-                      </div>
-                    </div>
-                    {dnsMode === 'secure' && (
-                      <div className="fr-setting-block fr-dns-extra">
-                        <label className="fr-sr-only" htmlFor="fr-dns-provider">
-                          DNS provider
-                        </label>
-                        <select
-                          id="fr-dns-provider"
-                          className="fr-select"
-                          value={dnsProvider}
-                          onChange={(event) => {
-                            setError(null)
-                            setDnsProvider(normalizeDnsProvider(event.target.value))
-                          }}
-                          disabled={busy}
-                          data-onboarding-dns-provider
-                        >
-                          {DOH_PROVIDERS.map((provider) => (
-                            <option key={provider.id} value={provider.id}>
-                              {provider.name}
-                            </option>
-                          ))}
-                          <option value="custom">Custom server…</option>
-                        </select>
-                        {dnsProvider === 'custom' && (
-                          <>
-                            <label className="fr-sr-only" htmlFor="fr-dns-custom">
-                              Custom DNS-over-HTTPS URL
-                            </label>
-                            <input
-                              id="fr-dns-custom"
-                              type="text"
-                              className="fr-input"
-                              value={dnsCustomServer}
-                              onChange={(event) => {
-                                setError(null)
-                                setDnsCustomServer(event.target.value)
-                              }}
-                              placeholder="https://dns.example/dns-query"
-                              spellCheck={false}
-                              autoComplete="off"
-                              disabled={busy}
-                              data-onboarding-dns-custom
-                            />
-                          </>
-                        )}
-                      </div>
-                    )}
-                    {dnsInvalid && (
-                      <p
-                        className="fr-inline-error fr-setting-block"
-                        role="alert"
-                        data-onboarding-dns-error
-                      >
-                        Enter a full https:// DNS-over-HTTPS URL (for example
-                        https://dns.example/dns-query) or pick a provider above.
-                      </p>
-                    )}
-                  </div>
+                <div className="fr-privacy-defaults" data-onboarding-privacy-defaults>
+                  <span className="fr-privacy-defaults-title">On by default</span>
+                  <ul className="fr-privacy-defaults-list">
+                    <li>Lenore Shields</li>
+                    <li>uBlock Origin</li>
+                    <li>HTTPS upgrades</li>
+                  </ul>
+                  <p className="fr-card-note">
+                    Every Space already keeps its own cookies and logins. Fine-tune blocking,
+                    fingerprinting and DNS in Settings › Privacy &amp; security.
+                  </p>
                 </div>
 
                 <p className="fr-inline-note" data-onboarding-password-note>
@@ -1623,9 +1377,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                   Polish your look
                 </h1>
                 <p className="fr-lede">
-                  Pick a palette, Light or Dark, and an accent. The preview updates as you choose;
-                  nothing is saved until you finish. Your Space's current glass finish stays as it
-                  is and is still edited in Theme Studio.
+                  Pick a palette, Light or Dark, and an accent. The preview updates live; nothing
+                  is saved until you finish.
                 </p>
 
                 <div className="fr-look-layout">
@@ -1802,76 +1555,24 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
             )}
 
             {step === 5 && (
-              <section className="fr-panel" aria-labelledby="fr-done-title">
-                <p className="fr-eyebrow">
-                  Step {step + 1} of {ONBOARDING_STEPS.length} · {stepMeta.title}
-                </p>
-                <h1 className="fr-heading" id="fr-done-title" ref={headingRef} tabIndex={-1}>
+              <section className="fr-panel fr-done-panel" aria-labelledby="fr-done-title">
+                <h1 className="fr-done-title" id="fr-done-title" ref={headingRef} tabIndex={-1}>
                   You're all set
                 </h1>
-                <p className="fr-lede">
-                  Review your choices below. Nothing is saved until you press Finish setup; after
-                  that Lenore opens with these settings and you can change any of them later.
-                </p>
-
-                <dl className="fr-summary" data-onboarding-summary>
-                  <div className="fr-summary-row">
-                    <dt>Import</dt>
-                    <dd>
-                      {importedMessages.length > 0 ? (
-                        importedMessages.map((msg, i) => <span key={i}>{msg}</span>)
-                      ) : (
-                        <span>Nothing imported — imports are optional.</span>
-                      )}
-                    </dd>
-                  </div>
-                  <div className="fr-summary-row">
-                    <dt>Layout</dt>
-                    <dd>
-                      <span>{tabLayoutLabel}</span>
-                      <span>Edge-to-edge: {edgeLabel}</span>
-                      <span>Search: {searchLabel}</span>
-                    </dd>
-                  </div>
-                  <div className="fr-summary-row">
-                    <dt>Privacy</dt>
-                    <dd>
-                      <span>
-                        {activeSpaceName}: {spaceIsolation === 'ephemeral' ? 'Ephemeral' : 'Persistent'}{' '}
-                        Space
-                      </span>
-                      <span>
-                        Blocking: Shields {shieldsEnabled ? 'on' : 'off'}, uBlock Origin{' '}
-                        {enableUblockOrigin ? 'on' : 'off'}, native blocker{' '}
-                        {enableNativeBlocker ? 'on' : 'off'}, HTTPS upgrades{' '}
-                        {shieldsHttpsUpgrade ? 'on' : 'off'}
-                      </span>
-                      <span>
-                        Fingerprinting:{' '}
-                        {blockFingerprinting
-                          ? fingerprintMode === 'extreme'
-                            ? 'Extreme (may break some sites)'
-                            : 'Standard'
-                          : 'off'}{' '}
-                        · {dnsSummary}
-                      </span>
-                    </dd>
-                  </div>
-                  <div className="fr-summary-row">
-                    <dt>Look</dt>
-                    <dd>
-                      <span className="fr-summary-look">
-                        <span
-                          className="fr-summary-dot"
-                          style={{ background: accent }}
-                          aria-hidden="true"
-                        />
-                        {previewPreset.name} · {tone === 'light' ? 'Light' : 'Dark'} · {accent}
-                      </span>
-                      <span>Password manager: Vault stays off until you create one in Settings.</span>
-                    </dd>
-                  </div>
-                </dl>
+                <button
+                  type="button"
+                  className="fr-done-go"
+                  onClick={() => void finish(false)}
+                  disabled={busy || leaving}
+                  aria-label="Finish setup and open Lenore"
+                  data-onboarding-finish
+                >
+                  {busy ? (
+                    <Loader2 className="fr-done-spinner animate-spin" aria-hidden="true" />
+                  ) : (
+                    <span aria-hidden="true">→</span>
+                  )}
+                </button>
               </section>
             )}
           </div>
@@ -1908,22 +1609,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                 >
                   Next
                   <ArrowRight className="w-4 h-4" aria-hidden="true" />
-                </button>
-              )}
-              {isLastStep && (
-                <button
-                  type="button"
-                  className="fr-btn fr-btn--primary"
-                  onClick={() => void finish(false)}
-                  disabled={busy}
-                  data-onboarding-finish
-                >
-                  {busy ? (
-                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Check className="w-4 h-4" aria-hidden="true" />
-                  )}
-                  Finish setup
                 </button>
               )}
             </div>

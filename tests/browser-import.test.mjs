@@ -18,9 +18,11 @@ import { fileURLToPath } from 'node:url'
 import {
   countImportedSettings,
   decompressMozLz4,
+  describeBrowserBookmarksStatus,
   normalizeBrowserImportUrl,
   normalizeSearchTemplate,
   parseChromiumBookmarks,
+  parseChromiumBookmarksDocument,
   parseChromiumPreferences,
   parseFirefoxBookmarksBackup,
   parseFirefoxPrefs,
@@ -97,6 +99,86 @@ test('parseChromiumBookmarks flattens folders, keeps only http(s) and dedupes', 
   ])
   assert.deepEqual(parseChromiumBookmarks(null), [])
   assert.deepEqual(parseChromiumBookmarks({ roots: 'nope' }), [])
+})
+
+test('parseChromiumBookmarksDocument reports ok/empty/unreadable and tolerant shapes', () => {
+  // Malformed documents are "unreadable" rather than pretending to be empty.
+  assert.deepEqual(parseChromiumBookmarksDocument(null), { status: 'unreadable', bookmarks: [] })
+  assert.deepEqual(parseChromiumBookmarksDocument('nope'), { status: 'unreadable', bookmarks: [] })
+  assert.deepEqual(parseChromiumBookmarksDocument({}), { status: 'unreadable', bookmarks: [] })
+  assert.deepEqual(parseChromiumBookmarksDocument({ roots: 'nope' }), {
+    status: 'unreadable',
+    bookmarks: []
+  })
+  // A valid tree with no importable URLs is "empty".
+  assert.deepEqual(
+    parseChromiumBookmarksDocument({
+      roots: {
+        bookmark_bar: { type: 'folder', name: 'Bookmarks bar', children: [] },
+        other: { type: 'folder', children: [{ type: 'url', name: 'Bad', url: 'javascript:x' }] }
+      }
+    }),
+    { status: 'empty', bookmarks: [] }
+  )
+  // Top-level children fallback (some exports omit roots).
+  assert.deepEqual(
+    parseChromiumBookmarksDocument({
+      children: [{ type: 'url', name: 'Top', url: 'https://top.example/' }]
+    }),
+    {
+      status: 'ok',
+      bookmarks: [{ url: 'https://top.example/', title: 'Top' }]
+    }
+  )
+  // A URL node that also carries children contributes both itself and nested
+  // URLs instead of being misclassified as a folder.
+  assert.deepEqual(
+    parseChromiumBookmarksDocument({
+      roots: {
+        bookmark_bar: {
+          type: 'url',
+          name: 'Parent',
+          url: 'https://parent.example/',
+          children: [
+            {
+              type: 'folder',
+              name: 'Sub',
+              children: [{ type: 'url', name: 'Child', url: 'https://child.example/' }]
+            }
+          ]
+        }
+      }
+    }),
+    {
+      status: 'ok',
+      bookmarks: [
+        { url: 'https://parent.example/', title: 'Parent' },
+        { url: 'https://child.example/', title: 'Child' }
+      ]
+    }
+  )
+  // Missing type on a URL-shaped node (some forks omit it) still imports.
+  assert.deepEqual(
+    parseChromiumBookmarksDocument({
+      roots: { bookmark_bar: { children: [{ name: 'Loose', url: 'https://loose.example/' }] } }
+    }),
+    { status: 'ok', bookmarks: [{ url: 'https://loose.example/', title: 'Loose' }] }
+  )
+})
+
+test('describeBrowserBookmarksStatus explains count, empty, missing and unreadable', () => {
+  const base = { bookmarks: 0, settings: false, extensions: 0 }
+  const describe = (bookmarks, bookmarksStatus) =>
+    describeBrowserBookmarksStatus({
+      features: { ...base, bookmarks },
+      bookmarksStatus
+    })
+  assert.equal(describe(4, 'ok'), '4 found')
+  assert.equal(describe(1, undefined), '1 found')
+  assert.equal(describe(0, 'empty'), 'No bookmarks saved yet')
+  assert.equal(describe(0, 'missing'), 'No bookmarks file in this profile')
+  assert.equal(describe(0, 'unreadable'), "Bookmarks file couldn't be read")
+  assert.equal(describe(0, undefined), 'None found')
 })
 
 test('parseChromiumPreferences maps startup pages and search engine template', () => {
@@ -358,7 +440,8 @@ test('Chromium discovery reads bookmarks/preferences/extension manifests only', 
     assert.deepEqual(entry.profile, {
       id: 'Default',
       name: 'Work',
-      features: { bookmarks: 2, settings: true, extensions: 1 }
+      features: { bookmarks: 2, settings: true, extensions: 1 },
+      bookmarksStatus: 'ok'
     })
     assert.equal(entry.extensionDirs.length, 1)
     assert.equal(entry.extensionDirs[0].id, 'abcdefghijklmnop')
@@ -477,7 +560,8 @@ user_pref("browser.search.defaultenginename", "DuckDuckGo");
     assert.deepEqual(entry.profile, {
       id: 'Profile0',
       name: 'Main',
-      features: { bookmarks: 2, settings: true, extensions: 0 }
+      features: { bookmarks: 2, settings: true, extensions: 0 },
+      bookmarksStatus: 'ok'
     })
     assert.equal(entry.firefoxBackupFile, newBackup)
     assert.equal(entry.bookmarksFile, null)
@@ -529,9 +613,34 @@ test('Arc discovery finds packaged and local profiles plus sidebar-only installs
     writeJson(join(userData, 'Default', 'Bookmarks'), {
       roots: { bookmark_bar: { children: [{ type: 'url', name: 'Arc link', url: 'https://arc.example/' }] } }
     })
-    writeJson(join(packageArc, 'StorableSidebar.json'), { sidebar: { containers: [] } })
+    const validSidebar = {
+      sidebar: {
+        containers: [
+          {
+            spaces: [
+              {
+                id: 'space-1',
+                title: 'Personal',
+                newContainerIDs: [{ pinned: {} }, 'pinned-root', { unpinned: {} }, 'unpinned-root']
+              }
+            ],
+            items: [
+              { id: 'pinned-root' },
+              { id: 'unpinned-root' },
+              {
+                id: 'tab-1',
+                parentID: 'pinned-root',
+                title: 'Arc tab',
+                data: { tab: { savedURL: 'https://arc.example/tab', savedTitle: 'Arc tab' } }
+              }
+            ]
+          }
+        ]
+      }
+    }
+    writeJson(join(packageArc, 'StorableSidebar.json'), validSidebar)
     // Sidebar-only local install produces a fallback profile.
-    writeJson(join(fake.local, 'Arc', 'StorableSidebar.json'), { sidebar: { containers: [] } })
+    writeJson(join(fake.local, 'Arc', 'StorableSidebar.json'), validSidebar)
 
     const profiles = discoverBrowserProfiles('arc', 'win32', fake.env, fake.home)
     assert.equal(profiles.length, 2)
@@ -539,13 +648,210 @@ test('Arc discovery finds packaged and local profiles plus sidebar-only installs
     assert.ok(packaged)
     assert.equal(packaged.profile.name, 'Personal')
     assert.equal(packaged.profile.features.bookmarks, 1)
-    assert.equal(packaged.profile.arcSpaces, 0)
+    assert.equal(packaged.profile.arcSpaces, 1)
     assert.ok(packaged.arcSidebarPath.endsWith('StorableSidebar.json'))
     const sidebarOnly = profiles.find((p) => p.profile.id === 'arc')
     assert.ok(sidebarOnly)
     assert.equal(sidebarOnly.profileDir, null)
     assert.ok(sidebarOnly.arcSidebarPath.endsWith(join('Arc', 'StorableSidebar.json')))
     assert.equal(sidebarOnly.arcSidebarPath.includes('Packages'), false)
+  } finally {
+    rmSync(fake.home, { recursive: true, force: true })
+  }
+})
+
+test('Chrome bookmarks detection: BOM, .bak fallback and clear status reasons', () => {
+  const fake = makeFakeBrowsers()
+  try {
+    const userData = join(fake.local, 'Google', 'Chrome', 'User Data')
+    writeJson(join(userData, 'Local State'), {
+      profile: {
+        info_cache: {
+          Default: { name: 'Chamuditha' },
+          'Profile 1': { name: 'EmptyBookmarks' },
+          'Profile 2': { name: 'BrokenBookmarks' },
+          'Profile 3': { name: 'BackupFallback' },
+          'Profile 4': { name: 'LeftoverEmpty' },
+          'Profile 5': { name: 'TopLevelChildren' },
+          'Profile 6': { name: 'BackupOnly' }
+        }
+      }
+    })
+
+    // A real Chrome Bookmarks file, UTF-8 BOM and all, as Chrome on Windows
+    // writes it: profile name from Local State, bookmarks under roots.
+    const defaultDir = join(userData, 'Default')
+    mkdirSync(defaultDir, { recursive: true })
+    writeFile(
+      join(defaultDir, 'Bookmarks'),
+      '\uFEFF' +
+        JSON.stringify({
+          checksum: 'fake',
+          version: 1,
+          roots: {
+            bookmark_bar: {
+              type: 'folder',
+              name: 'Bookmarks bar',
+              children: [
+                { type: 'url', name: 'Chrome Bookmark', url: 'https://chrome.example/' },
+                {
+                  type: 'folder',
+                  name: 'Reading',
+                  children: [{ type: 'url', name: 'Nested', url: 'https://nested.example/' }]
+                }
+              ]
+            },
+            other: { type: 'folder', name: 'Other bookmarks', children: [] },
+            synced: { type: 'folder', name: 'Mobile bookmarks', children: [] }
+          }
+        })
+    )
+    writeJson(join(defaultDir, 'Preferences'), { session: { restore_on_startup: 1 } })
+
+    // Valid document, no saved links.
+    writeJson(join(userData, 'Profile 1', 'Bookmarks'), {
+      roots: { bookmark_bar: { type: 'folder', children: [] } }
+    })
+    // Present but not valid JSON.
+    writeFile(join(userData, 'Profile 2', 'Bookmarks'), '{ definitely not json')
+    // Primary corrupted, backup valid: fall back to Bookmarks.bak.
+    writeFile(join(userData, 'Profile 2', 'Bookmarks.bak'), 'also broken')
+    writeFile(join(userData, 'Profile 3', 'Bookmarks'), '{ broken')
+    writeJson(join(userData, 'Profile 3', 'Bookmarks.bak'), {
+      roots: {
+        bookmark_bar: {
+          type: 'folder',
+          children: [{ type: 'url', name: 'From backup', url: 'https://backup.example/' }]
+        }
+      }
+    })
+    // Leftover empty profile folder listed in Local State: not a real profile.
+    mkdirSync(join(userData, 'Profile 4'), { recursive: true })
+    // Top-level children fallback.
+    writeJson(join(userData, 'Profile 5', 'Bookmarks'), {
+      children: [{ type: 'url', name: 'Top level', url: 'https://toplevel.example/' }]
+    })
+    // Only Bookmarks.bak exists (primary missing).
+    writeJson(join(userData, 'Profile 6', 'Bookmarks.bak'), {
+      roots: {
+        bookmark_bar: {
+          type: 'folder',
+          children: [{ type: 'url', name: 'Bak only', url: 'https://bakonly.example/' }]
+        }
+      }
+    })
+
+    const profiles = discoverBrowserProfiles('chrome', 'win32', fake.env, fake.home)
+    const byId = Object.fromEntries(profiles.map((entry) => [entry.profile.id, entry]))
+    assert.deepEqual(
+      profiles.map((entry) => entry.profile.id),
+      ['Default', 'Profile 1', 'Profile 2', 'Profile 3', 'Profile 5', 'Profile 6']
+    )
+
+    // The reported Chrome bug: detected profile with a real Bookmarks store
+    // must report and import links instead of "None found".
+    const chamuditha = byId.Default
+    assert.equal(chamuditha.profile.name, 'Chamuditha')
+    assert.equal(chamuditha.profile.features.bookmarks, 2)
+    assert.equal(chamuditha.profile.bookmarksStatus, 'ok')
+    assert.equal(describeBrowserBookmarksStatus(chamuditha.profile), '2 found')
+    assert.deepEqual(bookmarksFromProfile(chamuditha), [
+      { url: 'https://chrome.example/', title: 'Chrome Bookmark' },
+      { url: 'https://nested.example/', title: 'Nested' }
+    ])
+    assert.ok(chamuditha.bookmarksFile.endsWith(join('Default', 'Bookmarks')))
+
+    assert.equal(byId['Profile 1'].profile.bookmarksStatus, 'empty')
+    assert.equal(describeBrowserBookmarksStatus(byId['Profile 1'].profile), 'No bookmarks saved yet')
+    assert.equal(byId['Profile 2'].profile.bookmarksStatus, 'unreadable')
+    assert.equal(
+      describeBrowserBookmarksStatus(byId['Profile 2'].profile),
+      "Bookmarks file couldn't be read"
+    )
+    assert.equal(byId['Profile 2'].profile.features.bookmarks, 0)
+    assert.ok(byId['Profile 2'].bookmarksFile.endsWith(join('Profile 2', 'Bookmarks')))
+
+    assert.equal(byId['Profile 3'].profile.bookmarksStatus, 'ok')
+    assert.ok(byId['Profile 3'].bookmarksFile.endsWith('Bookmarks.bak'))
+    assert.deepEqual(bookmarksFromProfile(byId['Profile 3']), [
+      { url: 'https://backup.example/', title: 'From backup' }
+    ])
+    assert.equal(byId['Profile 5'].profile.bookmarksStatus, 'ok')
+    assert.equal(byId['Profile 5'].profile.features.bookmarks, 1)
+    assert.equal(byId['Profile 6'].profile.bookmarksStatus, 'ok')
+    assert.ok(byId['Profile 6'].bookmarksFile.endsWith('Bookmarks.bak'))
+
+    // A profile with only a Preferences file still counts (settings import)
+    // but its missing bookmark store is explained clearly.
+    writeJson(join(userData, 'Profile 7', 'Preferences'), {
+      session: { restore_on_startup: 5 }
+    })
+    const withPrefsOnly = discoverBrowserProfiles('chrome', 'win32', fake.env, fake.home).find(
+      (entry) => entry.profile.id === 'Profile 7'
+    )
+    assert.ok(withPrefsOnly)
+    assert.equal(withPrefsOnly.profile.bookmarksStatus, 'missing')
+    assert.equal(withPrefsOnly.profile.features.bookmarks, 0)
+    assert.equal(withPrefsOnly.profile.features.settings, true)
+    assert.equal(
+      describeBrowserBookmarksStatus(withPrefsOnly.profile),
+      'No bookmarks file in this profile'
+    )
+  } finally {
+    rmSync(fake.home, { recursive: true, force: true })
+  }
+})
+
+test('stricter detection: leftover empty Zen/Firefox/Chromium folders are not detected', () => {
+  const fake = makeFakeBrowsers()
+  try {
+    // Zen profiles.ini lists a leftover empty folder and a missing folder.
+    const zenRoot = join(fake.roaming, 'zen')
+    mkdirSync(join(zenRoot, 'Profiles', 'zen.empty-leftover'), { recursive: true })
+    writeFile(
+      join(zenRoot, 'profiles.ini'),
+      `[Profile0]
+Name=Leftover
+IsRelative=1
+Path=Profiles/zen.empty-leftover
+
+[Profile1]
+Name=Ghost
+IsRelative=1
+Path=Profiles/does-not-exist
+`
+    )
+    assert.deepEqual(discoverBrowserProfiles('zen', 'win32', fake.env, fake.home), [])
+
+    // Same leftover entry for Firefox is skipped too.
+    const ffRoot = join(fake.roaming, 'Mozilla', 'Firefox')
+    mkdirSync(join(ffRoot, 'Profiles', 'ff.empty-leftover'), { recursive: true })
+    writeFile(
+      join(ffRoot, 'profiles.ini'),
+      '[Profile0]\nName=Leftover\nIsRelative=1\nPath=Profiles/ff.empty-leftover\n'
+    )
+    assert.deepEqual(discoverBrowserProfiles('firefox', 'win32', fake.env, fake.home), [])
+
+    // Once a real store exists (prefs.js), the same profile is detected.
+    writeFile(
+      join(zenRoot, 'Profiles', 'zen.empty-leftover', 'prefs.js'),
+      'user_pref("browser.startup.page", 0);'
+    )
+    const zen = discoverBrowserProfiles('zen', 'win32', fake.env, fake.home)
+    assert.equal(zen.length, 1)
+    assert.equal(zen[0].profile.id, 'Profile0')
+    assert.equal(zen[0].profile.features.settings, true)
+    assert.equal(zen[0].profile.bookmarksStatus, 'missing')
+    assert.equal(
+      describeBrowserBookmarksStatus(zen[0].profile),
+      'No bookmarks file in this profile'
+    )
+
+    // Detection only reports a browser as detected when real profiles exist,
+    // never merely because its executable path was found.
+    const engine = read('src/main/browserEngine.ts')
+    assert.match(engine, /detected: profiles\.length > 0/)
+    assert.doesNotMatch(engine, /info\.detected \|\| profiles\.length/)
   } finally {
     rmSync(fake.home, { recursive: true, force: true })
   }

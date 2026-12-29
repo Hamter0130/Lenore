@@ -50,12 +50,36 @@ export interface BrowserProfileFeatures {
   extensions: number
 }
 
+export type BrowserBookmarksStatus = 'ok' | 'empty' | 'missing' | 'unreadable'
+
 export interface BrowserImportProfile {
   id: string
   name: string
   features: BrowserProfileFeatures
+  /**
+   * State of the profile's bookmark store, so the setup UI can explain why
+   * there is nothing to import instead of showing a bare "None found".
+   */
+  bookmarksStatus?: BrowserBookmarksStatus
   /** Arc only: Spaces found in this profile's StorableSidebar.json. */
   arcSpaces?: number
+}
+
+/** Human-readable bookmark count/reason for the Import panel. */
+export function describeBrowserBookmarksStatus(
+  profile: Pick<BrowserImportProfile, 'features' | 'bookmarksStatus'>
+): string {
+  if (profile.features.bookmarks > 0) return `${profile.features.bookmarks} found`
+  switch (profile.bookmarksStatus) {
+    case 'empty':
+      return 'No bookmarks saved yet'
+    case 'missing':
+      return 'No bookmarks file in this profile'
+    case 'unreadable':
+      return "Bookmarks file couldn't be read"
+    default:
+      return 'None found'
+  }
 }
 
 /** Payload sent from the wizard over the frozen onboarding channel. */
@@ -141,37 +165,58 @@ function collectChromiumBookmarkNodes(
     if (out.length >= MAX_BROWSER_IMPORT_BOOKMARKS) return
     const node = asRecord(rawNode) as ChromiumBookmarkNode | null
     if (!node) continue
+    // A URL node is collected even when it also carries a children array
+    // (some Chromium forks add metadata folders that way).
+    if (node.type === undefined || node.type === 'url') {
+      const url = normalizeBrowserImportUrl(node.url)
+      if (url && !seen.has(url)) {
+        seen.add(url)
+        out.push({ url, title: cleanTitle(node.name, url) })
+      }
+    }
     if (Array.isArray(node.children)) {
       collectChromiumBookmarkNodes(node.children, out, seen, depth + 1)
-      continue
     }
-    if (node.type !== undefined && node.type !== 'url') continue
-    const url = normalizeBrowserImportUrl(node.url)
-    if (!url || seen.has(url)) continue
-    seen.add(url)
-    out.push({ url, title: cleanTitle(node.name, url) })
+  }
+}
+
+export interface ChromiumBookmarksDocument {
+  status: BrowserBookmarksStatus
+  bookmarks: BrowserImportBookmark[]
+}
+
+/**
+ * Parses Chromium's `Bookmarks` JSON tree (Chrome, Brave, Edge, Arc) and
+ * reports whether the document was usable, empty, or malformed. Only the
+ * url/folder tree is read; nothing else in the profile is touched.
+ */
+export function parseChromiumBookmarksDocument(raw: unknown): ChromiumBookmarksDocument {
+  const bookmarks: BrowserImportBookmark[] = []
+  const root = asRecord(raw)
+  if (!root) return { status: 'unreadable', bookmarks }
+  const roots = asRecord(root.roots)
+  const hasTopChildren = Array.isArray(root.children)
+  if (!roots && !hasTopChildren) return { status: 'unreadable', bookmarks }
+  const seen = new Set<string>()
+  if (roots) {
+    collectChromiumBookmarkNodes(Object.values(roots), bookmarks, seen, 0)
+  }
+  // Some exports wrap the tree at the top level instead of under roots.
+  if (hasTopChildren) {
+    collectChromiumBookmarkNodes(root.children, bookmarks, seen, 0)
+  }
+  return {
+    status: bookmarks.length > 0 ? 'ok' : 'empty',
+    bookmarks
   }
 }
 
 /**
- * Parses Chromium's `Bookmarks` JSON (Chrome, Brave, Edge, Arc). Only the
- * url/folder tree is read; nothing else in the profile is touched.
+ * Parses Chromium's `Bookmarks` JSON (Chrome, Brave, Edge, Arc) into the
+ * importable bookmark list.
  */
 export function parseChromiumBookmarks(raw: unknown): BrowserImportBookmark[] {
-  const bookmarks: BrowserImportBookmark[] = []
-  const root = asRecord(raw)
-  if (!root) return bookmarks
-  const roots = asRecord(root.roots)
-  const seen = new Set<string>()
-  if (roots) {
-    for (const value of Object.values(roots)) {
-      const node = asRecord(value)
-      if (!node || !Array.isArray(node.children)) continue
-      collectChromiumBookmarkNodes(node.children, bookmarks, seen, 0)
-      if (bookmarks.length >= MAX_BROWSER_IMPORT_BOOKMARKS) break
-    }
-  }
-  return bookmarks
+  return parseChromiumBookmarksDocument(raw).bookmarks
 }
 
 /** Validates a search-engine template URL and converts {searchTerms} to %s. */

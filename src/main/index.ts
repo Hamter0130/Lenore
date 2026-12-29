@@ -8,7 +8,8 @@ import {
   net,
   powerMonitor,
   protocol,
-  screen
+  screen,
+  systemPreferences
 } from 'electron'
 import { release } from 'node:os'
 import { join } from 'node:path'
@@ -60,7 +61,9 @@ import { resolveUiSkin } from '../shared/uiSkin'
 import {
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
+  SETUP_EXIT_RESIZE_MS,
   defaultWindowBounds,
+  interpolateSetupExitBounds,
   normalizeWindowBounds,
   resolveWindowBounds,
   setupWindowBounds,
@@ -160,6 +163,9 @@ let mainWindow: BrowserWindow | null = null
 // True while the main window is presenting the compact first-run setup. Its
 // geometry is temporary: it is never persisted as the browser window state.
 let setupWindowActive = false
+// Per-frame timer that eases the window back to the browser bounds while the
+// setup overlay fades out. Cleared when setup is re-entered or the window closes.
+let setupExitTimer: ReturnType<typeof setInterval> | null = null
 let engine: BrowserEngine | null = null
 let vaultAuth: VaultAuthController | null = null
 let vaultManager: VaultManager | null = null
@@ -491,6 +497,7 @@ function bootstrapApp(): void {
       // The auth window is modal to the main window; close it explicitly so no
       // vault-auth WebContents can outlive the shell it belongs to.
       vaultAuth?.close()
+      cancelSetupExitAnimation()
       mainWindow = null
       if (process.platform !== 'darwin' && !quitting) app.quit()
     })
@@ -672,6 +679,13 @@ function browserWindowBounds(): WindowBounds {
   return saved ?? defaultWindowBounds(screen.getPrimaryDisplay().workArea)
 }
 
+function cancelSetupExitAnimation(): void {
+  if (setupExitTimer !== null) {
+    clearInterval(setupExitTimer)
+    setupExitTimer = null
+  }
+}
+
 /**
  * Temporarily turns the main window into the compact, centered first-run
  * setup window (used for a fresh profile and when setup is replayed from
@@ -679,6 +693,7 @@ function browserWindowBounds(): WindowBounds {
  */
 function enterSetupWindow(win: BrowserWindow): void {
   if (win.isDestroyed() || setupWindowActive) return
+  cancelSetupExitAnimation()
   setupWindowActive = true
   const workArea = screen.getDisplayMatching(win.getBounds()).workArea
   const bounds = setupWindowBounds(workArea)
@@ -692,19 +707,88 @@ function enterSetupWindow(win: BrowserWindow): void {
 }
 
 /**
- * After Finish or Skip, restores the normal minimum size and the browser's
- * saved bounds / maximized state. The setup geometry was never persisted.
+ * Ends the compact setup presentation at the browser's saved bounds/maximized
+ * state. The setup geometry was never persisted.
  */
-function leaveSetupWindow(win: BrowserWindow): void {
-  if (win.isDestroyed() || !setupWindowActive) return
+function finishLeaveSetupWindow(
+  win: BrowserWindow,
+  target: WindowBounds,
+  restoreMaximized: boolean
+): void {
+  if (win.isDestroyed()) return
   setupWindowActive = false
-  const restoreMaximized = storeManager.get().windowMaximized === true
-  const target = browserWindowBounds()
   win.setMinimumSize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
   win.setMaximizable(true)
   win.setFullScreenable(true)
   applyWindowBounds(win, target)
   if (restoreMaximized) win.maximize()
+}
+
+/**
+ * Restores the normal minimum size and the browser's saved bounds / maximized
+ * state immediately (used when setup is closed without the wizard exit, e.g.
+ * replaying setup and turning firstRunCompleted back on).
+ */
+function leaveSetupWindow(win: BrowserWindow): void {
+  if (win.isDestroyed() || !setupWindowActive) return
+  cancelSetupExitAnimation()
+  finishLeaveSetupWindow(
+    win,
+    browserWindowBounds(),
+    storeManager.get().windowMaximized === true
+  )
+}
+
+/**
+ * Finish/Skip phase 1: grows the compact window to the browser bounds over
+ * SETUP_EXIT_RESIZE_MS on the same cubic-bezier(0.4, 0, 0.2, 1) curve as the
+ * CSS fade. While this runs the renderer keeps the heavy workspace hidden
+ * behind the Done surface, so each resize only repaints the lightweight setup
+ * overlay instead of re-laying out the whole browser UI. Bounds are eased once
+ * per display frame (~60 fps) with a time-based 8 ms interval, because a 16 ms
+ * interval gets coalesced to ~31 ms on Windows. The browser minimum size and
+ * saved maximize state are restored when the resize ends; phase 2 then fades
+ * the overlay away over the full-size homepage. Under OS reduced motion (and
+ * when already at the target size) bounds are restored immediately.
+ */
+function animateLeaveSetupWindow(win: BrowserWindow): void {
+  if (win.isDestroyed() || !setupWindowActive) return
+  cancelSetupExitAnimation()
+  const restoreMaximized = storeManager.get().windowMaximized === true
+  const target = browserWindowBounds()
+  const from = win.getBounds()
+  const alreadyThere =
+    from.x === target.x &&
+    from.y === target.y &&
+    from.width === target.width &&
+    from.height === target.height
+  const reducedMotion = systemPreferences.getAnimationSettings().prefersReducedMotion
+  if (reducedMotion || alreadyThere) {
+    finishLeaveSetupWindow(win, target, restoreMaximized)
+    return
+  }
+  const startedAt = performance.now()
+  let lastAppliedAt = 0
+  const step = (): void => {
+    if (win.isDestroyed() || !setupWindowActive) {
+      cancelSetupExitAnimation()
+      return
+    }
+    const now = performance.now()
+    const progress = (now - startedAt) / SETUP_EXIT_RESIZE_MS
+    if (progress >= 1) {
+      cancelSetupExitAnimation()
+      finishLeaveSetupWindow(win, target, restoreMaximized)
+      return
+    }
+    // On high-resolution timers this caps the resize at one update per
+    // display frame instead of resizing every 8 ms tick.
+    if (now - lastAppliedAt < 14) return
+    lastAppliedAt = now
+    win.setBounds(interpolateSetupExitBounds(from, target, progress))
+  }
+  step()
+  setupExitTimer = setInterval(step, 8)
 }
 
 function createMainWindow(): BrowserWindow {
@@ -1284,9 +1368,9 @@ function registerIpc(eng: BrowserEngine): void {
   )
   handle('lenore:onboarding-complete', (_e, payload: unknown) => {
     const result = eng.completeOnboarding(payload)
-    // Finish or Skip ends the compact setup presentation: restore the normal
-    // browser minimum size and the saved window bounds / maximized state.
-    if (result && result.ok && mainWindow) leaveSetupWindow(mainWindow)
+    // Finish or Skip ends the compact setup presentation: the window eases
+    // back to the browser bounds while the frosted overlay fades away.
+    if (result && result.ok && mainWindow) animateLeaveSetupWindow(mainWindow)
     return result
   })
 

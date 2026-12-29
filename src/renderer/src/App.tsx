@@ -164,6 +164,7 @@ import { SettingsModal } from './components/SettingsModal'
 import { FirstRunWizard } from './components/FirstRunWizard'
 import { formatShortcutHint } from '../../shared/shortcutRegistry'
 import { shouldShowFirstRun } from '../../shared/onboarding'
+import { SETUP_EXIT_RESIZE_MS } from '../../shared/windowState'
 import { ShieldsPopup } from './components/ShieldsPopup'
 import { Sidebar } from './components/Sidebar'
 import { FuturisticSidebar } from './components/FuturisticSidebar'
@@ -431,9 +432,31 @@ const MainBrowserShell: React.FC = () => {
   // Fresh profiles (firstRunCompleted === false) open the setup wizard once.
   // Replay from Settings resets the flag to false; finishing/skipping stores true.
   const showFirstRun = shouldShowFirstRun(snapshot?.settings)
+  // Keep the wizard mounted after the setting flips to true so it can animate
+  // out over the already-visible workspace. onFinished clears this latch.
+  const [keepSetupMounted, setKeepSetupMounted] = useState(false)
+  useEffect(() => {
+    if (showFirstRun) setKeepSetupMounted(true)
+  }, [showFirstRun])
+  const setupVisible = showFirstRun || keepSetupMounted
+  // Two-phase Finish exit: keep the heavy workspace hidden behind the Done
+  // surface while main eases the window to browser bounds (phase 1), then
+  // reveal it at full size for the fade (phase 2). This avoids re-laying out
+  // and repainting the browser UI on every resize frame.
+  const [setupWorkspaceRevealed, setSetupWorkspaceRevealed] = useState(false)
+  useEffect(() => {
+    if (showFirstRun) {
+      setSetupWorkspaceRevealed(false)
+      return
+    }
+    if (!keepSetupMounted) return
+    const id = window.setTimeout(() => setSetupWorkspaceRevealed(true), SETUP_EXIT_RESIZE_MS)
+    return () => window.clearTimeout(id)
+  }, [showFirstRun, keepSetupMounted])
+  const setupHoldWorkspace = !showFirstRun && keepSetupMounted && !setupWorkspaceRevealed
 
   const anyModalOpen =
-    showFirstRun ||
+    setupVisible ||
     commandBarOpen ||
     themeStudioOpen ||
     boostsOpen ||
@@ -546,8 +569,10 @@ const MainBrowserShell: React.FC = () => {
   const grainTexture = useMemo(() => getGrainTexture(), [])
 
   useEffect(() => {
-    if (!urlFocused && activeTab) {
-      setUrlInput(isHomeUrl(activeTab.url) ? '' : activeTab.url)
+    // Also clear the pill when the active tab goes away (the homepage is then
+    // rendered directly), otherwise the last URL would linger in the bar.
+    if (!urlFocused) {
+      setUrlInput(activeTab && !isHomeUrl(activeTab.url) ? activeTab.url : '')
     }
   }, [activeTab, urlFocused])
 
@@ -970,6 +995,7 @@ const MainBrowserShell: React.FC = () => {
         <div
         data-lenore-shell
         data-first-run={showFirstRun ? 'true' : undefined}
+        data-setup-hold={setupHoldWorkspace ? 'true' : undefined}
         data-mode={isLightBg ? 'light' : 'dark'}
         data-appearance={isLightBg ? 'light' : 'dark'}
         data-oled={isOled ? 'true' : undefined}
@@ -1677,17 +1703,18 @@ const MainBrowserShell: React.FC = () => {
         <PasswordsSheet onClose={() => setPasswordsOpen(false)} onToast={showToast} />
       )}
 
-      {snapshot && showFirstRun && (
+      {snapshot && setupVisible && (
         <FirstRunWizard
           snapshot={snapshot}
-          onFinished={(skipped) =>
+          onFinished={(skipped) => {
+            setKeepSetupMounted(false)
             showToast(
               skipped
                 ? 'Setup skipped - safe defaults applied. You can rerun it from Settings > About.'
                 : 'Setup complete. Welcome to Lenore.',
               'ok'
             )
-          }
+          }}
         />
       )}
 

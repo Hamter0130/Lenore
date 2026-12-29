@@ -1,10 +1,10 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { parseArcSidebar } from '../shared/arcImport.ts'
 import type { OnboardingBrowserId } from '../shared/onboarding.ts'
 import {
   countImportedSettings,
-  parseChromiumBookmarks,
+  parseChromiumBookmarksDocument,
   parseChromiumPreferences,
   parseFirefoxBookmarksBackup,
   parseFirefoxPrefs,
@@ -12,6 +12,7 @@ import {
   parseFirefoxSettings,
   parseMozLz4Json,
   parseProfilesIni,
+  type BrowserBookmarksStatus,
   type BrowserImportProfile,
   type BrowserImportSettings,
   type BrowserImportBookmark
@@ -76,7 +77,9 @@ function readTextFile(path: string, maxBytes: number): string | null {
   try {
     const info = statSync(path)
     if (!info.isFile() || info.size > maxBytes) return null
-    return readFileSync(path, 'utf-8')
+    // Strip a UTF-8 BOM so JSON.parse (and prefs/profiles parsing) works on
+    // files written by editors or Windows tools that prepend one.
+    return readFileSync(path, 'utf-8').replace(/^\uFEFF/, '')
   } catch {
     return null
   }
@@ -92,14 +95,30 @@ function readBytesFile(path: string, maxBytes: number): Uint8Array | null {
   }
 }
 
-function readJsonFile(path: string, maxBytes: number): unknown | null {
-  const text = readTextFile(path, maxBytes)
-  if (text === null) return null
+type JsonReadResult =
+  | { status: 'ok'; value: unknown }
+  | { status: 'missing' | 'unreadable' }
+
+function readJsonFileDetailed(path: string, maxBytes: number): JsonReadResult {
+  let info
   try {
-    return JSON.parse(text)
+    info = statSync(path)
   } catch {
-    return null
+    return { status: 'missing' }
   }
+  if (!info.isFile() || info.size > maxBytes) return { status: 'unreadable' }
+  const text = readTextFile(path, maxBytes)
+  if (text === null) return { status: 'unreadable' }
+  try {
+    return { status: 'ok', value: JSON.parse(text) }
+  } catch {
+    return { status: 'unreadable' }
+  }
+}
+
+function readJsonFile(path: string, maxBytes: number): unknown | null {
+  const result = readJsonFileDetailed(path, maxBytes)
+  return result.status === 'ok' ? result.value : null
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -276,35 +295,81 @@ function inspectChromiumExtensions(profileDir: string): Array<{ id: string; dir:
   return result
 }
 
+interface ChromiumBookmarksRead {
+  file: string | null
+  status: BrowserBookmarksStatus
+  bookmarks: BrowserImportBookmark[]
+}
+
+/**
+ * Reads the Chromium Bookmarks JSON (falling back to Bookmarks.bak when the
+ * primary file is missing or unreadable). Returns a status so the UI can
+ * explain an empty or broken store instead of silently reporting "none".
+ */
+function readChromiumBookmarks(profileDir: string): ChromiumBookmarksRead {
+  const candidates = ['Bookmarks', 'Bookmarks.bak']
+  let firstExisting: string | null = null
+  let sawUnreadable = false
+  for (const name of candidates) {
+    const path = join(profileDir, name)
+    if (!isFile(path)) continue
+    if (!firstExisting) firstExisting = path
+    const read = readJsonFileDetailed(path, 64 * 1024 * 1024)
+    if (read.status === 'unreadable') {
+      sawUnreadable = true
+      continue
+    }
+    if (read.status !== 'ok') continue
+    const parsed = parseChromiumBookmarksDocument(read.value)
+    if (parsed.status === 'unreadable') {
+      sawUnreadable = true
+      continue
+    }
+    return { file: path, status: parsed.status, bookmarks: parsed.bookmarks }
+  }
+  if (sawUnreadable) return { file: firstExisting, status: 'unreadable', bookmarks: [] }
+  return { file: null, status: 'missing', bookmarks: [] }
+}
+
 function buildChromiumProfile(
   entry: { id: string; name: string; dir: string }
 ): DiscoveredBrowserProfile {
-  const bookmarksFile = join(entry.dir, 'Bookmarks')
   const preferencesFile = join(entry.dir, 'Preferences')
-  const bookmarksRaw = readJsonFile(bookmarksFile, 64 * 1024 * 1024)
-  const bookmarks = bookmarksRaw !== null ? parseChromiumBookmarks(bookmarksRaw) : []
-  const prefsRaw = readJsonFile(preferencesFile, 32 * 1024 * 1024)
-  const settings = prefsRaw !== null ? parseChromiumPreferences(prefsRaw) : {}
+  const prefsRead = readJsonFileDetailed(preferencesFile, 32 * 1024 * 1024)
+  const settings =
+    prefsRead.status === 'ok' ? parseChromiumPreferences(prefsRead.value) : {}
   const extensions = inspectChromiumExtensions(entry.dir)
-  return {
-    profile: {
-      id: entry.id,
-      name: entry.name,
-      features: {
-        bookmarks: bookmarks.length,
-        settings: countImportedSettings(settings) > 0,
-        extensions: extensions.length
-      }
+  const bookmarksRead = readChromiumBookmarks(entry.dir)
+  const profile: BrowserImportProfile = {
+    id: entry.id,
+    name: entry.name,
+    features: {
+      bookmarks: bookmarksRead.bookmarks.length,
+      settings: countImportedSettings(settings) > 0,
+      extensions: extensions.length
     },
+    bookmarksStatus: bookmarksRead.status
+  }
+  return {
+    profile,
     profileDir: entry.dir,
-    bookmarksFile: isFile(bookmarksFile) ? bookmarksFile : null,
-    preferencesFile: isFile(preferencesFile) ? preferencesFile : null,
+    bookmarksFile: bookmarksRead.file,
+    preferencesFile: prefsRead.status === 'ok' ? preferencesFile : null,
     firefoxBackupFile: null,
     firefoxPrefsFile: null,
     firefoxSearchFile: null,
     arcSidebarPath: null,
     extensionDirs: extensions
   }
+}
+
+/** A leftover Default/Profile folder with no valid store is not a profile. */
+function hasValidChromiumStore(entry: DiscoveredBrowserProfile): boolean {
+  return (
+    entry.profile.bookmarksStatus !== 'missing' ||
+    entry.preferencesFile !== null ||
+    entry.extensionDirs.length > 0
+  )
 }
 
 function discoverChromiumFamily(
@@ -322,7 +387,8 @@ function discoverChromiumFamily(
     if (seenDirs.has(userDataKey) || !isDir(userDataDir)) continue
     seenDirs.add(userDataKey)
     for (const entry of discoverChromiumProfileDirs(userDataDir)) {
-      profiles.push(buildChromiumProfile(entry))
+      const built = buildChromiumProfile(entry)
+      if (hasValidChromiumStore(built)) profiles.push(built)
     }
   }
   return profiles
@@ -347,10 +413,10 @@ function discoverFirefoxFamily(
         : resolve(entry.path)
       const profileKey = dirKey(profileDir)
       if (seenDirs.has(profileKey) || !isDir(profileDir)) continue
-      seenDirs.add(profileKey)
 
       // Bookmark backups only (never places.sqlite, which also holds history).
       let firefoxBackupFile: string | null = null
+      let firefoxBookmarksStatus: BrowserBookmarksStatus = 'missing'
       let bookmarks: BrowserImportBookmark[] = []
       const backupDir = join(profileDir, 'bookmarkbackups')
       let bestName = ''
@@ -378,9 +444,15 @@ function discoverFirefoxFamily(
       if (firefoxBackupFile) {
         try {
           const bytes = readBytesFile(firefoxBackupFile, 32 * 1024 * 1024)
-          if (bytes) bookmarks = parseFirefoxBookmarksBackup(parseMozLz4Json(bytes))
+          if (bytes) {
+            bookmarks = parseFirefoxBookmarksBackup(parseMozLz4Json(bytes))
+            firefoxBookmarksStatus = bookmarks.length > 0 ? 'ok' : 'empty'
+          } else {
+            firefoxBookmarksStatus = 'unreadable'
+          }
         } catch {
           bookmarks = []
+          firefoxBookmarksStatus = 'unreadable'
         }
       }
 
@@ -394,6 +466,15 @@ function discoverFirefoxFamily(
       } catch {
         searchJson = undefined
       }
+
+      // A profiles.ini entry can outlive its data: only count a Firefox/Zen
+      // profile when at least one allow-listed store actually exists and is
+      // usable. An empty leftover folder (or blank profile) is not detected.
+      const hasPrefs = prefsText !== null && prefsText.trim().length > 0
+      const hasSearch = isFile(searchPath)
+      if (!hasPrefs && !firefoxBackupFile && !hasSearch) continue
+      seenDirs.add(profileKey)
+
       let settings: BrowserImportSettings = {}
       if (prefsText !== null) {
         try {
@@ -408,18 +489,19 @@ function discoverFirefoxFamily(
           name: entry.name || entry.section,
           features: {
             bookmarks: bookmarks.length,
-            settings: prefsText !== null && countImportedSettings(settings) > 0,
+            settings: hasPrefs && countImportedSettings(settings) > 0,
             // Firefox/Zen extensions are packed .xpi archives, not unpacked
             // folders Lenore can load; they are not offered.
             extensions: 0
-          }
+          },
+          bookmarksStatus: firefoxBookmarksStatus
         },
         profileDir,
         bookmarksFile: null,
         preferencesFile: null,
         firefoxBackupFile,
-        firefoxPrefsFile: prefsText !== null ? prefsPath : null,
-        firefoxSearchFile: isFile(searchPath) ? searchPath : null,
+        firefoxPrefsFile: hasPrefs ? prefsPath : null,
+        firefoxSearchFile: hasSearch ? searchPath : null,
         arcSidebarPath: null,
         extensionDirs: []
       })
@@ -444,20 +526,26 @@ function discoverArcProfiles(
     const sidebarPath = join(arcRoot, 'StorableSidebar.json')
     let arcSpaces = 0
     let hasSidebar = false
-    if (isFile(sidebarPath)) {
-      hasSidebar = true
+    const sidebarText = isFile(sidebarPath) ? readTextFile(sidebarPath, 64 * 1024 * 1024) : null
+    if (sidebarText !== null) {
       try {
-        const info = statSync(sidebarPath)
-        if (info.size <= 64 * 1024 * 1024) {
-          const parsed = JSON.parse(readFileSync(sidebarPath, 'utf-8'))
-          arcSpaces = parseArcSidebar(parsed).stats.spaces
+        const parsed: unknown = JSON.parse(sidebarText)
+        if (parsed && typeof parsed === 'object') {
+          const plan = parseArcSidebar(parsed)
+          if (plan.spaces.length > 0 || Object.keys(parsed as Record<string, unknown>).length > 0) {
+            hasSidebar = true
+            arcSpaces = plan.stats.spaces
+          }
         }
       } catch {
+        hasSidebar = false
         arcSpaces = 0
       }
     }
     const userDataDir = isDir(join(arcRoot, 'User Data')) ? join(arcRoot, 'User Data') : arcRoot
     const chromiumEntries = discoverChromiumProfileDirs(userDataDir)
+      .map(buildChromiumProfile)
+      .filter(hasValidChromiumStore)
     if (chromiumEntries.length === 0) {
       if (!hasSidebar) continue
       profiles.push({
@@ -478,8 +566,7 @@ function discoverArcProfiles(
       })
       continue
     }
-    chromiumEntries.forEach((entry, index) => {
-      const base = buildChromiumProfile(entry)
+    chromiumEntries.forEach((base, index) => {
       if (index === 0 && hasSidebar) {
         base.profile.arcSpaces = arcSpaces
         base.arcSidebarPath = sidebarPath
@@ -544,7 +631,7 @@ export function bookmarksFromProfile(entry: DiscoveredBrowserProfile): BrowserIm
   try {
     if (entry.bookmarksFile) {
       const raw = readJsonFile(entry.bookmarksFile, 64 * 1024 * 1024)
-      return raw !== null ? parseChromiumBookmarks(raw) : []
+      return raw !== null ? parseChromiumBookmarksDocument(raw).bookmarks : []
     }
     if (entry.firefoxBackupFile) {
       const bytes = readBytesFile(entry.firefoxBackupFile, 32 * 1024 * 1024)
