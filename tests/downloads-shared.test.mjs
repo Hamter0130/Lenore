@@ -15,6 +15,58 @@ import { DownloadSpeedMeter } from '../src/main/downloadSpeed.ts'
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (rel) => readFileSync(join(root, rel), 'utf8')
 
+test('LENORE_DEBUG_DOWNLOADS gates accelerator diagnostics separately from LENORE_DEBUG', async () => {
+  const { isDownloadDebugEnabled } = await import('../src/shared/debug.ts')
+  const prevDownloads = process.env.LENORE_DEBUG_DOWNLOADS
+  const prevDebug = process.env.LENORE_DEBUG
+  try {
+    delete process.env.LENORE_DEBUG_DOWNLOADS
+    process.env.LENORE_DEBUG = '1'
+    assert.equal(isDownloadDebugEnabled(), false, 'LENORE_DEBUG does not enable download diagnostics')
+    for (const value of ['1', 'true', 'yes', 'on', ' TRUE ']) {
+      process.env.LENORE_DEBUG_DOWNLOADS = value
+      assert.equal(isDownloadDebugEnabled(), true, value)
+    }
+    process.env.LENORE_DEBUG_DOWNLOADS = '0'
+    assert.equal(isDownloadDebugEnabled(), false)
+    delete process.env.LENORE_DEBUG_DOWNLOADS
+    process.env.LENORE_DEBUG = '0'
+    assert.equal(isDownloadDebugEnabled(), false)
+  } finally {
+    if (prevDownloads === undefined) delete process.env.LENORE_DEBUG_DOWNLOADS
+    else process.env.LENORE_DEBUG_DOWNLOADS = prevDownloads
+    if (prevDebug === undefined) delete process.env.LENORE_DEBUG
+    else process.env.LENORE_DEBUG = prevDebug
+  }
+})
+
+test('download accelerator diagnostics cover accept/skip reason, probes, segments and throughput', () => {
+  const engine = read('src/main/browserEngine.ts')
+  const downloader = read('src/main/downloader.ts')
+  const debug = read('src/shared/debug.ts')
+  const probeStart = downloader.indexOf('export async function probeDownload(')
+  const probeEnd = downloader.indexOf('// Segmented task', probeStart)
+  assert.ok(probeStart > 0 && probeEnd > probeStart, 'probeDownload section exists')
+  const probe = downloader.slice(probeStart, probeEnd)
+  // Probe is a ranged GET (never HEAD) and records the raw Accept-Ranges header.
+  assert.match(probe, /requestFollowing\(url, \{/)
+  assert.doesNotMatch(probe, /'HEAD'|method:\s*'HEAD'/)
+  assert.match(probe, /probeHeaders\['Range'\] = 'bytes=0-0'/)
+  assert.match(probe, /probeHeaders\['Accept-Encoding'\] = 'identity'/)
+  assert.match(probe, /acceptRangesHeader/)
+  // Skip decisions log an exact reason before falling back to the DownloadItem path.
+  assert.match(engine, /reissued-after-handoff/)
+  assert.match(engine, /const reason = !probe\.supported\s*\?\s*probe\.reason/)
+  assert.match(engine, /logAcceleratorDiagnostic\(\s*'accepted',\s*'will-download'/)
+  assert.match(engine, /logAcceleratorDiagnostic\('skipped', 'will-download', skipReason/)
+  // Segmented task logs start, periodic active-segment progress and final throughput.
+  assert.match(downloader, /\[DownloadDiag\] segmented start host=/)
+  assert.match(downloader, /\[DownloadDiag\] segmented progress host=.*activeSegments=/)
+  assert.match(downloader, /\[DownloadDiag\] segmented completed host=.*throughput=/)
+  assert.match(debug, /LENORE_DEBUG_DOWNLOADS/)
+  assert.match(debug, /export function downloadDebugLog/)
+})
+
 test('DownloadSpeedMeter derives live KB/s and MB/s from DownloadItem progress samples', () => {
   const meter = new DownloadSpeedMeter({ smoothing: 0.5 })
   meter.reset(0, 0)

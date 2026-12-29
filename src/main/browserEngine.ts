@@ -182,7 +182,7 @@ import {
   legacyWorkspacePartitions,
   workspaceSessionPartition
 } from '../shared/workspaceSession'
-import { debugLog } from '../shared/debug'
+import { debugLog, downloadDebugLog } from '../shared/debug'
 import { capDownloadsKeepingHandedOff } from '../shared/downloads'
 import {
   authorizeExtensionOp,
@@ -423,6 +423,43 @@ function uniqueDownloadPath(
 /** Normalises a save path for case-insensitive reservation checks on Windows. */
 function downloadPathKey(path: string): string {
   return process.platform === 'win32' ? path.toLowerCase() : path
+}
+
+function downloadDiagHost(url: string): string {
+  try {
+    return new URL(url).host
+  } catch {
+    return '(invalid-url)'
+  }
+}
+
+/**
+ * One-line accelerator decision diagnostic for LENORE_DEBUG_DOWNLOADS=1.
+ * Logs hosts (never full URLs or cookies), probe status, Accept-Ranges header
+ * and the exact accept/skip reason.
+ */
+function logAcceleratorDiagnostic(
+  action: 'accepted' | 'skipped',
+  context: string,
+  reason: string,
+  requestedUrl: string,
+  probe: DownloadProbe | null,
+  extraFields: string[] = [],
+  finalUrlOverride?: string
+): void {
+  const finalHost = downloadDiagHost(finalUrlOverride || probe?.finalUrl || requestedUrl)
+  const parts = [
+    `[DownloadDiag] accelerator ${action}`,
+    `context=${context}`,
+    `reason=${reason}`,
+    `host=${finalHost}`,
+    `requestedHost=${downloadDiagHost(requestedUrl)}`,
+    `status=${probe ? probe.status : 'n/a'}`,
+    `206=${probe ? (probe.status === 206 ? 'yes' : 'no') : 'n/a'}`,
+    `acceptRanges=${probe ? probe.acceptRangesHeader ?? '(none)' : 'n/a'}`
+  ]
+  if (extraFields.length > 0) parts.push(...extraFields)
+  downloadDebugLog(parts.join(' '))
 }
 
 /**
@@ -1944,6 +1981,16 @@ export class BrowserEngine {
       !/^https?:/i.test(url) ||
       reissuedDownload
     if (skipEngine) {
+      const skipReason = [
+        forceDialog ? 'force-dialog' : '',
+        target.dialog ? 'save-as-dialog' : '',
+        !target.path ? 'no-target-path' : '',
+        !/^https?:/i.test(url) ? 'non-http-url' : '',
+        reissuedDownload ? 'reissued-after-handoff' : ''
+      ]
+        .filter(Boolean)
+        .join('+')
+      logAcceleratorDiagnostic('skipped', 'will-download', skipReason, url, null)
       runDownloadItem()
       return
     }
@@ -2008,6 +2055,14 @@ export class BrowserEngine {
           console.warn('[Downloads] Could not cancel download for handoff:', err)
         }
         if (cancelledForHandoff) {
+          logAcceleratorDiagnostic(
+            'skipped',
+            'will-download',
+            'extension-handoff-window',
+            url,
+            null,
+            [`extensions=${targets.length}`]
+          )
           let pendingClaimId: string | null = null
           const cancelPending = (): void => {
             if (!pendingClaimId) return
@@ -2027,6 +2082,13 @@ export class BrowserEngine {
             } catch {
               // filename hint is best-effort
             }
+            logAcceleratorDiagnostic(
+              'skipped',
+              'will-download',
+              'extension-handoff-unclaimed-reissued',
+              url,
+              null
+            )
             if (!this.reissueViaDownloadItem(ses, url)) {
               try {
                 this.clearExtDownloadFilenameHint(ses, url)
@@ -2045,6 +2107,15 @@ export class BrowserEngine {
                 // handed-off placeholder; the browser item was already
                 // cancelled, so nothing else can save or duplicate it.
                 pendingClaimId = null
+                logAcceleratorDiagnostic(
+                  'skipped',
+                  'will-download',
+                  'extension-handoff-claimed',
+                  claimed.url || url,
+                  null,
+                  [`claimedBy=${claimed.claimedBy || 'external'}`],
+                  url
+                )
                 this.recordHandedOffDownload({
                   filename: claimed.filename || handoffFilename,
                   url: claimed.url,
@@ -2207,7 +2278,17 @@ export class BrowserEngine {
     debugLog(
       `[Downloads] accelerator probe ${url.slice(0, 140)} -> supported=${probe.supported} (${probe.reason}) total=${probe.totalBytes} ranges=${probe.acceptsRanges}`
     )
-    if (!probe.supported || !probe.finalUrl || probe.totalBytes <= 0) return false
+    if (!probe.supported || !probe.finalUrl || probe.totalBytes <= 0) {
+      const reason = !probe.supported
+        ? probe.reason
+        : !probe.finalUrl
+          ? 'missing-final-url'
+          : 'missing-total-bytes'
+      logAcceleratorDiagnostic('skipped', 'will-download', reason, url, probe, [
+        `concurrency=${concurrency}`
+      ])
+      return false
+    }
     // The DownloadItem may have finished (or been cancelled) while the probe
     // was running. A finished item means the file is already in the scratch
     // folder: leave it to the normal path so runDownloadItem moves it into the
@@ -2215,11 +2296,23 @@ export class BrowserEngine {
     // writes to `finalPath`, so Chromium's cancel clean-up cannot touch the
     // accelerator's file.)
     let progressing = true
+    let itemState = 'unknown'
     try {
-      const state = item.getState()
-      if (state === 'cancelled') return true
-      progressing = state === 'progressing'
+      itemState = String(item.getState())
+      if (itemState === 'cancelled') {
+        logAcceleratorDiagnostic(
+          'skipped',
+          'will-download',
+          'item-cancelled-during-probe',
+          url,
+          probe,
+          [`concurrency=${concurrency}`]
+        )
+        return true
+      }
+      progressing = itemState === 'progressing'
     } catch {
+      itemState = 'destroyed'
       // item already gone: fall through and let cancel() handle it
     }
     if (progressing) {
@@ -2238,14 +2331,41 @@ export class BrowserEngine {
           stateNow = 'destroyed'
         }
         // Completed/interrupted in the meantime: let the normal path settle it.
-        if (stateNow !== 'cancelled') return false
+        if (stateNow !== 'cancelled') {
+          logAcceleratorDiagnostic(
+            'skipped',
+            'will-download',
+            `item-cancel-failed (state=${stateNow})`,
+            url,
+            probe,
+            [`concurrency=${concurrency}`]
+          )
+          return false
+        }
       }
     } else {
+      logAcceleratorDiagnostic(
+        'skipped',
+        'will-download',
+        `item-not-progressing (state=${itemState})`,
+        url,
+        probe,
+        [`concurrency=${concurrency}`]
+      )
       return false
     }
     // Chromium deletes its scratch file on cancel; drop the scratch folder too.
     if (staging) this.scheduleStagingCleanup(staging.dir)
     if (reservedKey) this.reservedDownloadPaths.delete(reservedKey)
+    const plannedSegments = SegmentedDownloadTask.plan(probe.totalBytes, concurrency)
+    logAcceleratorDiagnostic(
+      'accepted',
+      'will-download',
+      probe.reason || 'range-supported',
+      url,
+      probe,
+      [`total=${probe.totalBytes}`, `concurrency=${concurrency}`, `segments=${plannedSegments}`]
+    )
     this.beginSegmentedDownload({
       id: randomUUID(),
       url,
@@ -2432,6 +2552,9 @@ export class BrowserEngine {
     map.set(url, Date.now())
     try {
       ses.downloadURL(url)
+      downloadDebugLog(
+        `[DownloadDiag] reissued via DownloadItem host=${downloadDiagHost(url)} (next will-download skips accelerator and handoff)`
+      )
       return true
     } catch (err) {
       map.delete(url)
@@ -2645,6 +2768,16 @@ export class BrowserEngine {
     const snapshot = this.downloadRequestSnapshots.get(id)
     if (entry.engine === 'segmented') {
       if (snapshot) {
+        const segments = SegmentedDownloadTask.plan(snapshot.totalBytes, concurrency)
+        logAcceleratorDiagnostic(
+          'accepted',
+          'retry-snapshot',
+          'resume-part-folder',
+          entry.url,
+          null,
+          [`total=${snapshot.totalBytes}`, `concurrency=${concurrency}`, `segments=${segments}`],
+          snapshot.url
+        )
         this.beginSegmentedDownload({
           id: entry.id,
           url: entry.url,
@@ -2666,6 +2799,15 @@ export class BrowserEngine {
       const probe = await probeDownload(entry.url, ctx.headers, { timeoutMs: 15_000 })
       if (probe.supported && probe.finalUrl && probe.totalBytes > 0) {
         this.reservedDownloadPaths.add(downloadPathKey(entry.path))
+        const segments = SegmentedDownloadTask.plan(probe.totalBytes, concurrency)
+        logAcceleratorDiagnostic(
+          'accepted',
+          'retry-reprobe',
+          probe.reason || 'range-supported',
+          entry.url,
+          probe,
+          [`total=${probe.totalBytes}`, `concurrency=${concurrency}`, `segments=${segments}`]
+        )
         this.beginSegmentedDownload({
           id: entry.id,
           url: entry.url,
@@ -2683,6 +2825,14 @@ export class BrowserEngine {
         return
       }
       // The server no longer offers ranges: restart as a browser download.
+      const fallbackReason = !probe.supported
+        ? probe.reason
+        : !probe.finalUrl
+          ? 'missing-final-url'
+          : 'missing-total-bytes'
+      logAcceleratorDiagnostic('skipped', 'retry-reprobe', fallbackReason, entry.url, probe, [
+        `concurrency=${concurrency}`
+      ])
       debugLog(
         `[Downloads] Retry for ${entry.filename}: accelerator unsupported (${probe.reason}); restarting as a browser download`
       )
@@ -3025,6 +3175,7 @@ export class BrowserEngine {
     ses: Session,
     headers: Record<string, string>
   ): Promise<'segmented' | 'browser'> {
+    const concurrency = this.clampDownloadConcurrency(storeManager.get().settings.downloadConcurrency)
     const probe: DownloadProbe = await probeDownload(url, headers, { timeoutMs: 15_000 })
     if (probe.supported && probe.finalUrl && probe.totalBytes > 0) {
       const dirRes = this.prepareDownloadDir()
@@ -3037,6 +3188,15 @@ export class BrowserEngine {
         this.reservedDownloadPaths.has(downloadPathKey(p))
       )
       this.reservedDownloadPaths.add(downloadPathKey(finalPath))
+      const segments = SegmentedDownloadTask.plan(probe.totalBytes, concurrency)
+      logAcceleratorDiagnostic(
+        'accepted',
+        'media-direct',
+        probe.reason || 'range-supported',
+        url,
+        probe,
+        [`total=${probe.totalBytes}`, `concurrency=${concurrency}`, `segments=${segments}`]
+      )
       this.beginSegmentedDownload({
         id: randomUUID(),
         url,
@@ -3049,10 +3209,18 @@ export class BrowserEngine {
         etag: probe.etag,
         lastModified: probe.lastModified,
         spaceId,
-        concurrency: this.clampDownloadConcurrency(storeManager.get().settings.downloadConcurrency)
+        concurrency
       })
       return 'segmented'
     }
+    const fallbackReason = !probe.supported
+      ? probe.reason
+      : !probe.finalUrl
+        ? 'missing-final-url'
+        : 'missing-total-bytes'
+    logAcceleratorDiagnostic('skipped', 'media-direct', fallbackReason, url, probe, [
+      `concurrency=${concurrency}`
+    ])
     debugLog(
       `[Downloads] Direct URL falling back to the browser download path (${probe.reason})`
     )
