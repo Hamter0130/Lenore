@@ -7651,6 +7651,9 @@ select.lenore-field option {
 .space-editor-panel {
   position: fixed;
   z-index: 120;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px;
   border-radius: 16px;
   color: var(--ft-ink, #ffffff);
@@ -7859,7 +7862,7 @@ select.lenore-field option {
 
 .space-editor-grid {
   display: grid;
-  grid-template-columns: repeat(9, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(24px, 1fr));
   gap: 4px;
 }
 

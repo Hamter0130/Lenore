@@ -63,6 +63,18 @@ export interface SpaceEditorAnchor {
   height: number
 }
 
+/**
+ * Visible shell region the floating editor must stay inside. In docked mode
+ * the native page view covers every pixel to the right of the sidebar, so a
+ * document-level portal that spills past the sidebar is painted underneath it.
+ */
+export interface SpaceEditorBounds {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+
 export function anchorFromRect(rect: DOMRect | DOMRectReadOnly): SpaceEditorAnchor {
   return {
     left: rect.left,
@@ -296,6 +308,12 @@ interface SpaceEditPopoverProps {
   space: Space
   isCurrent: boolean
   anchor: SpaceEditorAnchor
+  /**
+   * Optional visible shell container (the expanded sidebar). When supplied,
+   * the card is sized and clamped to this rectangle instead of the whole
+   * window so native page views can never cover part of the editor.
+   */
+  bounds?: SpaceEditorBounds
   /** Raw accent colour of the active profile, e.g. `#8b5cf6`. */
   accent?: string
   onSwitch: () => void
@@ -313,32 +331,78 @@ export const SpaceEditPopover: React.FC<SpaceEditPopoverProps> = ({
   space,
   isCurrent,
   anchor,
+  bounds,
   accent,
   onSwitch,
   onClose
 }) => {
   const cardRef = useRef<HTMLDivElement>(null)
-  const [pos, setPos] = useState<{ left: number; top: number; width: number } | null>(null)
+  const [pos, setPos] = useState<{
+    left: number
+    top: number
+    width: number
+    maxHeight: number
+  } | null>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
 
   useLayoutEffect(() => {
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    const width = Math.min(CARD_WIDTH, vw - 16)
-    const height = cardRef.current?.offsetHeight ?? 360
-    let left: number
-    if (anchor.right <= 108) left = anchor.right + 10
-    else if (anchor.left >= vw - 108) left = anchor.left - width - 10
-    else left = anchor.left + anchor.width / 2 - width / 2
-    left = Math.max(8, Math.min(left, vw - width - 8))
-    let top = anchor.bottom + 8
-    if (top + height > vh - 8) {
-      const above = anchor.top - height - 8
-      top = above >= 8 ? above : Math.max(8, vh - height - 8)
+    const margin = 8
+    const reposition = (): void => {
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      // Stay inside the sidebar (minus a small inset) when the caller provides
+      // one; otherwise use the whole viewport as before.
+      const minLeft = bounds ? Math.max(margin, bounds.left + margin) : margin
+      const maxRight = bounds ? Math.min(vw - margin, bounds.right - margin) : vw - margin
+      const minTop = bounds ? Math.max(margin, bounds.top + margin) : margin
+      const maxBottom = bounds ? Math.min(vh - margin, bounds.bottom - margin) : vh - margin
+      const width = Math.max(1, Math.min(CARD_WIDTH, maxRight - minLeft))
+      const maxHeight = Math.max(1, maxBottom - minTop)
+      // Scrolling is capped by maxHeight, so offsetHeight is the visible card
+      // height even when the content is taller than the viewport.
+      const height = cardRef.current?.offsetHeight ?? 360
+      let left: number
+      if (anchor.right <= 108) left = anchor.right + 10
+      else if (anchor.left >= vw - 108) left = anchor.left - width - 10
+      else left = anchor.left + anchor.width / 2 - width / 2
+      left = Math.max(minLeft, Math.min(left, maxRight - width))
+      let top = anchor.bottom + 8
+      if (top + height > maxBottom) {
+        const above = anchor.top - height - margin
+        top = above >= minTop ? above : Math.max(minTop, maxBottom - height)
+      }
+      setPos((prev) =>
+        prev &&
+        prev.left === left &&
+        prev.top === top &&
+        prev.width === width &&
+        prev.maxHeight === maxHeight
+          ? prev
+          : { left, top, width, maxHeight }
+      )
     }
-    setPos({ left, top, width })
-  }, [anchor.left, anchor.top, anchor.right, anchor.bottom, anchor.width, anchor.height, space.id])
+    reposition()
+    // A narrower card reflows the emoji grid onto more rows, which changes the
+    // height used to decide whether the card fits below or above its anchor.
+    const el = cardRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(reposition)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [
+    anchor.left,
+    anchor.top,
+    anchor.right,
+    anchor.bottom,
+    anchor.width,
+    anchor.height,
+    bounds?.left,
+    bounds?.top,
+    bounds?.right,
+    bounds?.bottom,
+    space.id
+  ])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -402,6 +466,7 @@ export const SpaceEditPopover: React.FC<SpaceEditPopoverProps> = ({
         left: pos?.left ?? 0,
         top: pos?.top ?? 0,
         width: pos?.width ?? CARD_WIDTH,
+        maxHeight: pos?.maxHeight,
         visibility: pos ? 'visible' : 'hidden'
       }}
     >

@@ -36,7 +36,12 @@ import type {
   Space,
   TabFolder
 } from '../../../shared/types'
-import { SpaceEditPopover, anchorFromRect, type SpaceEditorAnchor } from './SpaceEditPopover'
+import {
+  SpaceEditPopover,
+  anchorFromRect,
+  type SpaceEditorAnchor,
+  type SpaceEditorBounds
+} from './SpaceEditPopover'
 import { HOME_URL, isHomeUrl } from '../../../shared/internalPages'
 import { formatMemoryMb, normalizeMemoryBadgeThreshold } from '../../../shared/memoryFormat'
 import {
@@ -128,6 +133,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [spaceEditor, setSpaceEditor] = useState<{
     spaceId: string
     anchor: SpaceEditorAnchor
+    bounds?: SpaceEditorBounds
   } | null>(null)
   // Folder (tab group) context menu: the same menu the horizontal bars use is
   // painted by main in its own overlay view above the page views (rename /
@@ -203,7 +209,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
     e.preventDefault()
     e.stopPropagation()
     const anchor = anchorFromRect(e.currentTarget.getBoundingClientRect())
-    setSpaceEditor((cur) => (cur?.spaceId === spaceId ? null : { spaceId, anchor }))
+    // The expanded sidebar is the only area the shell paints outside the
+    // native page view in docked mode, so keep the portaled editor inside it.
+    // The collapsed rail has no room; it keeps the viewport fallback.
+    const sidebarRect = collapsed
+      ? null
+      : e.currentTarget.closest('aside')?.getBoundingClientRect() ?? null
+    const bounds: SpaceEditorBounds | undefined = sidebarRect
+      ? {
+          left: sidebarRect.left,
+          top: sidebarRect.top,
+          right: sidebarRect.right,
+          bottom: sidebarRect.bottom
+        }
+      : undefined
+    setSpaceEditor((cur) => (cur?.spaceId === spaceId ? null : { spaceId, anchor, bounds }))
   }
   const switchToSpace = (spaceId: string): void => {
     setSpaceEditor(null)
@@ -220,6 +240,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         space={editedSpace}
         isCurrent={editedSpace.id === activeSpace.id}
         anchor={spaceEditor.anchor}
+        bounds={spaceEditor.bounds}
         accent={activeSpace.theme.accent}
         onSwitch={() => void window.lenore.switchSpace(editedSpace.id)}
         onClose={() => setSpaceEditor(null)}

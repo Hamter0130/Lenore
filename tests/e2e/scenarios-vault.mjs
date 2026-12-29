@@ -1630,6 +1630,96 @@ async function csvImport(ctx) {
     )
     assert.ok(wideLayout.rects[0].width >= 100, 'wide Space name has room')
 
+    // Profile editor bounds: the "Edit profile" dialog is portaled to the
+    // document, but native page views cover everything right of the docked
+    // sidebar. It must stay inside the sidebar (and the window) at both the
+    // 200px minimum and a wide width, with every icon tile and Save/Cancel
+    // visible.
+    const measureEditor = async (width) => {
+      await s.shell.eval(`window.lenore.updateSettings({ sidebarWidth: ${width} })`)
+      await waitFor(
+        async () =>
+          await s.shell.eval(
+            `(() => {
+              const a = document.querySelector('aside');
+              return Boolean(a && Math.abs(a.getBoundingClientRect().width - ${width}) < 1.5);
+            })()`
+          ),
+        { label: 'sidebar width before editor ' + width, timeout: 6000, interval: 100 }
+      )
+      await s.shell.eval(`(() => {
+        const trigger = document.querySelector('aside [data-space-editor-trigger]');
+        trigger.dispatchEvent(new MouseEvent('contextmenu', {
+          bubbles: true, cancelable: true, clientX: 40, clientY: 40, button: 2
+        }));
+      })()`)
+      await waitFor(
+        async () =>
+          await s.shell.eval(`Boolean(document.querySelector('[data-space-editor-open="true"]'))`),
+        { label: 'profile editor open ' + width, timeout: 6000, interval: 80 }
+      )
+      // Let the layout effect settle after the card's width is applied.
+      await s.shell.eval(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      const data = JSON.parse(
+        await s.shell.eval(
+          `(() => {
+            const aside = document.querySelector('aside');
+            const ar = aside.getBoundingClientRect();
+            const panel = document.querySelector('[data-space-editor-open="true"]');
+            const pr = panel.getBoundingClientRect();
+            const rectOf = (el) => {
+              const r = el.getBoundingClientRect();
+              return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+            };
+            const tiles = [...panel.querySelectorAll('[data-space-editor-emoji]')];
+            const rows = new Set(tiles.map((t) => Math.round(t.getBoundingClientRect().top))).size;
+            return JSON.stringify({
+              vw: window.innerWidth,
+              vh: window.innerHeight,
+              aside: { left: ar.left, right: ar.right, top: ar.top, bottom: ar.bottom },
+              panel: {
+                left: pr.left, right: pr.right, top: pr.top, bottom: pr.bottom,
+                scrollHeight: panel.scrollHeight, clientHeight: panel.clientHeight
+              },
+              save: rectOf(panel.querySelector('[data-space-editor-save]')),
+              cancel: rectOf(panel.querySelector('[data-space-editor-cancel]')),
+              rows,
+              tiles: tiles.length
+            });
+          })()`
+        )
+      )
+      await s.shell.eval(
+        `document.querySelector('[data-space-editor-open="true"] [data-space-editor-cancel]').click()`
+      )
+      await waitFor(
+        async () =>
+          await s.shell.eval(`!document.querySelector('[data-space-editor-open="true"]')`),
+        { label: 'profile editor closed ' + width, timeout: 4000, interval: 80 }
+      )
+      return data
+    }
+    for (const width of [200, 360]) {
+      const ed = await measureEditor(width)
+      assert.equal(ed.tiles, 18, width + 'px editor keeps all icon choices')
+      assert.ok(ed.rows >= 2, width + 'px editor icon grid wraps into rows')
+      assert.ok(ed.panel.left >= ed.aside.left - 0.6, width + 'px editor inside sidebar left')
+      assert.ok(ed.panel.right <= ed.aside.right + 0.6, width + 'px editor inside sidebar right')
+      assert.ok(ed.panel.right <= ed.vw - 7.4, width + 'px editor inside window right')
+      assert.ok(ed.panel.top >= 7.4, width + 'px editor inside window top')
+      assert.ok(ed.panel.bottom <= ed.vh - 7.4, width + 'px editor inside window bottom')
+      for (const [name, r] of [['Save', ed.save], ['Cancel', ed.cancel]]) {
+        assert.ok(
+          r.left >= ed.panel.left - 0.6 && r.right <= ed.panel.right + 0.6,
+          width + 'px ' + name + ' inside editor horizontally'
+        )
+        assert.ok(
+          r.top >= ed.panel.top - 0.6 && r.bottom <= ed.panel.bottom + 0.6,
+          width + 'px ' + name + ' visible inside editor'
+        )
+      }
+    }
+
     H.assertNoNeedles(
       await s.shell.eval('document.documentElement.outerHTML'),
       needles,
