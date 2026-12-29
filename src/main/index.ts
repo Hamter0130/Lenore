@@ -9,6 +9,7 @@ import {
   powerMonitor,
   protocol,
   screen,
+  shell,
   systemPreferences
 } from 'electron'
 import { release } from 'node:os'
@@ -77,6 +78,12 @@ import {
   overlayScrollbarRelaunchArgs
 } from '../shared/chromiumFlags'
 import { findForbiddenDebugLaunch } from './launchGuard'
+import { createUpdateService, type UpdateService } from './updater'
+import {
+  idleUpdateStatus,
+  parseUpdateCheckRequest,
+  parseUpdateOpenReleaseRequest
+} from '../shared/updates'
 
 // Packaged production builds must reject debug launch switches before
 // anything else happens: no relaunch, no single-instance lock, no window,
@@ -167,6 +174,7 @@ let setupWindowActive = false
 // setup overlay fades out. Cleared when setup is re-entered or the window closes.
 let setupExitTimer: ReturnType<typeof setInterval> | null = null
 let engine: BrowserEngine | null = null
+let updateService: UpdateService | null = null
 let vaultAuth: VaultAuthController | null = null
 let vaultManager: VaultManager | null = null
 let vaultOverlay: VaultOverlayWindow | null = null
@@ -478,6 +486,20 @@ function bootstrapApp(): void {
     mainWindow.on('enter-full-screen', layoutChanged)
     mainWindow.on('leave-full-screen', layoutChanged)
     mainWindow.on('show', layoutChanged)
+    // Prompt 6: notify-only update checks (GitHub Releases). Shell-only IPC,
+    // disabled cleanly in dev and portable builds, never downloads/installs.
+    updateService = createUpdateService({
+      currentVersion: app.getVersion(),
+      isPackaged: app.isPackaged,
+      platform: process.platform,
+      env: process.env,
+      isAutoCheckEnabled: () => storeManager.get().settings.updateChecksEnabled !== false,
+      onStatus: (status) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('lenore:update-status-changed', status)
+        }
+      }
+    })
     registerIpc(engine)
     // Closing the main window ends the browser: quit explicitly rather than
     // relying only on `window-all-closed`, so no helper window or background
@@ -494,6 +516,8 @@ function bootstrapApp(): void {
       // Lock first: wipes the key/decrypted state, closes the auth window and
       // clears our clipboard secret if it is still there.
       void vaultManager?.lock('window-closed')
+      updateService?.dispose()
+      updateService = null
       // The auth window is modal to the main window; close it explicitly so no
       // vault-auth WebContents can outlive the shell it belongs to.
       vaultAuth?.close()
@@ -502,6 +526,9 @@ function bootstrapApp(): void {
       if (process.platform !== 'darwin' && !quitting) app.quit()
     })
     await engine.init(mainWindow)
+    // One-time notify-only check after startup settles; it never blocks the
+    // window and makes no request when disabled (portable/dev/off).
+    updateService?.scheduleStartupCheck()
 
     const initialUrl = extractUrlFromArgv(process.argv)
     if (initialUrl) {
@@ -1353,6 +1380,23 @@ function registerIpc(eng: BrowserEngine): void {
     ) => eng.clearBrowsingData(options || {})
   )
   handle('lenore:app-info', () => eng.getAppInfo())
+  // Prompt 6: notify-only update checks. Only the shell bridge can reach
+  // these (IPC_ROLE_POLICIES = SHELL); payloads are strictly validated.
+  handle('lenore:update-status', () =>
+    updateService ? updateService.getStatus() : idleUpdateStatus(app.getVersion())
+  )
+  handle('lenore:update-check', (_e, payload: unknown) => {
+    const request = parseUpdateCheckRequest(payload)
+    if (!request) throw new Error('Invalid update check request')
+    if (!updateService) return idleUpdateStatus(app.getVersion())
+    return updateService.check({ manual: request.manual })
+  })
+  handle('lenore:update-open-release', async (_e, payload: unknown) => {
+    const url = parseUpdateOpenReleaseRequest(payload)
+    if (!url) throw new Error('Invalid update release URL')
+    await shell.openExternal(url)
+    return true
+  })
 
   // First-run onboarding: shell-only channels with validated payloads. With a
   // browser-profile selection the importer reads only allow-listed files from

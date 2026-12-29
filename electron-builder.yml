@@ -1,5 +1,12 @@
 appId: com.lenore.browser
 productName: Lenore
+# Prompt 6: GitHub Releases publish target for notify-only update checks.
+# Lenore only reads the latest release metadata and links to the release page;
+# it never auto-downloads or auto-installs updates.
+publish:
+  provider: github
+  owner: Hamter0130
+  repo: Lenore
 # Electron for Content Security (castlabs) - stock Electron has no Widevine CDM.
 electronVersion: 45.5.0+wvcus
 electronDownload:

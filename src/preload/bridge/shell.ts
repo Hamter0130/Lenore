@@ -39,6 +39,7 @@ import type {
   UblockUpdateResult,
   WebsiteTheme
 } from '../../shared/types'
+import type { UpdateStatus } from '../../shared/updates'
 import type {
   BookmarksHtmlImportResult,
   OnboardingBrowserInfo,
@@ -126,6 +127,19 @@ export const shellBridge = {
   deleteSpace: (spaceId: string): void => ipcRenderer.send('lenore:delete-space', spaceId),
   expandPeek: (): Promise<void> => ipcRenderer.invoke('lenore:expand-peek'),
   getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('lenore:app-info'),
+  /** Prompt 6: notify-only update status / manual check (shell only). */
+  getUpdateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('lenore:update-status'),
+  checkForUpdates: (): Promise<UpdateStatus> =>
+    ipcRenderer.invoke('lenore:update-check', { manual: true }),
+  openUpdateRelease: (url: string): Promise<boolean> =>
+    ipcRenderer.invoke('lenore:update-open-release', { url }),
+  onUpdateStatus: (cb: (status: UpdateStatus) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, payload: UpdateStatus) => {
+      if (payload && typeof payload === 'object' && typeof payload.state === 'string') cb(payload)
+    }
+    ipcRenderer.on('lenore:update-status-changed', handler)
+    return () => ipcRenderer.removeListener('lenore:update-status-changed', handler)
+  },
   /** First-run onboarding: install detection plus read-only profile summaries. */
   detectOnboardingBrowsers: (): Promise<OnboardingBrowserInfo[]> =>
     ipcRenderer.invoke('lenore:onboarding-detect-browsers'),

@@ -49,6 +49,7 @@ import {
 import { formatMemoryMb, normalizeMemoryBadgeThreshold } from '../../../shared/memoryFormat'
 import { SEARCH_ENGINE_PRESETS } from '../../../shared/searchEngines'
 import { handedOffEngineLabel, handedOffLabel } from '../../../shared/downloads'
+import { describeUpdateStatus, type UpdateStatus } from '../../../shared/updates'
 import {
   GRAIN_INTENSITY_MAX,
   GRAIN_INTENSITY_MIN,
@@ -2869,9 +2870,13 @@ const ArchiveSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) =
 
 const AboutSection: React.FC<{
   snapshot: AppViewSnapshot
+  settings: BrowserSettings
   onReplaySetup?: () => void
-}> = ({ snapshot, onReplaySetup }) => {
+}> = ({ snapshot, settings, onReplaySetup }) => {
   const [info, setInfo] = useState<AppInfo | null>(null)
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [updateError, setUpdateError] = useState<string | null>(null)
   useEffect(() => {
     let cancelled = false
     window.lenore
@@ -2886,6 +2891,46 @@ const AboutSection: React.FC<{
       cancelled = true
     }
   }, [])
+  useEffect(() => {
+    let cancelled = false
+    window.lenore
+      .getUpdateStatus()
+      .then((status) => {
+        if (!cancelled) setUpdateStatus(status)
+      })
+      .catch(() => {
+        // Updates section simply stays in its initial state.
+      })
+    const unsubscribe = window.lenore.onUpdateStatus((status) => {
+      if (cancelled) return
+      setUpdateStatus(status)
+      if (status.state !== 'checking') setCheckingUpdate(false)
+    })
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+  }, [])
+  const checkForUpdates = (): void => {
+    setUpdateError(null)
+    setCheckingUpdate(true)
+    window.lenore
+      .checkForUpdates()
+      .then((status) => {
+        setUpdateStatus(status)
+        setCheckingUpdate(false)
+      })
+      .catch(() => {
+        setCheckingUpdate(false)
+        setUpdateError('Could not check for updates. Try again.')
+      })
+  }
+  const openRelease = (url: string): void => {
+    setUpdateError(null)
+    window.lenore.openUpdateRelease(url).catch(() => {
+      setUpdateError('Could not open the release page.')
+    })
+  }
 
   const rows: { label: string; value: string; tag?: boolean }[] = info
     ? [
@@ -2937,6 +2982,62 @@ const AboutSection: React.FC<{
               </div>
             ))
           )}
+        </Card>
+      </section>
+
+      <section className="st-section" data-about-section="updates">
+        <SectionHeading title="Updates" />
+        <Card className="st-list">
+          <div className="st-row st-row--setup">
+            <span className="st-row-label st-row-label--setup">
+              <span className="st-row-title">Automatic update checks</span>
+              <span className="st-row-hint">
+                Notify-only: Lenore checks GitHub Releases for a newer version and links you to the
+                release page. Nothing is downloaded or installed automatically. Portable builds
+                skip update checks.
+              </span>
+            </span>
+            <Toggle
+              checked={settings.updateChecksEnabled !== false}
+              onChange={(v) => window.lenore.updateSettings({ updateChecksEnabled: v })}
+              label="Automatically check for updates"
+            />
+          </div>
+          <div className="st-row st-row--setup">
+            <span className="st-row-label st-row-label--setup">
+              <span className="st-row-title">Status</span>
+              <span className="st-row-hint" data-update-status>
+                {updateError || describeUpdateStatus(updateStatus)}
+              </span>
+            </span>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {updateStatus?.state === 'available' && updateStatus.releaseUrl && (
+                <button
+                  type="button"
+                  className="st-action-btn"
+                  data-open-update-release
+                  onClick={() => openRelease(updateStatus.releaseUrl as string)}
+                >
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  View release
+                </button>
+              )}
+              <button
+                type="button"
+                className="st-action-btn"
+                data-check-updates
+                disabled={checkingUpdate}
+                onClick={checkForUpdates}
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                {checkingUpdate ? 'Checking…' : 'Check for updates'}
+              </button>
+            </div>
+          </div>
         </Card>
       </section>
 
@@ -3804,7 +3905,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <BookmarksSection snapshot={snapshot} activeTab={activeTab} onClose={onClose} />
             )}
             {tab === 'archive' && <ArchiveSection snapshot={snapshot} />}
-            {tab === 'about' && <AboutSection snapshot={snapshot} onReplaySetup={onReplaySetup} />}
+            {tab === 'about' && (
+              <AboutSection
+                snapshot={snapshot}
+                settings={settings}
+                onReplaySetup={onReplaySetup}
+              />
+            )}
           </div>
         </div>
       </main>

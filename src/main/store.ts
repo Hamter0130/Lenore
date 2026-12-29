@@ -167,6 +167,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   ytDlpPath: '',
   ffmpegPath: '',
   developerMode: false,
+  updateChecksEnabled: true,
   disabledExtensions: [],
   pinnedExtensions: [],
   homeWallpaper: null,
@@ -970,6 +971,8 @@ class StoreManager {
             // Settings replay) shows the wizard. Older stores without the key
             // already belong to set-up users, so they normalize to true.
             firstRunCompleted: rawSettings.firstRunCompleted !== false,
+            // Notify-only update checks default on unless stored false.
+            updateChecksEnabled: rawSettings.updateChecksEnabled !== false,
             // Widevine opt-in dismissals: exact hostnames only; junk becomes [].
             drmOptInDismissedHosts: normalizeDismissedHosts(rawSettings.drmOptInDismissedHosts),
             // Never-save origins: corrupt/malformed input becomes an empty list.

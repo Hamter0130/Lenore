@@ -14758,6 +14758,11 @@ export class BrowserEngine {
       // First-run onboarding flag: strict boolean, only explicit true completes.
       store.settings.firstRunCompleted = patch.firstRunCompleted === true
     }
+    if (patch.updateChecksEnabled !== undefined) {
+      // Notify-only update checks: strict boolean, defaults to enabled only on
+      // explicit true; never turns into auto-download behavior.
+      store.settings.updateChecksEnabled = patch.updateChecksEnabled === true
+    }
     if (patch.shortcutPreset !== undefined) {
       store.settings.shortcutPreset = normalizeShortcutPreset(patch.shortcutPreset)
     }

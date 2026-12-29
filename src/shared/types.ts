@@ -1008,6 +1008,12 @@ export interface BrowserSettings {
   ffmpegPath?: string
   /** Chrome-style extensions developer mode (IDs, Load unpacked) */
   developerMode: boolean
+  /**
+   * Notify-only update checks via GitHub Releases (default true). When a newer
+   * version exists Lenore notifies with a link to the release page; it never
+   * downloads or installs updates automatically. Portable/dev builds ignore it.
+   */
+  updateChecksEnabled: boolean
   /** Store extension IDs that are installed but switched off */
   disabledExtensions: string[]
   /** Extension IDs pinned to the sidebar */
