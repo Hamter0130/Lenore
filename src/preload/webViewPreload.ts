@@ -1418,7 +1418,16 @@ ipcRenderer.on('lenore:page-fill', (_event, payload: unknown) => {
 // deterministic for the whole browser session (seeded noise), so a site
 // cannot average repeated reads back to the real values, yet results stay
 // stable enough not to break canvas/WebGL-heavy apps.
-function installPageFingerprintGuard(config: { seed: number }): void {
+//
+// Two tiers:
+//  - standard: canvas readback noise, WebGL vendor/renderer + readPixels
+//    noise, hardware concurrency/device memory caps, plugin subset and
+//    native-code masquerade (the original guard).
+//  - extreme: standard plus AudioContext/Analyser noise, screen metrics,
+//    timezone (getTimezoneOffset + Intl resolvedOptions) and measureText
+//    noise. Opt-in only; it can break media players, CAPTCHAs, date/time
+//    pickers and text-layout-heavy apps.
+function installPageFingerprintGuard(config: { seed: number; mode?: string }): void {
   // Self-contained: serialized and evaluated in the page's MAIN world.
   // `config.seed` is already scoped to this frame's origin by the host
   // (main process), so everything derived from it differs between a
@@ -1429,6 +1438,9 @@ function installPageFingerprintGuard(config: { seed: number }): void {
   w.__lenoreFingerprintGuard = true
 
   const seed = (Number(config && config.seed) || 0x9e3779b9) >>> 0
+  // Extreme is strictly opt-in: only the exact string 'extreme' enables the
+  // heavier spoofing surface; everything else stays on Standard.
+  const extreme = Boolean(config && config.mode === 'extreme')
   const hashSeed = (text: string): number => {
     let h = (seed ^ 0x811c9dc5) >>> 0
     for (let i = 0; i < text.length; i++) {
@@ -1744,68 +1756,178 @@ function installPageFingerprintGuard(config: { seed: number }): void {
     // ignore
   }
 
-  // --- Audio: deterministic relative noise on rendered samples + analyser ----
-  // getChannelData returns the buffer's live Float32Array; noise is applied
-  // once per (buffer, channel) so repeated reads are stable and never drift.
-  // Zero samples stay zero, and the offset is ~-86 dB relative to the sample.
-  const noisedChannels = new WeakMap<object, Record<number, boolean>>()
-  try {
-    const abCtor = (window as unknown as { AudioBuffer?: { prototype: object } }).AudioBuffer
-    const abProto = abCtor ? abCtor.prototype : null
-    if (abProto) {
-      replaceMethod(abProto, 'getChannelData', (thisArg, args, fallback) => {
-        const data = fallback() as Float32Array
-        try {
-          if (data && data.length && thisArg && typeof thisArg === 'object') {
-            let seen = noisedChannels.get(thisArg as object)
-            if (!seen) {
-              seen = {}
-              noisedChannels.set(thisArg as object, seen)
-            }
-            const ch = Number(args[0]) || 0
-            if (!seen[ch]) {
-              seen[ch] = true
-              const rnd = makeRng('audio:' + ch + ':' + data.length)
-              for (let i = 0; i < data.length; i++) {
-                const v = data[i]
-                if (v === 0 || !Number.isFinite(v)) continue
-                data[i] = v + (rnd() * 2 - 1) * Math.max(1e-6, Math.abs(v) * 5e-5)
+  // --- Extreme tier: everything below is opt-in only --------------------------
+  if (extreme) {
+    // --- Audio: deterministic relative noise on rendered samples + analyser ----
+    // getChannelData returns the buffer's live Float32Array; noise is applied
+    // once per (buffer, channel) so repeated reads are stable and never drift.
+    // Zero samples stay zero, and the offset is ~-86 dB relative to the sample.
+    const noisedChannels = new WeakMap<object, Record<number, boolean>>()
+    try {
+      const abCtor = (window as unknown as { AudioBuffer?: { prototype: object } }).AudioBuffer
+      const abProto = abCtor ? abCtor.prototype : null
+      if (abProto) {
+        replaceMethod(abProto, 'getChannelData', (thisArg, args, fallback) => {
+          const data = fallback() as Float32Array
+          try {
+            if (data && data.length && thisArg && typeof thisArg === 'object') {
+              let seen = noisedChannels.get(thisArg as object)
+              if (!seen) {
+                seen = {}
+                noisedChannels.set(thisArg as object, seen)
+              }
+              const ch = Number(args[0]) || 0
+              if (!seen[ch]) {
+                seen[ch] = true
+                const rnd = makeRng('audio:' + ch + ':' + data.length)
+                for (let i = 0; i < data.length; i++) {
+                  const v = data[i]
+                  if (v === 0 || !Number.isFinite(v)) continue
+                  data[i] = v + (rnd() * 2 - 1) * Math.max(1e-6, Math.abs(v) * 5e-5)
+                }
               }
             }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-        return data
-      })
+          return data
+        })
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
-  }
-  try {
-    const anCtor = (window as unknown as { AnalyserNode?: { prototype: object } }).AnalyserNode
-    const anProto = anCtor ? anCtor.prototype : null
-    if (anProto) {
-      replaceMethod(anProto, 'getFloatFrequencyData', (_thisArg, args, fallback) => {
-        const out = fallback()
-        try {
-          const arr = args[0] as Float32Array | null
-          if (arr && typeof arr.length === 'number' && arr.length > 0) {
-            const rnd = makeRng('analyser:' + arr.length)
-            for (let i = 0; i < arr.length; i++) {
-              const v = arr[i]
-              if (!Number.isFinite(v)) continue
-              arr[i] = v + (rnd() * 2 - 1) * 0.01
+    try {
+      const anCtor = (window as unknown as { AnalyserNode?: { prototype: object } }).AnalyserNode
+      const anProto = anCtor ? anCtor.prototype : null
+      if (anProto) {
+        replaceMethod(anProto, 'getFloatFrequencyData', (_thisArg, args, fallback) => {
+          const out = fallback()
+          try {
+            const arr = args[0] as Float32Array | null
+            if (arr && typeof arr.length === 'number' && arr.length > 0) {
+              const rnd = makeRng('analyser:' + arr.length)
+              for (let i = 0; i < arr.length; i++) {
+                const v = arr[i]
+                if (!Number.isFinite(v)) continue
+                arr[i] = v + (rnd() * 2 - 1) * 0.01
+              }
             }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-        return out
-      })
+          return out
+        })
+      }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
+
+    // --- Screen metrics: stable per-origin resolution + colour depth ---------
+    try {
+      const screens: Array<[number, number]> = [
+        [1280, 720],
+        [1280, 800],
+        [1366, 768],
+        [1440, 900],
+        [1536, 864],
+        [1600, 900],
+        [1920, 1080],
+        [2560, 1440]
+      ]
+      const pick = screens[Math.floor(makeRng('screen')() * screens.length)] || screens[0]
+      const screenCtor = typeof Screen !== 'undefined' ? Screen : null
+      const screenProto = screenCtor ? screenCtor.prototype : null
+      if (screenProto) {
+        replaceGetter(screenProto, 'width', () => pick[0])
+        replaceGetter(screenProto, 'height', () => pick[1])
+        replaceGetter(screenProto, 'availWidth', () => pick[0])
+        replaceGetter(screenProto, 'availHeight', () => Math.max(1, pick[1] - 40))
+        replaceGetter(screenProto, 'colorDepth', () => 24)
+        replaceGetter(screenProto, 'pixelDepth', () => 24)
+      }
+    } catch {
+      // ignore
+    }
+
+    // --- Timezone: stable per-origin offset + Intl region --------------------
+    // Only the reported zone is changed (getTimezoneOffset + resolvedOptions);
+    // Date's local-time getters still follow the real OS clock, so apps that
+    // mix both can notice the mismatch - hence the Extreme warning.
+    try {
+      const zones: Array<[string, number]> = [
+        ['America/Los_Angeles', 480],
+        ['America/Denver', 420],
+        ['America/Chicago', 360],
+        ['America/New_York', 300],
+        ['Europe/London', 0],
+        ['Europe/Berlin', -60],
+        ['Asia/Tokyo', -540],
+        ['Australia/Sydney', -600]
+      ]
+      const zone = zones[Math.floor(makeRng('timezone')() * zones.length)] || zones[0]
+      try {
+        replaceMethod(Date.prototype, 'getTimezoneOffset', () => zone[1])
+      } catch {
+        // ignore
+      }
+      try {
+        const dtfProto =
+          typeof Intl !== 'undefined' && Intl.DateTimeFormat ? Intl.DateTimeFormat.prototype : null
+        if (dtfProto) {
+          replaceMethod(dtfProto, 'resolvedOptions', (_thisArg, _args, fallback) => {
+            const res = fallback() as Record<string, unknown>
+            try {
+              if (res && typeof res === 'object' && typeof res.timeZone === 'string') {
+                return { ...res, timeZone: zone[0] }
+              }
+            } catch {
+              // ignore
+            }
+            return res
+          })
+        }
+      } catch {
+        // ignore
+      }
+    } catch {
+      // ignore
+    }
+
+    // --- Text measurement: deterministic noise on canvas measureText width ---
+    // Font detection relies on tiny width differences between fallback fonts;
+    // a seeded per-text offset blurs that signal while staying stable per
+    // origin. Returned metrics are wrapped in a Proxy so other fields (and
+    // native-code masking) stay intact.
+    try {
+      const ctxCtor =
+        typeof CanvasRenderingContext2D !== 'undefined' ? CanvasRenderingContext2D : null
+      const ctxProto = ctxCtor ? ctxCtor.prototype : null
+      if (ctxProto) {
+        replaceMethod(ctxProto, 'measureText', (_thisArg, args, fallback) => {
+          const metrics = fallback() as TextMetrics
+          try {
+            const text = String(args[0] == null ? '' : args[0])
+            if (metrics && typeof metrics.width === 'number' && Number.isFinite(metrics.width)) {
+              const rnd = makeRng('measureText:' + text)
+              const delta = (rnd() < 0.5 ? -1 : 1) * (0.25 + rnd() * 0.75)
+              const width = metrics.width + delta
+              return new Proxy(metrics, {
+                get(target, prop, receiver) {
+                  if (prop === 'width') return width
+                  const value = Reflect.get(target, prop, receiver)
+                  return typeof value === 'function' ? value.bind(target) : value
+                }
+              })
+            }
+          } catch {
+            // ignore
+          }
+          return metrics
+        })
+      }
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -1813,11 +1935,16 @@ try {
   const shieldConfig = ipcRenderer.sendSync('lenore:shield-frame-config', {
     frameUrl: window.location.href,
     isTopFrame: window === window.top
-  }) as { fingerprint?: boolean; seed?: number } | null
+  }) as { fingerprint?: boolean; seed?: number; mode?: string } | null
   if (shieldConfig && shieldConfig.fingerprint) {
     contextBridge.executeInMainWorld({
       func: installPageFingerprintGuard,
-      args: [{ seed: Number(shieldConfig.seed) || 0 }]
+      args: [
+        {
+          seed: Number(shieldConfig.seed) || 0,
+          mode: shieldConfig.mode === 'extreme' ? 'extreme' : 'standard'
+        }
+      ]
     })
   }
 } catch {

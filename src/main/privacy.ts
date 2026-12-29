@@ -6,6 +6,7 @@ import type {
 } from '../shared/types'
 import { areThirdPartyCookiesBlocked } from './shields'
 import { dohProviderLabel } from '../shared/dns'
+import { normalizeFingerprintMode } from '../shared/fingerprintMode'
 
 // ---------------------------------------------------------------------------
 // Privacy Transparency: Background Services registry
@@ -214,13 +215,18 @@ export function buildPrivacyServices(input: PrivacyServiceInputs): PrivacyServic
     },
     {
       id: 'fingerprinting',
-      name: 'Fingerprinting protection (canvas / WebGL / hardware)',
+      name:
+        normalizeFingerprintMode(settings.shieldsFingerprintMode) === 'extreme'
+          ? 'Fingerprinting protection (Extreme tier)'
+          : 'Fingerprinting protection (Standard: canvas / WebGL / hardware)',
       status: shieldsOn && settings.shieldsBlockFingerprinting !== false ? 'Active' : 'Disabled',
       reason:
         shieldsOn && settings.shieldsBlockFingerprinting !== false
-          ? 'Deterministic per-session noise is injected into the page before scripts run in tabs, Peek previews, Lenore Mini and Easel captures. AudioContext, screen, timezone/locale and fonts are not spoofed.'
+          ? normalizeFingerprintMode(settings.shieldsFingerprintMode) === 'extreme'
+            ? 'Extreme tier: deterministic per-session noise is injected before page scripts run in tabs, Peek previews, Lenore Mini and Easel captures for canvas readback, WebGL, hardware hints, plugins, AudioContext/analyser, screen metrics, timezone and text measurements. Apps that rely on media playback, CAPTCHAs, date/time pickers or exact text metrics may break; switch back to Standard in Settings and reload.'
+            : 'Standard tier: deterministic per-session noise is injected before page scripts run in tabs, Peek previews, Lenore Mini and Easel captures for canvas readback, WebGL vendor/renderer strings and readPixels, hardware concurrency/memory hints, plugin subsets and native-code masking. AudioContext, screen, timezone/locale and fonts are not altered.'
           : 'Switched off in Settings → Lenore Shields.',
-      controlledBy: 'Settings → Lenore Shields; per-site in the Shields panel'
+      controlledBy: 'Settings → Lenore Shields (Standard / Extreme); per-site in the Shields panel'
     },
     {
       id: 'https-upgrades',

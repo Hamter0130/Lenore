@@ -86,9 +86,13 @@ test('Shields popup surfaces global-vs-override for scripts, forget and the othe
     ['httpsUpgrade', 's.globalHttpsUpgrade'],
     ['stripTrackingParams', 's.globalStripTrackingParams']
   ]) {
+    // Compare the call arguments with flexible indentation: the scripts row is
+    // nested inside the uBO-availability ternary.
+    const noteCall = new RegExp(
+      `valueOf\\('${key}'\\),\\s+${global.replace('.', '\\.')},\\s+shieldsUp`
+    )
     assert.ok(
-      popup.includes(`withShieldOverrideNote(`) &&
-        popup.includes(`valueOf('${key}'),\n              ${global},\n              shieldsUp`),
+      popup.includes(`withShieldOverrideNote(`) && noteCall.test(popup),
       `tooltip note wired for ${key} vs ${global}`
     )
     assert.ok(popup.includes(`overrideBadge(valueOf('${key}'), ${global})`), `badge wired for ${key}`)
@@ -113,7 +117,11 @@ test('Brave-style popup: controls stay interactive while Shields are up and carr
   for (const id of ['ads', 'https', 'fingerprint', 'strip', 'scripts', 'forget']) {
     const row = rowsById.get(id)
     assert.ok(row, 'row ' + id + ' exists')
-    assert.ok(row.includes('disabled={!shieldsUp}'), id + ' is disabled only while Shields are down')
+    // Block scripts is enforced by uBlock Origin, so that row is also disabled
+    // (with a "Requires uBlock Origin" note) while uBO is off in Settings.
+    const expectedDisabled =
+      id === 'scripts' ? 'disabled={!shieldsUp || !uboOn}' : 'disabled={!shieldsUp}'
+    assert.ok(row.includes(expectedDisabled), id + ' disabled state matches')
     assert.ok(!row.includes('busy !== null'), id + ' is not dimmed by an in-flight action')
     assert.ok(row.includes(`onChange={() => toggle('${id === 'ads' ? 'blockAdsTrackers' : id === 'fingerprint' ? 'blockFingerprinting' : id === 'strip' ? 'stripTrackingParams' : id === 'scripts' ? 'blockScripts' : id === 'forget' ? 'forgetOnClose' : 'httpsUpgrade'}')}`), id + ' toggles its own rule field')
   }
@@ -219,7 +227,14 @@ test('Brave-style overrides in the main process: per-site ON wins when the globa
   assert.ok(
     effective.includes('stripTrackingParams:\n        enabled && (rule.stripTrackingParams ?? settings.shieldsStripTrackingParams !== false)')
   )
-  assert.ok(effective.includes('blockScripts: enabled && (rule.blockScripts ?? settings.shieldsBlockScripts === true)'))
+  // Block scripts is enforced by uBlock Origin, so the effective value is
+  // gated on uBO being enabled in Settings.
+  assert.ok(effective.includes('const ublockOriginOn = settings.enableUblockOrigin !== false'))
+  assert.ok(
+    effective.includes(
+      'blockScripts:\n        enabled && ublockOriginOn && (rule.blockScripts ?? settings.shieldsBlockScripts === true)'
+    )
+  )
   assert.ok(effective.includes('forgetOnClose: enabled && (rule.forgetOnClose ?? settings.shieldsForgetOnClose === true)'))
   // No legacy AND-gating left that would make ON-overrides impossible.
   assert.ok(!effective.includes('enabled && settings.shieldsHttpsUpgrade !== false'))

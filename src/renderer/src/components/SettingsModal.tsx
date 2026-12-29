@@ -78,6 +78,7 @@ import type {
   DownloadEntry,
   EdgeToEdgeMode,
   ExternalMediaTools,
+  FingerprintProtectionMode,
   HistoryEntry,
   JournalStickers,
   LiquidGlassTuning,
@@ -1105,13 +1106,42 @@ const PrivacySection: React.FC<{
           </Row>
           <Row
             title="Block fingerprinting"
-            description="Fuzzes canvas readback (toDataURL, toBlob, getImageData) with session-stable noise, masks WebGL vendor/renderer strings and hides hardware concurrency / device memory."
+            description={
+              <>
+                Standard fuzzes canvas readback (toDataURL, toBlob, getImageData) with
+                session-stable noise, masks WebGL vendor/renderer strings and readPixels, caps
+                hardware concurrency / device memory, trims the plugin list and masks patched
+                APIs as native code. AudioContext, screen, timezone and fonts are left untouched.
+                Mode changes apply on the next reload or navigation.
+                {settings.shieldsFingerprintMode === 'extreme' && (
+                  <>
+                    {' '}
+                    <span data-fingerprint-extreme-warning className="text-amber-300">
+                      Extreme mode can break web apps: audio/video players, CAPTCHAs, date/time
+                      pickers, layout/text rendering and anti-bot checks on login pages may stop
+                      working. Switch back to Standard at any time; the change takes effect on
+                      the next reload or navigation.
+                    </span>
+                  </>
+                )}
+              </>
+            }
           >
-            <Toggle
-              label="Fingerprint protection"
-              checked={settings.shieldsBlockFingerprinting !== false}
-              onChange={(v) => update({ shieldsBlockFingerprinting: v })}
-            />
+            <div className="flex items-center gap-2" data-fingerprint-mode-controls>
+              <Segmented<FingerprintProtectionMode>
+                value={settings.shieldsFingerprintMode === 'extreme' ? 'extreme' : 'standard'}
+                options={[
+                  { value: 'standard', label: 'Standard' },
+                  { value: 'extreme', label: 'Extreme' }
+                ]}
+                onChange={(v) => update({ shieldsFingerprintMode: v })}
+              />
+              <Toggle
+                label="Fingerprint protection"
+                checked={settings.shieldsBlockFingerprinting !== false}
+                onChange={(v) => update({ shieldsBlockFingerprinting: v })}
+              />
+            </div>
           </Row>
           <Row
             title="Block third-party cookies"
@@ -1144,7 +1174,21 @@ const PrivacySection: React.FC<{
           </Row>
           <Row
             title="Block scripts by default"
-            description="Blocks page and third-party JavaScript with uBlock Origin's no-scripting switch. Most sites need scripts to work — override this per site from the Shields panel."
+            description={
+              <>
+                Blocks page and third-party JavaScript with uBlock Origin's no-scripting switch.
+                Most sites need scripts to work — override this per site from the Shields panel.
+                {settings.enableUblockOrigin === false && (
+                  <>
+                    {' '}
+                    <span data-scripts-requires-ublock className="text-amber-300">
+                      Requires uBlock Origin — currently off, so scripts are not blocked on any
+                      site until it is turned back on.
+                    </span>
+                  </>
+                )}
+              </>
+            }
           >
             <Toggle
               label="Block scripts by default"

@@ -2,6 +2,8 @@ import { app, session, webContents } from 'electron'
 import { randomInt } from 'node:crypto'
 import type {
   BrowserSettings,
+  DntHeaderStatus,
+  FingerprintProtectionMode,
   PrivacyBlockedDomain,
   PrivacyTrackingName,
   ShieldSiteRule,
@@ -9,6 +11,7 @@ import type {
 } from '../shared/types'
 import { stripTrackingParams } from '../shared/privacy'
 import { mergeEnableFeature } from '../shared/chromiumFlags'
+import { normalizeFingerprintMode } from '../shared/fingerprintMode'
 import { storeManager } from './store'
 
 // ---------------------------------------------------------------------------
@@ -268,6 +271,8 @@ interface NativeStats {
 export interface ShieldFrameConfig {
   fingerprint: boolean
   seed: number
+  /** Fingerprinting protection tier; Extreme only when Settings explicitly opt in. */
+  mode: FingerprintProtectionMode
 }
 
 export type UblockInfoResolver = (partition: string) => { loaded: boolean; id?: string }
@@ -451,6 +456,9 @@ class ShieldManager {
     const enabled = settings.shieldsEnabled !== false && rule.enabled !== false
     const networkBlockerOn =
       settings.enableUblockOrigin !== false || settings.enableNativeBlocker !== false
+    // Block scripts is enforced by uBlock Origin's no-scripting switch, so it
+    // can never be active while uBlock Origin is disabled in Settings.
+    const ublockOriginOn = settings.enableUblockOrigin !== false
     return {
       enabled,
       blockAdsTrackers: enabled && networkBlockerOn && rule.blockAdsTrackers !== false,
@@ -461,7 +469,8 @@ class ShieldManager {
       blockFingerprinting:
         enabled && (rule.blockFingerprinting ?? settings.shieldsBlockFingerprinting !== false),
       blockThirdPartyCookies: settings.shieldsBlockThirdPartyCookies !== false,
-      blockScripts: enabled && (rule.blockScripts ?? settings.shieldsBlockScripts === true),
+      blockScripts:
+        enabled && ublockOriginOn && (rule.blockScripts ?? settings.shieldsBlockScripts === true),
       forgetOnClose: enabled && (rule.forgetOnClose ?? settings.shieldsForgetOnClose === true),
       stripTrackingParams:
         enabled && (rule.stripTrackingParams ?? settings.shieldsStripTrackingParams !== false)
@@ -534,17 +543,19 @@ class ShieldManager {
   /** MAIN-world preload asks synchronously at document start for its config. */
   getFrameConfig(wcId: number, frameUrl: string, isTopFrame: boolean): ShieldFrameConfig {
     const meta = this.registered.get(wcId)
-    if (!meta) return { fingerprint: false, seed: 0 }
+    if (!meta) return { fingerprint: false, seed: 0, mode: 'standard' }
     const topUrl = isTopFrame && frameUrl ? frameUrl : meta.topUrl || frameUrl
     if (isTopFrame && frameUrl) meta.topUrl = frameUrl
     const domain = siteDomainFromUrl(topUrl)
     const eff = this.effectiveFor(meta.partition, domain)
     // Fingerprint noise is scoped to the frame's own origin: stable across
     // reloads and frames of one site, but different for first-party and
-    // third-party origins (and between tabs, via the random tab seed).
+    // third-party origins (and between tabs, via the random tab seed). The
+    // mode is read at document start, so a change applies on the next reload.
     return {
       fingerprint: eff.blockFingerprinting,
-      seed: originScopedSeed(meta.seed, frameUrl || topUrl)
+      seed: originScopedSeed(meta.seed, frameUrl || topUrl),
+      mode: normalizeFingerprintMode(storeManager.get().settings.shieldsFingerprintMode)
     }
   }
 
@@ -788,6 +799,19 @@ class ShieldManager {
     const eff = this.effectiveFrom(settings, domain ? rule : {})
     const info = this.ublockInfo(partition)
     const ublockActive = Boolean(info.loaded)
+    const ublockOriginEnabled = settings.enableUblockOrigin !== false
+    // Mirror the Privacy panel's DNT state: with Privacy Hardening off the
+    // headers are not sent; with uBlock Origin active the rule lives in uBO's
+    // background page and is 'pending' until that page confirms it is armed;
+    // with uBO off the host header hook applies DNT live.
+    const dntStatus: DntHeaderStatus =
+      settings.lenorePrivacyHardening === false
+        ? 'off'
+        : ublockActive
+          ? this.isUboHeaderHygieneApplied(partition)
+            ? 'on'
+            : 'pending'
+          : 'on'
     const uboStats = wcId !== null ? this.uboStats.get(wcId) : undefined
     const native = wcId !== null ? this.nativeStats.get(wcId) : undefined
     const meta = wcId !== null ? this.registered.get(wcId) : undefined
@@ -837,6 +861,9 @@ class ShieldManager {
       hasSiteRule: Object.keys(rule).length > 0,
       compatMode: rule.enabled === false,
       ublockActive,
+      ublockOriginEnabled,
+      fingerprintMode: normalizeFingerprintMode(settings.shieldsFingerprintMode),
+      dntStatus,
       thirdPartyCookiesRestartRequired:
         (settings.shieldsBlockThirdPartyCookies !== false) !== thirdPartyCookiesBlockedAtLaunch,
       adblockerPerSite: ublockActive,

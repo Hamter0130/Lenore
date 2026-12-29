@@ -349,8 +349,10 @@ export const ShieldsPopup: React.FC = () => {
   const toggle = (key: keyof ShieldSiteRule): void => {
     if (!s) return
     // Individual controls are only locked while the site's Shields are down;
-    // the master switch itself can always be flipped back on.
+    // the master switch itself can always be flipped back on. Block scripts
+    // is enforced by uBlock Origin, so it is also inert while uBO is off.
     if (key !== 'enabled' && !s.enabled) return
+    if (key === 'blockScripts' && s.ublockOriginEnabled === false) return
     const tabId = s.tabId
     const next = !valueOf(key)
     rememberPending(tabId, key, next)
@@ -414,6 +416,16 @@ export const ShieldsPopup: React.FC = () => {
     const domains = s.blockedDomains || []
     const strippedCount = s.strippedParamCount || 0
     const strippedNames = s.strippedParamNames || []
+    // Block scripts is enforced by uBlock Origin's no-scripting switch; when
+    // uBO is disabled in Settings the row must not claim to be enforcing.
+    const uboOn = s.ublockOriginEnabled !== false
+    // Fingerprinting tier comes from Settings > Privacy (Standard default,
+    // Extreme opt-in); the per-site toggle gates whichever tier is selected.
+    const fpMode = s.fingerprintMode === 'extreme' ? 'extreme' : 'standard'
+    // Mirror the Privacy panel's DNT state instead of assuming confirmation
+    // while uBlock Origin's background header rule is still starting.
+    const dntStatus =
+      s.dntStatus || (snapshot?.settings.lenorePrivacyHardening !== false ? 'on' : 'off')
 
     // Rows that differ from the global defaults (Settings > Privacy) carry a
     // "site override" badge; the override bar shows the count and offers a
@@ -423,12 +435,14 @@ export const ShieldsPopup: React.FC = () => {
       httpsUpgrade: valueOf('httpsUpgrade'),
       blockFingerprinting: valueOf('blockFingerprinting'),
       stripTrackingParams: valueOf('stripTrackingParams'),
-      blockScripts: valueOf('blockScripts'),
+      blockScripts: uboOn && valueOf('blockScripts'),
       forgetOnClose: valueOf('forgetOnClose'),
       globalHttpsUpgrade: s.globalHttpsUpgrade,
       globalBlockFingerprinting: s.globalBlockFingerprinting,
       globalStripTrackingParams: s.globalStripTrackingParams,
-      globalBlockScripts: s.globalBlockScripts,
+      // With uBO off, Block scripts is inert for every site: do not count the
+      // global preference as a per-site override.
+      globalBlockScripts: uboOn && s.globalBlockScripts,
       globalForgetOnClose: s.globalForgetOnClose
     })
 
@@ -634,14 +648,29 @@ export const ShieldsPopup: React.FC = () => {
             icon={<Fingerprint className="w-3 h-3" />}
             title="Block fingerprinting"
             hint={withShieldOverrideNote(
-              'Fuzzes canvas readback and masks WebGL vendor strings and device hardware hints.',
+              fpMode === 'extreme'
+                ? 'Extreme mode: standard canvas, WebGL and hardware protection plus AudioContext/analyser noise, screen metrics, timezone and text measurement noise. May break media players, CAPTCHAs and date/time pickers.'
+                : 'Standard mode: fuzzes canvas readback, masks WebGL vendor strings and device hardware hints, and trims the plugin list.',
               valueOf('blockFingerprinting'),
               s.globalBlockFingerprinting,
               shieldsUp
             )}
             checked={valueOf('blockFingerprinting')}
             disabled={!shieldsUp}
-            afterTitle={overrideBadge(valueOf('blockFingerprinting'), s.globalBlockFingerprinting)}
+            afterTitle={
+              <>
+                {fpMode === 'extreme' && (
+                  <span
+                    data-shield-fp-extreme
+                    title="Extreme fingerprinting protection is selected in Settings > Privacy. Switch back to Standard there at any time; the change takes effect on the next reload or navigation."
+                    className="shrink-0 rounded px-1 py-px text-[9px] font-medium leading-[11px] text-amber-300/90 bg-amber-400/10 border border-amber-400/20"
+                  >
+                    Extreme
+                  </span>
+                )}
+                {overrideBadge(valueOf('blockFingerprinting'), s.globalBlockFingerprinting)}
+              </>
+            }
             onChange={() => toggle('blockFingerprinting')}
           />
           <ControlRow
@@ -663,15 +692,31 @@ export const ShieldsPopup: React.FC = () => {
             testId="scripts"
             icon={<FileCode className="w-3 h-3" />}
             title="Block scripts"
-            hint={withShieldOverrideNote(
-              'Blocks page and third-party JavaScript via uBlock Origin. Reloads this page.',
-              valueOf('blockScripts'),
-              s.globalBlockScripts,
-              shieldsUp
-            )}
-            checked={valueOf('blockScripts')}
-            disabled={!shieldsUp}
-            afterTitle={overrideBadge(valueOf('blockScripts'), s.globalBlockScripts)}
+            hint={
+              uboOn
+                ? withShieldOverrideNote(
+                    'Blocks page and third-party JavaScript via uBlock Origin. Reloads this page.',
+                    valueOf('blockScripts'),
+                    s.globalBlockScripts,
+                    shieldsUp
+                  )
+                : 'Requires uBlock Origin - enable it in Settings > Privacy to block page and third-party JavaScript.'
+            }
+            checked={uboOn && valueOf('blockScripts')}
+            disabled={!shieldsUp || !uboOn}
+            afterTitle={
+              uboOn ? (
+                overrideBadge(valueOf('blockScripts'), s.globalBlockScripts)
+              ) : (
+                <span
+                  data-shield-scripts-requires-ubo
+                  title="Block scripts is enforced by uBlock Origin, which is disabled in Settings > Privacy."
+                  className="shrink-0 rounded px-1 py-px text-[9px] font-medium leading-[11px] text-amber-300/90 bg-amber-400/10 border border-amber-400/20"
+                >
+                  Requires uBlock Origin
+                </span>
+              )
+            }
             onChange={() => toggle('blockScripts')}
           />
           <ControlRow
@@ -835,19 +880,27 @@ export const ShieldsPopup: React.FC = () => {
         {/* Footer */}
         <div className="border-t border-white/[0.06] px-4 py-2 flex items-center justify-between gap-2">
           <div
+            data-shield-dnt={dntStatus}
             className="flex items-center gap-1.5 text-[10px] text-zinc-500 min-w-0"
             title={
               `Global Privacy Control: requests carry Sec-GPC: 1 (or DNT where GPC is not used). ` +
-              (snapshot?.settings.lenorePrivacyHardening !== false
-                ? s.ublockActive
-                  ? 'Privacy Hardening is on: DNT: 1 and X-Client-Data stripping are applied by uBlock Origin’s background header rule.'
-                  : 'Privacy Hardening is on: DNT: 1 and X-Client-Data stripping are applied by the host header hook.'
-                : 'Privacy Hardening is off: DNT and X-Client-Data stripping are not applied.')
+              (dntStatus === 'off'
+                ? 'Privacy Hardening is off: DNT and X-Client-Data stripping are not applied.'
+                : dntStatus === 'pending'
+                  ? 'Privacy Hardening is on, but DNT: 1 and X-Client-Data stripping are not confirmed active for this uBlock Origin session yet - the rule lives in uBO’s background page and may still be starting. If this persists, reload the Space or toggle uBlock Origin.'
+                  : uboOn && s.ublockActive
+                    ? 'Privacy Hardening is on: DNT: 1 and X-Client-Data stripping are applied by uBlock Origin’s background header rule.'
+                    : 'Privacy Hardening is on: DNT: 1 and X-Client-Data stripping are applied by the host header hook.')
             }
           >
             <LockKeyhole className="w-3 h-3 shrink-0" />
-            <span className="truncate">
-              GPC signal sent{snapshot?.settings.lenorePrivacyHardening !== false ? ' · DNT on' : ''}
+            <span className="truncate" data-shield-dnt-label>
+              GPC signal sent
+              {dntStatus === 'on'
+                ? ' · DNT on'
+                : dntStatus === 'pending'
+                  ? ' · DNT not confirmed yet'
+                  : ''}
             </span>
           </div>
           <div className="flex items-center gap-0.5 shrink-0">

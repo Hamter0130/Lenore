@@ -743,6 +743,17 @@ export interface ShieldSiteRule {
   stripTrackingParams?: boolean
 }
 
+/** Fingerprinting protection tier (Settings > Privacy). */
+export type FingerprintProtectionMode = 'standard' | 'extreme'
+
+/**
+ * Whether DNT: 1 / X-Client-Data stripping is confirmed active for the active
+ * Space, mirroring the Privacy panel: 'off' when Privacy Hardening is off,
+ * 'pending' while uBlock Origin's background header rule is still starting,
+ * 'on' once confirmed (or when the host header hook applies it with uBO off).
+ */
+export type DntHeaderStatus = 'on' | 'pending' | 'off'
+
 /** Live Shields state for one tab, consumed by the header button and popover. */
 export interface ShieldTabState {
   tabId: string
@@ -785,6 +796,12 @@ export interface ShieldTabState {
   permissions: SitePermissionView[]
   /** uBlock Origin is currently the network blocker in this Space */
   ublockActive: boolean
+  /** uBlock Origin is enabled in Settings (required for Block scripts) */
+  ublockOriginEnabled: boolean
+  /** Selected fingerprinting protection tier (Settings > Privacy) */
+  fingerprintMode: FingerprintProtectionMode
+  /** DNT: 1 / X-Client-Data stripping confirmation, mirroring the Privacy panel */
+  dntStatus: DntHeaderStatus
   /** True when the third-party cookie setting needs a restart to take effect */
   thirdPartyCookiesRestartRequired: boolean
   /** Whether the active network blocker can be turned off for a single site */
@@ -861,6 +878,8 @@ export interface BrowserSettings {
   shieldsHttpsUpgrade: boolean
   /** Shields: canvas / WebGL / hardware fingerprinting protection */
   shieldsBlockFingerprinting: boolean
+  /** Shields: fingerprinting protection tier ('standard' default or opt-in 'extreme') */
+  shieldsFingerprintMode?: FingerprintProtectionMode
   /** Shields: block third-party cookies (applies after restarting Lenore) */
   shieldsBlockThirdPartyCookies: boolean
   /** Shields: block scripts by default (per-site override in the Shields panel) */
@@ -1341,6 +1360,8 @@ export interface PrivacyPanelState {
   fingerprintProtectedViews: number
   /** Whether fingerprinting protection is enabled by default */
   fingerprintDefault: boolean
+  /** Selected fingerprinting protection tier in Settings > Privacy */
+  fingerprintMode: FingerprintProtectionMode
   /** App-wide WebRTC IP handling policy */
   webrtcLeakProtection: boolean
   webrtcPolicy: 'default_public_interface_only' | 'default'

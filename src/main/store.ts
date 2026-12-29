@@ -20,6 +20,7 @@ import {
 import { isHomeUrl } from '../shared/internalPages'
 import { normalizeFolders } from '../shared/tabGroups'
 import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../shared/dns'
+import { normalizeFingerprintMode } from '../shared/fingerprintMode'
 import { normalizeWallpaperPalette, paletteFromTheme, parseCssColor } from '../shared/themeTokens'
 import { normalizeThemePickerFields, setPickerTuning } from '../shared/coloredPicker'
 import { normalizeWebsiteTheme } from './websiteTheme'
@@ -129,6 +130,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   shieldsEnabled: true,
   shieldsHttpsUpgrade: true,
   shieldsBlockFingerprinting: true,
+  shieldsFingerprintMode: 'standard',
   shieldsBlockThirdPartyCookies: true,
   shieldsBlockScripts: false,
   shieldsForgetOnClose: false,
@@ -898,6 +900,8 @@ class StoreManager {
               rawSettings.shieldSiteRules as Record<string, unknown> | undefined,
               partitionRenames
             ) as BrowserSettings['shieldSiteRules'],
+            // Fingerprinting tier: Standard unless the profile explicitly stored 'extreme'.
+            shieldsFingerprintMode: normalizeFingerprintMode(rawSettings.shieldsFingerprintMode),
             // DNS: System DNS unless the user explicitly picked Secure DoH.
             dnsMode: normalizeDnsMode(rawSettings.dnsMode),
             dnsProvider: normalizeDnsProvider(rawSettings.dnsProvider),

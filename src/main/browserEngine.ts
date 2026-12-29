@@ -126,6 +126,7 @@ import { permissionManager, type SitePermissionAction, type SitePermissionId } f
 import { attachPageContextMenu } from './contextMenu'
 import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
 import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../shared/dns'
+import { normalizeFingerprintMode } from '../shared/fingerprintMode'
 import {
   normalizeWebsiteTheme,
   prepaintWebsiteViewBackground,
@@ -268,7 +269,8 @@ import {
   areThirdPartyCookiesBlocked,
   isWebRtcLeakProtectionOn,
   shieldManager,
-  siteDomainFromUrl
+  siteDomainFromUrl,
+  type ShieldFrameConfig
 } from './shields'
 import { resolveAirTrafficRoute } from './airTraffic'
 import {
@@ -12027,7 +12029,7 @@ export class BrowserEngine {
   getShieldFrameConfig(
     wcId: number,
     payload: { frameUrl?: string; isTopFrame?: boolean } | undefined
-  ): { fingerprint: boolean; seed: number } {
+  ): ShieldFrameConfig {
     return shieldManager.getFrameConfig(
       wcId,
       typeof payload?.frameUrl === 'string' ? payload.frameUrl : '',
@@ -12266,6 +12268,7 @@ export class BrowserEngine {
       httpsUpgrades: summary.httpsUpgrades,
       fingerprintProtectedViews: summary.fingerprintProtectedViews,
       fingerprintDefault: shieldManager.isFingerprintDefaultOn(),
+      fingerprintMode: normalizeFingerprintMode(settings.shieldsFingerprintMode),
       webrtcLeakProtection: webrtcOn,
       webrtcPolicy: webrtcOn ? 'default_public_interface_only' : 'default',
       drmPlayback: settings.drmPlayback === true,
@@ -14347,6 +14350,11 @@ export class BrowserEngine {
     delete (patch as Record<string, unknown>).shortcutRecording
     if (Object.keys(patch).length === 0) return
     Object.assign(store.settings, patch)
+    if (patch.shieldsFingerprintMode !== undefined) {
+      // Fingerprinting tier: only the exact string 'extreme' opts in; missing
+      // or malformed values fall back to Standard.
+      store.settings.shieldsFingerprintMode = normalizeFingerprintMode(patch.shieldsFingerprintMode)
+    }
     if (patch.shortcutPreset !== undefined) {
       store.settings.shortcutPreset = normalizeShortcutPreset(patch.shortcutPreset)
     }
@@ -14511,6 +14519,7 @@ export class BrowserEngine {
       patch.shieldsBlockScripts !== undefined ||
       patch.shieldsHttpsUpgrade !== undefined ||
       patch.shieldsBlockFingerprinting !== undefined ||
+      patch.shieldsFingerprintMode !== undefined ||
       patch.shieldsBlockThirdPartyCookies !== undefined ||
       patch.shieldsForgetOnClose !== undefined ||
       patch.shieldsStripTrackingParams !== undefined ||

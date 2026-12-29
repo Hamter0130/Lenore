@@ -673,7 +673,11 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
               <Section
                 icon={<Fingerprint className="w-3.5 h-3.5" />}
                 title="Fingerprinting protection"
-                hint="Deterministic per-session noise on canvas readback, WebGL vendor strings and hardware hints, injected before page scripts run."
+                hint={
+                  privacy.fingerprintMode === 'extreme'
+                    ? 'Extreme tier: deterministic per-session noise on canvas, WebGL, hardware hints, plugins, AudioContext/analyser, screen metrics, timezone and text measurements, injected before page scripts run.'
+                    : 'Standard tier: deterministic per-session noise on canvas readback, WebGL vendor strings, hardware hints and plugins, injected before page scripts run.'
+                }
               >
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-300">
                   <span>
@@ -684,8 +688,19 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
                   </span>
                   <span className="text-zinc-500">·</span>
                   <span>
-                    Applies to tabs, Peek previews, Lenore Mini and Easel captures. AudioContext,
-                    screen, timezone/locale and fonts are intentionally not spoofed.
+                    Mode:{' '}
+                    <span
+                      className="font-medium text-zinc-100"
+                      data-privacy-fingerprint-mode={privacy.fingerprintMode || 'standard'}
+                    >
+                      {privacy.fingerprintMode === 'extreme' ? 'Extreme' : 'Standard'}
+                    </span>
+                  </span>
+                  <span className="text-zinc-500">·</span>
+                  <span data-privacy-fingerprint-scope>
+                    {privacy.fingerprintMode === 'extreme'
+                      ? 'Applies to tabs, Peek previews, Lenore Mini and Easel captures. Extreme also alters AudioContext/analyser output, screen metrics, timezone and text measurements; it can break media players, CAPTCHAs and date/time pickers.'
+                      : 'Applies to tabs, Peek previews, Lenore Mini and Easel captures. AudioContext, screen, timezone/locale and fonts are intentionally left untouched.'}
                   </span>
                 </div>
               </Section>
