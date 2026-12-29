@@ -121,7 +121,7 @@ import {
 import { buildAssetUrl, unwrapAssetUrl } from './assets'
 import { buildPrivacyServices } from './privacy'
 import { configureDrm, getDrmStatus } from './drm'
-import { drmPromptForUrl, normalizeDismissedHosts } from './drmOptIn'
+import { drmPromptForUrl, hostnameOfUrl, normalizeDismissedHosts } from './drmOptIn'
 import { permissionManager, type SitePermissionAction, type SitePermissionId } from './permissions'
 import { attachPageContextMenu } from './contextMenu'
 import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
@@ -839,6 +839,16 @@ export class BrowserEngine {
   private findBarTotal = 0
   private findBarRequestId = 0
   /**
+   * Widevine opt-in card: its own native WebContentsView floating ABOVE the
+   * active page (never shell DOM, never shrinking the page). Created lazily
+   * when the main-process prompt decision is non-null; hidden on tab switch,
+   * navigation away, shell modals/popups or fullscreen. After Yes it stays
+   * mounted in restart-offer mode until Later/dismiss or the site changes.
+   */
+  private drmOptInView: WebContentsView | null = null
+  private drmOptInState: { host: string; name: string; restartOffered: boolean } | null = null
+  private drmOptInLoaded = false
+  /**
    * Local interstitial per tab webContents id, while that page is shown:
    * `cert` for failed certificate verification, `load` for failed main-frame
    * loads (DNS, refused connection, offline, blocked...). `dataUrl` identifies
@@ -895,6 +905,7 @@ export class BrowserEngine {
   /** Timestamp an interstitial was last shown per page WebContents id. */
   private interstitialShownAt = new Map<number, number>()
   private extensionPopupPreloadPath = join(__dirname, '../preload/extensionPopupPreload.js')
+  private drmOptInPreloadPath = join(__dirname, '../preload/drmOptInPreload.js')
   /** MV3 service-worker shim preload (registered per session, never a webContents preload). */
   private extServiceWorkerPreloadPath = join(
     __dirname,
@@ -4215,6 +4226,8 @@ export class BrowserEngine {
     // switch, sleep/wake, rule changes) without baking them into the snapshot.
     this.broadcastStats()
     this.broadcastShields()
+    // Widevine card follows the same prompt decision every broadcast carries.
+    this.syncDrmOptInCard()
     // Keep isActiveTab / tab list in sync for the sidebar media bar (no-op when
     // nothing about now-playing changed).
     this.pushMediaState(false)
@@ -4288,6 +4301,7 @@ export class BrowserEngine {
     send(this.extensionsMenuView?.webContents)
     send(this.downloadsPopupView?.webContents)
     send(this.findBarView?.webContents)
+    send(this.drmOptInView?.webContents)
     send(this.tabGroupMenuView?.webContents)
     send(this.fullscreenExitView?.webContents)
     for (const entry of this.lenoreMiniWindows.values()) {
@@ -4905,6 +4919,7 @@ export class BrowserEngine {
       this.peekView.setBounds({ x: 0, y: 0, width, height })
       this.peekView.setVisible(true)
       // Peek fullscreen has no exit affordance; any tab-fullscreen overlay goes.
+      this.drmOptInView?.setVisible(false)
       this.syncFullscreenExitOverlay(false)
       this.syncFloatingSidebar()
       this.syncDockedSidebarFlyout()
@@ -4926,6 +4941,7 @@ export class BrowserEngine {
           }
         }
         this.peekView?.setVisible(false)
+        this.drmOptInView?.setVisible(false)
         // Attach / raise the top-centre exit button above the fullscreen page.
         this.syncFullscreenExitOverlay(true)
         this.syncFloatingSidebar()
@@ -5023,6 +5039,8 @@ export class BrowserEngine {
     this.syncDockedSidebarFlyout()
     this.raiseExtensionsMenu()
     this.raiseFindBar()
+    this.syncDrmOptInCard()
+    this.raiseDrmOptInCard()
     this.notifyAutofillLayout()
   }
 
@@ -5047,6 +5065,7 @@ export class BrowserEngine {
       if (this.peekState.isOpen || this.overlayOpen || this.peekHtmlFullscreen) this.findBarView.setVisible(false)
       else this.layoutFindBar()
     }
+    if (this.drmOptInState) this.syncDrmOptInCard()
     if (this.htmlFullscreenTabId) this.syncVisibleViews()
     this.syncFloatingSidebar()
     if (this.dockedFlyoutState) this.layoutDockedSidebarFlyout()
@@ -12976,6 +12995,219 @@ export class BrowserEngine {
     }
     view.setBounds({ x, y, width, height })
     view.setVisible(true)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Widevine opt-in card (native overlay view above the active page)
+  // ---------------------------------------------------------------------------
+
+  /** Pushes the current card state to the card view (no-op until it loads). */
+  private pushDrmOptInState(): void {
+    const wc = this.drmOptInView?.webContents
+    if (!wc || wc.isDestroyed() || !this.drmOptInLoaded || !this.drmOptInState) return
+    try {
+      wc.send('lenore:drm-optin-state', this.drmOptInState)
+    } catch {
+      // view tearing down; syncDrmOptInCard covers the next show
+    }
+  }
+
+  /**
+   * Reconciles the card with the main-process prompt decision. Called from
+   * broadcastSnapshot (every navigation/tab switch/settings change) and from
+   * syncVisibleViews. Shows the card only while the decision is non-null
+   * (or a restart offer is pending after Yes on the same site/tab), hidden
+   * whenever a shell modal/popup/peek/fullscreen covers the page.
+   */
+  private syncDrmOptInCard(): void {
+    if (!this.mainWin || this.mainWin.isDestroyed()) return
+    const store = storeManager.get()
+    const prompt = this.drmOptInPromptForActiveTab(store.settings)
+    const covered =
+      this.overlayOpen || this.peekState.isOpen || this.shellPopupOpen || this.peekHtmlFullscreen || Boolean(this.htmlFullscreenTabId)
+    if (prompt && this.drmOptInState?.restartOffered && this.drmOptInState.host !== prompt.host) {
+      this.drmOptInState = null
+    }
+    const activeTabId = store.activeTabId ?? null
+    // Restart offer survives only while still on the prompted tab/site.
+    if (this.drmOptInState?.restartOffered) {
+      const tab = store.tabs.find((t) => t.id === activeTabId)
+      const stillOnSite = Boolean(tab && hostnameOfUrl(tab.url) === this.drmOptInState.host)
+      if (!stillOnSite) this.drmOptInState = null
+    }
+    // Covered (modal/popup/fullscreen): keep state, just hide - the card
+    // returns when the cover closes. Prompt state is recomputed from the
+    // active tab URL on the next sync anyway, so nothing goes stale.
+    if (covered && this.drmOptInState && !this.drmOptInState.restartOffered) {
+      this.drmOptInView?.setVisible(false)
+      return
+    }
+    const desired = prompt
+      ? { host: prompt.host, name: prompt.name, restartOffered: false }
+      : this.drmOptInState?.restartOffered
+        ? this.drmOptInState
+        : null
+    if (!desired) {
+      this.drmOptInState = null
+      // Send the clear BEFORE hiding: a message sent to an already-hidden
+      // view can be dropped, which would leave stale card DOM behind (the
+      // manual Later-click regression: click landed, host dismissed, but the
+      // restart-offer card stayed in the document).
+      this.pushDrmOptInHidden()
+      this.drmOptInView?.setVisible(false)
+      return
+    }
+    const changed =
+      !this.drmOptInState ||
+      this.drmOptInState.host !== desired.host ||
+      this.drmOptInState.name !== desired.name ||
+      this.drmOptInState.restartOffered !== desired.restartOffered
+    this.drmOptInState = desired
+    this.ensureDrmOptInView()
+    if (!this.drmOptInView) return
+    if (covered) {
+      this.drmOptInView.setVisible(false)
+      return
+    }
+    this.layoutDrmOptInCard()
+    if (changed) this.pushDrmOptInState()
+  }
+
+  private ensureDrmOptInView(): void {
+    if (this.drmOptInView && !this.drmOptInView.webContents.isDestroyed()) return
+    if (!this.mainWin || this.mainWin.isDestroyed()) return
+    const store = storeManager.get()
+    const view = new WebContentsView({
+      webPreferences: {
+        session: session.fromPartition('lenore-drm-optin'),
+        preload: this.drmOptInPreloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        nodeIntegrationInSubFrames: false,
+        sandbox: true,
+        spellcheck: false,
+        devTools: false,
+        webviewTag: false,
+        backgroundThrottling: false
+      }
+    })
+    view.setBackgroundColor('#09090b')
+    view.setBorderRadius(normalizeCornerRadius(store.settings.cornerRadius))
+    this.drmOptInView = view
+    this.drmOptInLoaded = false
+    const wc = view.webContents
+    wc.setWindowOpenHandler(() => ({ action: 'deny' }))
+    // Dedicated minimal preload + role: separate from the popup bridge and
+    // the vault overlay (own session, own channels, no window.lenore).
+    hardenPrivilegedWebContents(wc, { role: 'drm-optin', isAllowedUrl: this.isTrustedRendererUrl, denyAllPermissions: true })
+    wc.once('did-finish-load', () => {
+      if (wc.isDestroyed()) return
+      this.drmOptInLoaded = true
+      this.sendThemeTokensTo(wc)
+      this.pushDrmOptInState()
+      this.syncDrmOptInCard()
+    })
+    wc.on('destroyed', () => {
+      this.drmOptInLoaded = false
+      if (this.drmOptInView === view) this.drmOptInView = null
+    })
+    if (this.rendererUrl) {
+      void wc.loadURL(`${this.rendererUrl}?mode=drm-optin`).catch(() => this.destroyDrmOptInView())
+    } else {
+      void wc.loadFile(this.rendererHtmlPath, { query: { mode: 'drm-optin' } }).catch(() => this.destroyDrmOptInView())
+    }
+  }
+
+  private destroyDrmOptInView(): void {
+    if (this.drmOptInView) {
+      if (this.mainWin && !this.mainWin.isDestroyed()) {
+        try { this.mainWin.contentView.removeChildView(this.drmOptInView) } catch { /* ignore */ }
+      }
+      try {
+        if (!this.drmOptInView.webContents.isDestroyed()) this.drmOptInView.webContents.close()
+      } catch { /* ignore */ }
+      this.drmOptInView = null
+    }
+    this.drmOptInLoaded = false
+  }
+
+  /** Tells the card view to render nothing (state cleared in main). */
+  private pushDrmOptInHidden(): void {
+    const wc = this.drmOptInView?.webContents
+    if (!wc || wc.isDestroyed() || !this.drmOptInLoaded) return
+    try {
+      wc.send('lenore:drm-optin-state', { host: '', name: '', restartOffered: false })
+    } catch {
+      // view tearing down
+    }
+  }
+
+  /** Card intents (sender role drm-optin enforced in ipcPolicies). */
+  drmOptInYes(): void {
+    const st = this.drmOptInState
+    if (!st || st.restartOffered) return
+    this.drmOptInState = { ...st, restartOffered: true }
+    this.updateSettings({ drmPlayback: true })
+    this.pushDrmOptInState()
+    this.syncDrmOptInCard()
+  }
+
+  drmOptInNotNow(): void {
+    const store = storeManager.get()
+    const host = this.drmOptInState?.host
+    this.drmOptInState = null
+    if (host) {
+      this.updateSettings({
+        drmOptInDismissedHosts: [...(store.settings.drmOptInDismissedHosts ?? []), host]
+      })
+    }
+    this.syncDrmOptInCard()
+  }
+
+  async drmOptInRestartNow(): Promise<void> {
+    try { await this.flushForgetOnClose() } catch { /* ignore */ }
+    storeManager.saveImmediate()
+    app.relaunch()
+    app.exit(0)
+  }
+
+  /** Keeps the card on top: re-adds it as the last child so it paints above page views. */
+  private raiseDrmOptInCard(): void {
+    if (!this.mainWin || this.mainWin.isDestroyed() || !this.drmOptInView) return
+    if (!this.drmOptInState) return
+    if (this.mainWin.contentView.children.includes(this.drmOptInView)) {
+      this.mainWin.contentView.addChildView(this.drmOptInView)
+    }
+  }
+
+  private layoutDrmOptInCard(): void {
+    const view = this.drmOptInView
+    if (!view || !this.mainWin || this.mainWin.isDestroyed() || !this.drmOptInState) return
+    const cb = this.contentBounds
+    // Clamp inside BOTH the page area and the actual window content rect:
+    // contentBounds can momentarily lag a resize, and on displays smaller
+    // than the default window the page area can extend past the visible
+    // window - the card must always stay fully inside the window.
+    const wb = this.mainWin.getContentBounds()
+    // Also stay inside the display's visible work area: if the window
+    // itself extends past the screen edge (oversized default size on a
+    // small/scaled display), the card must still land on-screen.
+    const wa = screen.getDisplayMatching(wb).workArea
+    const winRight = Math.min(wb.x + wb.width, wa.x + wa.width)
+    const winBottom = Math.min(wb.y + wb.height, wa.y + wa.height)
+    const availW = Math.max(200, Math.min(cb.width, winRight - cb.x))
+    const width = Math.max(260, Math.min(380, availW - 24))
+    const height = width < 320 ? 208 : 172
+    const rightEdge = Math.min(cb.x + cb.width, winRight) - 12
+    const bottomEdge = Math.min(cb.y + cb.height, winBottom) - 12
+    const x = Math.max(cb.x + 8, Math.min(cb.x + cb.width - width - 12, rightEdge - width))
+    const y = Math.min(cb.y + 12, Math.max(cb.y + 8, bottomEdge - height))
+    if (!this.mainWin.contentView.children.includes(view)) {
+      this.mainWin.contentView.addChildView(view)
+    }
+    view.setBounds({ x, y, width, height })
+    view.setVisible(true)
+    this.raiseDrmOptInCard()
   }
 
   /** Live search as the user types in the Find bar. Empty text clears highlights. */

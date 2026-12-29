@@ -19,6 +19,7 @@ import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
  * - `page`            sandboxed web pages (webViewPreload: tabs, peek, mini page, capture)
  * - `vault-auth`      password-manager auth window (dedicated preload, vault-auth:* only)
  * - `vault-overlay`   password-manager autofill overlay window (no exposed bridge)
+ * - `drm-optin`       Widevine opt-in card view (dedicated minimal preload only)
  * - `unknown`         anything not registered; never allowed through a policy check
  */
 export type SenderRole =
@@ -29,6 +30,7 @@ export type SenderRole =
   | 'extension-popup'
   | 'vault-auth'
   | 'vault-overlay'
+  | 'drm-optin'
   | 'unknown'
 
 const roleByWebContentsId = new Map<number, SenderRole>()

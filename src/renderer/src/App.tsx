@@ -159,7 +159,7 @@ import { LenoreMiniView } from './components/LenoreMiniView'
 import { PasswordsSheet } from './components/PasswordsSheet'
 import { PeekFrame } from './components/PeekFrame'
 import { PrivacyPanel } from './components/PrivacyPanel'
-import { DrmOptInBanner } from './components/DrmOptInBanner'
+import { DrmOptInCard } from './components/DrmOptInCard'
 import { SettingsModal } from './components/SettingsModal'
 import { ShieldsPopup } from './components/ShieldsPopup'
 import { Sidebar } from './components/Sidebar'
@@ -215,6 +215,10 @@ export function App(): React.ReactElement {
     return <FindBar />
   }
 
+  if (mode === 'drm-optin') {
+    return <DrmOptInCard />
+  }
+
   if (mode === 'tab-group-menu') {
     return <TabGroupMenuView />
   }
@@ -248,12 +252,6 @@ const MainBrowserShell: React.FC = () => {
   const [boostsOpen, setBoostsOpen] = useState(false)
   const [atcOpen, setAtcOpen] = useState(false)
   const [privacyOpen, setPrivacyOpen] = useState(false)
-  // Keeps the Widevine opt-in banner mounted to offer the restart after Yes,
-  // even though the persisted pending flag flips off immediately.
-  const [drmOptInRestartOffered, setDrmOptInRestartOffered] = useState(false)
-  // Last prompted site name, kept so the post-Yes restart offer can still
-  // name the site after the prompt flag clears.
-  const lastDrmPromptNameRef = useRef<string | null>(null)
   const [passwordsOpen, setPasswordsOpen] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null)
   const [toast, setToast] = useState<{ text: string; kind: 'ok' | 'error' } | null>(null)
@@ -1463,6 +1461,7 @@ const MainBrowserShell: React.FC = () => {
             1-frame gaps while a view is being created. */}
         <div
           ref={viewportRef}
+          data-page-viewport
           data-split={inSplit ? 'true' : 'false'}
           className={`relative flex-1 min-h-0 ${inSplit ? 'flex' : ''}`}
         >
@@ -1658,35 +1657,9 @@ const MainBrowserShell: React.FC = () => {
         <PrivacyPanel accent={activeTheme.accent} onClose={() => setPrivacyOpen(false)} />
       )}
 
-      {(() => {
-        const prompt = shieldsState?.privacy.drmOptInPrompt
-        // Site-triggered (main process, active tab only): show the prompt, or
-        // keep it mounted after Yes to offer the restart. One banner max.
-        if ((!prompt && !drmOptInRestartOffered) || privacyOpen) return null
-        const siteName = prompt?.name ?? lastDrmPromptNameRef.current ?? 'This site'
-        if (prompt) lastDrmPromptNameRef.current = prompt.name
-        return (
-          <DrmOptInBanner
-            siteName={siteName}
-            restartOffered={drmOptInRestartOffered}
-            onYes={() => {
-              void window.lenore.updateSettings({ drmPlayback: true })
-              setDrmOptInRestartOffered(true)
-            }}
-            onDismiss={() => {
-              if (prompt) {
-                void window.lenore.updateSettings({
-                  drmOptInDismissedHosts: [
-                    ...(snapshot?.settings.drmOptInDismissedHosts ?? []),
-                    prompt.host
-                  ]
-                })
-              }
-              setDrmOptInRestartOffered(false)
-            }}
-          />
-        )
-      })()}
+      {/* Widevine opt-in card is a native overlay view owned by main (above the
+          page, floating - never in this shell DOM, which sits UNDER the native
+          page views). Main shows/hides it from the same drmOptInPrompt decision. */}
 
       {passwordsOpen && (
         <PasswordsSheet onClose={() => setPasswordsOpen(false)} onToast={showToast} />
