@@ -28,6 +28,7 @@ export type PrivilegedRole =
   | 'extension-popup'
   | 'vault-auth'
   | 'vault-overlay'
+  | 'drm-optin'
 
 const lastWarnAt = new Map<string, number>()
 const WARN_INTERVAL_MS = 5000

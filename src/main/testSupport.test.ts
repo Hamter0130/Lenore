@@ -18,7 +18,8 @@ export const TEST_BUILD_MARKERS = [
   'LENORE_E2E_EXPORT_PATH',
   'LENORE_E2E_VAULT_FAULT',
   'LENORE_E2E_POWER_CONTROL',
-  'LENORE_E2E_CSV_IMPORT_PATH'
+  'LENORE_E2E_CSV_IMPORT_PATH',
+  'LENORE_E2E_DRM_HOSTS'
 ] as const
 
 export const isTestBuild: TestSupport['isTestBuild'] = true
@@ -82,6 +83,24 @@ export const pickExportPathOverride: TestSupport['pickExportPathOverride'] = (
     // Not an existing directory: treat the value as the target file path.
   }
   return value
+}
+
+export const drmExtraSiteHosts: TestSupport['drmExtraSiteHosts'] = () => {
+  // Test-only: lets E2E scenarios stand in fake HTTPS hosts for real DRM
+  // sites. Entries are "host" or "host=Name"; production always returns [].
+  const raw = process.env[TEST_BUILD_MARKERS[9]]
+  if (!raw) return []
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const [host, name] = entry.split('=')
+      const h = (host || '').trim().toLowerCase()
+      const n = (name || '').trim() || h
+      return h ? { host: h, name: n } : null
+    })
+    .filter((x): x is { host: string; name: string } => x !== null)
 }
 
 export const pickCsvPathOverride: TestSupport['pickCsvPathOverride'] = () => {

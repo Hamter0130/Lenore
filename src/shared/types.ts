@@ -840,6 +840,13 @@ export interface BrowserSettings {
    * update connection). Turning it on fetches/refreshes the CDM on demand.
    */
   drmPlayback?: boolean
+  /**
+   * Widevine opt-in prompt (see src/main/drmOptIn.ts). The prompt is shown
+   * only on known protected-playback sites; "Not now" records that exact
+   * hostname here so that site never prompts again. Other listed sites still
+   * can, and the Privacy panel switch always works.
+   */
+  drmOptInDismissedHosts?: string[]
   /** Block WebRTC IP leaks & telemetry pings */
   lenorePrivacyHardening: boolean
   /** DNS mode: 'system' (OS resolver, default) or 'secure' (DNS-over-HTTPS only) */
@@ -1316,6 +1323,14 @@ export interface PrivacyBlockedDomain {
 }
 
 /** Everything the Privacy Transparency panel shows. Names and counts only. */
+/** Widevine opt-in prompt target for the active tab (see src/main/drmOptIn.ts DRM_SITES). */
+export interface DrmOptInPrompt {
+  /** Exact hostname of the active tab's site (e.g. open.spotify.com). */
+  host: string
+  /** Friendly service name (e.g. Spotify). */
+  name: string
+}
+
 export interface PrivacyPanelState {
   /** Network requests blocked in live views this session (uBO page stores + native fallback) */
   blockedRequests: number
@@ -1337,6 +1352,15 @@ export interface PrivacyPanelState {
   drmInstalling: boolean
   /** Enabling DRM needs a restart before the component updater can run */
   drmRestartRequired: boolean
+  /** Last CDM install error, so the Privacy panel can show a failed state */
+  drmError: string | null
+  /**
+   * Widevine opt-in prompt for the ACTIVE tab, decided in the main process
+   * from the tab's real URL: non-null only while DRM is off, the active tab's
+   * exact hostname is a known protected-playback site, and that host was not
+   * dismissed with "Not now". Null otherwise (no duplicates, no other tabs).
+   */
+  drmOptInPrompt: DrmOptInPrompt | null
   /** Whether tracking-parameter stripping is enabled by default */
   stripTrackingParams: boolean
   /** Tracking parameters stripped this session (names only, never full URLs) */

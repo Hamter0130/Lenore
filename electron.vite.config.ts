@@ -58,6 +58,8 @@ export default defineConfig({
           vaultAuthPreload: resolve(__dirname, 'src/preload/vaultAuthPreload.ts'),
           // Isolated, expose-nothing preload for the autofill overlay window.
           vaultOverlayPreload: resolve(__dirname, 'src/preload/vaultOverlayPreload.ts'),
+          // Minimal dedicated preload for the Widevine opt-in card view only.
+          drmOptInPreload: resolve(__dirname, 'src/preload/drmOptInPreload.ts'),
           // MV3 service-worker shim (registered per session via
           // registerPreloadScript type:'service-worker'); never a webContents preload.
           extensionServiceWorkerPreload: resolve(

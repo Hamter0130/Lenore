@@ -627,10 +627,224 @@ async function searchField(ctx) {
   }
 }
 
+
+const DRM_TEST_ENV = { LENORE_E2E_DRM_HOSTS: "localhost=DRM Test Site" };
+
+// The Widevine card is a native overlay VIEW (mode=drm-optin), not shell DOM:
+// the shell renderer paints UNDER the native page views, so these helpers
+// connect to the card's own CDP target. They FAIL if the card is covered or
+// missing (no banner element, zero-size buttons, or a click that misses).
+async function drmCard(port) {
+  return A.connectTarget(port, (u) => u.includes('mode=drm-optin'), { label: 'drm-optin card target', timeout: 15000 });
+}
+
+async function drmCardRect(card, selector) {
+  const raw = await card.eval(
+    "(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el) return 'null'; const r = el.getBoundingClientRect(); return JSON.stringify({ x: r.x, y: r.y, width: r.width, height: r.height, text: el.textContent }); })()"
+  );
+  return raw && raw !== 'null' ? JSON.parse(raw) : null;
+}
+
+async function waitDrmCard(card, label) {
+  return waitFor(
+    async () => {
+      const r = await drmCardRect(card, '[data-drm-optin-banner]');
+      return r && r.width > 0 && r.height > 0 ? r : null;
+    },
+    { label: label || 'drm card visible', timeout: 15000 }
+  );
+}
+
+async function drmCardCount(card) {
+  return card.eval("document.querySelectorAll('[data-drm-optin-banner]').length");
+}
+
+async function drmClick(card, selector, label) {
+  const r = await drmCardRect(card, selector);
+  assert.ok(r && r.width > 0 && r.height > 0, (label || selector) + ' must be fully visible (covered-card regression)');
+  await card.click(r.x + r.width / 2, r.y + r.height / 2);
+}
+
+async function drmShellBannerCount(shell) {
+  return shell.eval("document.querySelectorAll('[data-drm-optin-banner]').length");
+}
+
+// Page viewport rect in the shell (the native page view sits exactly on it):
+// the card must NOT change it (floating, no shrink) and must fit the window.
+async function shellViewportRect(shell) {
+  const raw = await shell.eval("(() => { const el = document.querySelector('[data-page-viewport], [class*=viewport]'); return el ? JSON.stringify((() => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()) : 'null'; })()");
+  return raw && raw !== 'null' ? JSON.parse(raw) : null;
+}
+
+
+async function waitForDrmPrompt(shell, label) {
+  return waitFor(
+    async () => {
+      const p = await shell.eval('window.lenore.getPrivacyState().then((x) => x.drmOptInPrompt)');
+      return p || null;
+    },
+    { label: label || "drm opt-in prompt", timeout: 20000 }
+  );
+}
+
+async function waitTabUrlPrefix(shell, prefix, label) {
+  return waitFor(async () => {
+    const snap = await A.snapshot(shell);
+    const tab = snap.tabs.find((t) => t.id === snap.activeTabId);
+    return tab && tab.url && tab.url.startsWith(prefix) ? tab.url : null;
+  }, { label: label || ("tab url " + prefix), timeout: 15000 });
+}
+
+async function waitNoDrmPrompt(shell, label) {
+  await waitFor(
+    async () => {
+      const p = await shell.eval('window.lenore.getPrivacyState().then((x) => x.drmOptInPrompt)');
+      return !p;
+    },
+    { label: label || "no drm prompt", timeout: 15000 }
+  );
+}
+
+async function drmOptIn(ctx) {
+  const s = await H.startApp(ctx, 'drm-optin', { env: DRM_TEST_ENV });
+  let card = null;
+  try {
+    // No first-launch popup: fresh profile on home shows nothing. The card
+    // must never be shell DOM (covered-by-page regression guard).
+    await sleep(1800);
+    assert.equal(await drmShellBannerCount(s.shell), 0, "no shell banner on first launch");
+    assert.equal((await s.shell.eval("window.lenore.getPrivacyState()")).drmOptInPrompt, null);
+
+    // Ordinary unlisted host (127.0.0.1): never prompts.
+    await A.navigateActive(s.shell, "https://127.0.0.1:18080/drm-page");
+    await sleep(1500);
+    assert.equal(await drmShellBannerCount(s.shell), 0, "ordinary host shows no card");
+    assert.equal((await s.shell.eval("window.lenore.getPrivacyState()")).drmOptInPrompt, null);
+
+    // Listed site (test host localhost): native card appears ABOVE the page.
+    // Page viewport must be identical with/without the card (no shrink).
+    const vpBefore = await shellViewportRect(s.shell);
+    await A.navigateActive(s.shell, "https://localhost:8443/drm-page");
+    const prompt = await waitForDrmPrompt(s.shell, "prompt on listed site");
+    assert.equal(prompt.host, "localhost");
+    assert.equal(prompt.name, "DRM Test Site");
+    card = await drmCard(s.port);
+    const rect = await waitDrmCard(card, "card visible above page");
+    assert.ok(rect.width > 200 && rect.height > 80, "card has real size, not covered: " + JSON.stringify(rect));
+    await sleep(800);
+    assert.equal(await drmCardCount(card), 1, "exactly one card, no duplicates");
+    assert.equal(await drmShellBannerCount(s.shell), 0, "card is never shell DOM");
+    const vpDuring = await shellViewportRect(s.shell);
+    assert.ok(vpBefore && vpDuring, "viewport rects readable");
+    assert.equal(vpDuring.height, vpBefore.height, "page must NOT shrink while card is up");
+    assert.equal(vpDuring.y, vpBefore.y, "page top must NOT move for the card");
+    // Both buttons fully visible inside the card (covered-card regression).
+    for (const sel of ['[data-drm-optin-yes]', '[data-drm-optin-no]']) {
+      const b = await drmCardRect(card, sel);
+      assert.ok(b && b.width > 0 && b.height > 0, sel + " visible");
+      assert.ok(b.x >= rect.x && b.y >= rect.y && b.x + b.width <= rect.x + rect.width + 1 && b.y + b.height <= rect.y + rect.height + 1, sel + " inside card bounds");
+    }
+    assert.ok((await card.eval("document.querySelector('[data-drm-optin-banner]').textContent")).includes("DRM Test Site"));
+
+    // Ordinary -> listed and listed -> ordinary follow the ACTIVE tab URL.
+    // (Direct navigations: a 302 crossing hosts does not commit a new
+    // document in this harness; the store-URL decision covers redirects.)
+    await A.navigateActive(s.shell, "http://127.0.0.1:18080/drm-page");
+    await waitNoDrmPrompt(s.shell, "no prompt on ordinary");
+    await waitFor(async () => (await drmCardCount(card)) === 0 || !(await drmCardRect(card, '[data-drm-optin-banner]')), { label: "card hides on ordinary", timeout: 10000 });
+    await A.navigateActive(s.shell, "https://localhost:8443/drm-page");
+    assert.equal((await waitForDrmPrompt(s.shell, "prompt after navigating to listed")).host, "localhost");
+    await waitDrmCard(card, "card returns on listed");
+    await A.navigateActive(s.shell, "http://127.0.0.1:18080/drm-page");
+    await waitNoDrmPrompt(s.shell, "prompt clears on ordinary");
+    await waitFor(async () => !(await drmCardRect(card, '[data-drm-optin-banner]')), { label: "card clears on ordinary", timeout: 10000 });
+
+    // Two tabs: card only for the ACTIVE listed tab.
+    const tabListedId = await A.navigateActive(s.shell, "https://localhost:8443/drm-page");
+    await waitForDrmPrompt(s.shell, "prompt before second tab");
+    await waitDrmCard(card, "card on listed tab");
+    await A.newTab(s.shell, "https://127.0.0.1:18080/drm-page");
+    await waitNoDrmPrompt(s.shell, "no prompt while ordinary tab active");
+    await waitFor(async () => !(await drmCardRect(card, '[data-drm-optin-banner]')), { label: "card hidden on ordinary tab", timeout: 10000 });
+    await s.shell.eval("window.lenore.activateTab(" + JSON.stringify(tabListedId) + ")");
+    assert.equal((await waitForDrmPrompt(s.shell, "prompt returns on listed tab")).host, "localhost");
+    await waitDrmCard(card, "card returns on listed tab");
+
+    // Not now via a REAL mouse click on the card: downloads nothing,
+    // dismisses only this host, persists across relaunch.
+    await drmClick(card, '[data-drm-optin-no]', "Not now");
+    await waitNoDrmPrompt(s.shell, "dismissed after Not now");
+    await waitFor(async () => !(await drmCardRect(card, '[data-drm-optin-banner]')), { label: "card gone after Not now", timeout: 10000 });
+    let privacy = await s.shell.eval("window.lenore.getPrivacyState()");
+    assert.equal(privacy.drmPlayback, false, "Not now must not enable DRM");
+    assert.equal(privacy.drmOptInPrompt, null);
+    const snapAfterNo = JSON.parse(await s.shell.eval("window.lenore.getSnapshot().then((x) => JSON.stringify(x.settings))"));
+    assert.ok(Array.isArray(snapAfterNo.drmOptInDismissedHosts) && snapAfterNo.drmOptInDismissedHosts.includes("localhost"), "dismissal persisted for this host");
+    await sleep(1000);
+    assert.ok(!(await drmCardRect(card, '[data-drm-optin-banner]')), "card must not reappear in-session");
+
+    // Dismissed host stays quiet via redirect (per-second-host prompting is
+    // covered by unit tests; fake hosts share one hostname here).
+    await A.navigateActive(s.shell, "http://127.0.0.1:18080/drm-redir-to-listed");
+    await sleep(1500);
+    assert.equal((await s.shell.eval("window.lenore.getPrivacyState()")).drmOptInPrompt, null, "dismissed host stays quiet via redirect");
+
+    // Relaunch same profile: dismissal survives, nothing downloaded, no popup.
+    try { card.close() } catch {}
+    try { s.tracker.close() } catch {}
+    try { s.shell.close() } catch {}
+    try { A.killProfileProcesses(s.prof.marker) } catch {}
+    await sleep(600);
+    const s2 = await H.relaunch(ctx, s, { env: DRM_TEST_ENV });
+    try {
+      await A.navigateActive(s2.shell, "https://localhost:8443/drm-page");
+      await sleep(2000);
+      assert.equal(await drmShellBannerCount(s2.shell), 0, "dismissed site stays quiet after relaunch");
+      const privacy2 = await s2.shell.eval("window.lenore.getPrivacyState()");
+      assert.equal(privacy2.drmPlayback, false);
+      assert.equal(privacy2.drmOptInPrompt, null);
+    } finally {
+      await H.stopApp(s2);
+    }
+  } finally {
+    if (card) { try { card.close() } catch {} }
+    if (s.app && A.isAlive(s.app)) { try { await H.stopApp(s) } catch {} }
+  }
+}
+
+async function drmOptInYes(ctx) {
+  const s = await H.startApp(ctx, 'drm-optin-yes', { env: DRM_TEST_ENV });
+  let card = null;
+  try {
+    const tabId = await A.navigateActive(s.shell, "https://localhost:8443/drm-page");
+    assert.ok(tabId);
+    const prompt = await waitForDrmPrompt(s.shell, "prompt on listed site (yes path)");
+    assert.equal(prompt.host, "localhost");
+    card = await drmCard(s.port);
+    await waitDrmCard(card, "card (yes path)");
+    // Real mouse click on Yes (fails if the card is covered by the page).
+    await drmClick(card, '[data-drm-optin-yes]', "Yes, enable");
+    const restartBtn = await waitFor(async () => await drmCardRect(card, '[data-drm-optin-restart]'), { label: "restart offer after Yes", timeout: 10000 });
+    assert.ok(restartBtn.width > 0 && restartBtn.height > 0, "Restart now fully visible");
+    const privacy = await s.shell.eval("window.lenore.getPrivacyState()");
+    assert.equal(privacy.drmPlayback, true, "Yes enables drmPlayback");
+    assert.equal(privacy.drmOptInPrompt, null, "no prompt while DRM on");
+    assert.match((await drmCardRect(card, '[data-drm-optin-restart]')).text, /Restart now/);
+    // Later (real click) hides the restart offer without turning DRM off.
+    await drmClick(card, '[data-drm-optin-later]', "Later");
+    await waitFor(async () => !(await drmCardRect(card, '[data-drm-optin-restart]')), { label: "card gone after Later", timeout: 10000 });
+    assert.equal((await s.shell.eval("window.lenore.getPrivacyState()")).drmPlayback, true);
+  } finally {
+    if (card) { try { card.close() } catch {} }
+    await H.stopApp(s);
+  }
+}
 export const CORE_SCENARIOS = [
   { name: 'wrong-origins', run: wrongOrigins, watchdogMs: 180000 },
   { name: 'iframes', run: iframes, watchdogMs: 150000 },
   { name: 'navigation-during-fill', run: navigationDuringFill, watchdogMs: 180000 },
   { name: 'autofill-suggestions', run: autofillSuggestions, watchdogMs: 150000 },
-  { name: 'search-field', run: searchField, watchdogMs: 150000 }
+  { name: 'search-field', run: searchField, watchdogMs: 150000 },
+  { name: 'drm-optin', run: drmOptIn, watchdogMs: 180000 },
+  { name: 'drm-optin-yes', run: drmOptInYes, watchdogMs: 150000 }
 ]

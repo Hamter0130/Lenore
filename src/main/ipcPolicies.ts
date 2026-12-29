@@ -44,6 +44,9 @@ const VAULT_AUTH_ONLY: Policy = ['vault-auth']
 /** Dedicated password-manager autofill overlay window only. */
 const VAULT_OVERLAY_ONLY: Policy = ['vault-overlay']
 
+/** Widevine opt-in card view only (dedicated minimal preload). */
+const DRM_OPTIN_ONLY: Policy = ['drm-optin']
+
 // --- Channel allowlist ------------------------------------------------------
 
 export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
@@ -51,7 +54,7 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   // syncs the snapshot and resolved theme tokens. No page view can reach them
   // because the webview preload exposes no bridge.
   'lenore:get-snapshot': BRIDGE_VIEWS,
-  'lenore:get-theme-tokens': BRIDGE_VIEWS,
+  'lenore:get-theme-tokens': ['shell', 'overlay', 'popup', 'drm-optin'],
   // PERF-01 collection reads: full copies used to (re)baseline the incremental
   // history / downloads state in the shell, floating sidebar and downloads popover.
   'lenore:get-downloads': BRIDGE_VIEWS,
@@ -271,6 +274,12 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'lenore:find-query': POPUP_ONLY,
   'lenore:find-step': POPUP_ONLY,
   'lenore:close-find-bar': POPUP_ONLY,
+
+  // Widevine opt-in card (native view above the page; main applies Yes /
+  // Not-now / Restart to the prompt it currently shows, renderer sends no host)
+  'lenore:drm-optin-yes': DRM_OPTIN_ONLY,
+  'lenore:drm-optin-not-now': DRM_OPTIN_ONLY,
+  'lenore:drm-optin-restart-now': DRM_OPTIN_ONLY,
 
   // Password manager (v1, local only). The two roles are mutually exclusive:
   // the shell never receives the master password and the auth window never

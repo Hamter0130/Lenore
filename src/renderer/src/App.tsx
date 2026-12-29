@@ -159,6 +159,7 @@ import { LenoreMiniView } from './components/LenoreMiniView'
 import { PasswordsSheet } from './components/PasswordsSheet'
 import { PeekFrame } from './components/PeekFrame'
 import { PrivacyPanel } from './components/PrivacyPanel'
+import { DrmOptInCard } from './components/DrmOptInCard'
 import { SettingsModal } from './components/SettingsModal'
 import { ShieldsPopup } from './components/ShieldsPopup'
 import { Sidebar } from './components/Sidebar'
@@ -212,6 +213,10 @@ export function App(): React.ReactElement {
 
   if (mode === 'find-bar') {
     return <FindBar />
+  }
+
+  if (mode === 'drm-optin') {
+    return <DrmOptInCard />
   }
 
   if (mode === 'tab-group-menu') {
@@ -1456,6 +1461,7 @@ const MainBrowserShell: React.FC = () => {
             1-frame gaps while a view is being created. */}
         <div
           ref={viewportRef}
+          data-page-viewport
           data-split={inSplit ? 'true' : 'false'}
           className={`relative flex-1 min-h-0 ${inSplit ? 'flex' : ''}`}
         >
@@ -1650,6 +1656,10 @@ const MainBrowserShell: React.FC = () => {
       {privacyOpen && (
         <PrivacyPanel accent={activeTheme.accent} onClose={() => setPrivacyOpen(false)} />
       )}
+
+      {/* Widevine opt-in card is a native overlay view owned by main (above the
+          page, floating - never in this shell DOM, which sits UNDER the native
+          page views). Main shows/hides it from the same drmOptInPrompt decision. */}
 
       {passwordsOpen && (
         <PasswordsSheet onClose={() => setPasswordsOpen(false)} onToast={showToast} />

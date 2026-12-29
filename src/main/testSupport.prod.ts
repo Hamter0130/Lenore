@@ -25,4 +25,6 @@ export const registerTestControl: TestSupport['registerTestControl'] = () => {
   // Intentionally empty: production builds have no test control channel.
 }
 
+export const drmExtraSiteHosts: TestSupport['drmExtraSiteHosts'] = () => []
+
 export const wrapVaultFs: TestSupport['wrapVaultFs'] = (fs) => fs

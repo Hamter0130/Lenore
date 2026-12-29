@@ -318,6 +318,17 @@ function handler(req, res) {
   if (url.pathname === '/iframe') {
     return send(page({ title: 'Acme Account', body: IFRAME_BODY, script: IFRAME_SCRIPT }))
   }
+  if (url.pathname === '/drm-redir-to-listed') {
+    res.writeHead(302, { location: 'https://localhost:8443/drm-page' })
+    return res.end()
+  }
+  if (url.pathname === '/drm-redir-to-ordinary') {
+    res.writeHead(302, { location: 'http://127.0.0.1:18080/drm-page' })
+    return res.end()
+  }
+  if (url.pathname === '/drm-page') {
+    return send(page({ title: 'DRM test page', body: '<main><h1>DRM test page</h1></main>' }))
+  }
   if (url.pathname === '/done') {
     return send(page({ title: 'Done', body: DONE_BODY, script: DONE_SCRIPT }))
   }

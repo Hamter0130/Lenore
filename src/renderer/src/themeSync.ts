@@ -49,8 +49,18 @@ export function applyThemeTokens(payload: ThemeTokenPayload | null | undefined):
  * window between preload evaluation and main's first broadcast.
  */
 export function installThemeTokenSync(): void {
-  if (typeof window === 'undefined' || !window.lenore) return
-  const { onThemeTokens, getThemeTokens } = window.lenore
+  if (typeof window === 'undefined') return
+  // The Widevine card view runs a minimal dedicated preload (window.drmOptIn,
+  // no window.lenore); it relays theme tokens the same way.
+  const api = (window.lenore ??
+    (window as unknown as { drmOptIn?: unknown }).drmOptIn) as
+    | {
+        onThemeTokens?: (cb: (payload: ThemeTokenPayload) => void) => () => void
+        getThemeTokens?: () => Promise<ThemeTokenPayload>
+      }
+    | undefined
+  if (!api) return
+  const { onThemeTokens, getThemeTokens } = api
   if (typeof onThemeTokens === 'function') {
     onThemeTokens((payload) => applyThemeTokens(payload))
   }

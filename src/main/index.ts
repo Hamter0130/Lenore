@@ -1137,6 +1137,11 @@ function registerIpc(eng: BrowserEngine): void {
     eng.findStep(Boolean(payload?.forward))
   )
   on('lenore:close-find-bar', () => eng.closeFindBar())
+  // Widevine opt-in card (dedicated drm-optin role; main applies each intent
+  // to the prompt it currently shows - the renderer never sends a host).
+  on('lenore:drm-optin-yes', () => eng.drmOptInYes())
+  on('lenore:drm-optin-not-now', () => eng.drmOptInNotNow())
+  on('lenore:drm-optin-restart-now', () => void eng.drmOptInRestartNow())
   on('lenore:cert-action', (e, action: string) =>
     eng.handleCertAction(e.sender, String(action ?? ''))
   )

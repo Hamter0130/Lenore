@@ -35,6 +35,8 @@ export interface TestSupport {
   pickCsvPathOverride(): string | null
   /** Register callbacks driven by the test launcher control channel (no-op in production). */
   registerTestControl(handlers: TestControlHandlers): void
+  /** Extra exact hostnames treated as DRM sites (test builds only; [] in production). */
+  drmExtraSiteHosts(): Array<{ host: string; name: string }>
   /** Wrap the real vault filesystem with fault/crash injection (identity in production). */
   wrapVaultFs(fs: VaultFs): VaultFs
 }
