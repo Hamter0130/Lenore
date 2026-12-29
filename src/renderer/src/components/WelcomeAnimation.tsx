@@ -381,12 +381,12 @@ export function WelcomeAnimation({
       last = now
       if (start === null) start = now
       const t = still ? 9 : (now - start) / 1000
-      goal = t > 0.9 ? 1 : 0
+      goal = t > 0.55 ? 1 : 0
       if (still) {
         p = 1
         v = 0
       }
-      const m = still ? 1 : Math.max(0, Math.min(1, (t - 2.9) / 1.4))
+      const m = still ? 1 : Math.max(0, Math.min(1, (t - 1.6) / 0.85))
       for (let n = 0; n < 4; n++) {
         v += (64 * (goal - p) - 16 * v) * (dt / 4)
         p += (v * dt) / 4
@@ -415,7 +415,7 @@ export function WelcomeAnimation({
         })
       }
       if (m) drawTag(m)
-      if (t < 4.5) {
+      if (t < 2.6) {
         raf = requestAnimationFrame(frame)
       } else {
         onDoneRef.current?.()

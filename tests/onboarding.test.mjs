@@ -693,10 +693,10 @@ test('welcome animation matches the reference timing and stops after one pass', 
   assert.match(anim, /const k = ease\(\(m - 0\.018 \* i\) \/ \(1 - 0\.018 \* \(T\.length - 1\)\)\)/)
   // Reference spring/timing constants.
   assert.match(anim, /const t = still \? 9 : \(now - start\) \/ 1000/)
-  assert.match(anim, /goal = t > 0\.9 \? 1 : 0/)
-  assert.match(anim, /const m = still \? 1 : Math\.max\(0, Math\.min\(1, \(t - 2\.9\) \/ 1\.4\)\)/)
+  assert.match(anim, /goal = t > 0\.55 \? 1 : 0/)
+  assert.match(anim, /const m = still \? 1 : Math\.max\(0, Math\.min\(1, \(t - 1\.6\) \/ 0\.85\)\)/)
   assert.match(anim, /v \+= \(64 \* \(goal - p\) - 16 \* v\) \* \(dt \/ 4\)/)
-  assert.match(anim, /t < 4\.5/)
+  assert.match(anim, /t < 2\.6/)
   assert.match(anim, /prefers-reduced-motion: reduce/)
   // The loop stops (no replay on click/keys) and there is no brown demo backdrop.
   assert.doesNotMatch(anim, /addEventListener\('click'|addEventListener\('keydown'|Press Enter to replay/)
