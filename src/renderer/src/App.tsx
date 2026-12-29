@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { lazy, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -146,10 +146,6 @@ const UrlSecurityBadge: React.FC<{ url: string | undefined }> = ({ url }) => {
   )
 }
 
-import { AirTrafficModal } from './components/AirTrafficModal'
-import { BoostsModal } from './components/BoostsModal'
-import { CommandBar } from './components/CommandBar'
-import { CaseFilesView } from './components/CaseFilesView'
 import { useEaselMigration } from './useEaselMigration'
 import { ExtensionsMenu, TopBarExtensions } from './components/ExtensionsMenu'
 import { FloatingSidebarView } from './components/FloatingSidebarView'
@@ -158,17 +154,13 @@ import { HomePage } from './components/HomePage'
 import { LenoreMiniView } from './components/LenoreMiniView'
 import { PasswordsSheet } from './components/PasswordsSheet'
 import { PeekFrame } from './components/PeekFrame'
-import { PrivacyPanel } from './components/PrivacyPanel'
 import { DrmOptInCard } from './components/DrmOptInCard'
-import { SettingsModal } from './components/SettingsModal'
 import { FirstRunWizard } from './components/FirstRunWizard'
 import { formatShortcutHint } from '../../shared/shortcutRegistry'
 import { shouldShowFirstRun } from '../../shared/onboarding'
 import { SETUP_EXIT_RESIZE_MS } from '../../shared/windowState'
-import { ShieldsPopup } from './components/ShieldsPopup'
 import { Sidebar } from './components/Sidebar'
 import { FuturisticSidebar } from './components/FuturisticSidebar'
-import { ThemeStudioModal } from './components/ThemeStudioModal'
 import {
   FUTURISTIC_SIDEBAR_WIDTH,
   getSidebarPanelWidth,
@@ -176,12 +168,41 @@ import {
 } from '../../shared/sidebarStyle'
 import { TopBarTabs } from './components/TopBarTabs'
 import { NotchTabStrip } from './components/NotchTabStrip'
-import { DownloadsPopover } from './components/DownloadsPopover'
 import { DownloadsButton } from './components/DownloadsButton'
 import { FindBar } from './components/FindBar'
 import { TabGroupMenuView } from './components/TabGroupMenuView'
 import { FullscreenExitView } from './components/FullscreenExitView'
 import { SPACE_ICON_CHOICES } from './components/SpaceEditPopover'
+
+// PERF: overlays and modals that are closed on startup are split out of the
+// shell bundle and parsed only when the user actually opens them.
+const AirTrafficModal = lazy(() =>
+  import('./components/AirTrafficModal').then((m) => ({ default: m.AirTrafficModal }))
+)
+const BoostsModal = lazy(() =>
+  import('./components/BoostsModal').then((m) => ({ default: m.BoostsModal }))
+)
+const CommandBar = lazy(() =>
+  import('./components/CommandBar').then((m) => ({ default: m.CommandBar }))
+)
+const CaseFilesView = lazy(() =>
+  import('./components/CaseFilesView').then((m) => ({ default: m.CaseFilesView }))
+)
+const PrivacyPanel = lazy(() =>
+  import('./components/PrivacyPanel').then((m) => ({ default: m.PrivacyPanel }))
+)
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+)
+const ThemeStudioModal = lazy(() =>
+  import('./components/ThemeStudioModal').then((m) => ({ default: m.ThemeStudioModal }))
+)
+const ShieldsPopup = lazy(() =>
+  import('./components/ShieldsPopup').then((m) => ({ default: m.ShieldsPopup }))
+)
+const DownloadsPopover = lazy(() =>
+  import('./components/DownloadsPopover').then((m) => ({ default: m.DownloadsPopover }))
+)
 
 // Shared with the profile editor so New Space and Edit profile offer the same icons.
 const SPACE_EMOJIS = SPACE_ICON_CHOICES

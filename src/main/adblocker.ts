@@ -1,8 +1,7 @@
 import { app, webContents, type Session, type WebContents } from 'electron'
 import { existsSync, promises as fs } from 'node:fs'
 import { join } from 'node:path'
-import { ElectronBlocker } from '@ghostery/adblocker-electron'
-import { fetch } from 'undici'
+import type { ElectronBlocker } from '@ghostery/adblocker-electron'
 import { getDataDir, storeManager } from './store'
 import { permissionManager } from './permissions'
 import { applyPrivacyHardeningHeaders } from './headerHygiene'
@@ -78,8 +77,15 @@ class AdblockManager {
     if (!this.blockerReady) {
       this.blockerReady = (async () => {
         try {
+          // Loaded on demand: the native fallback blocker is only used when
+          // uBlock Origin is off, and both packages cost hundreds of ms to
+          // require at main-process startup.
+          const { ElectronBlocker: NativeBlocker } = await import(
+            '@ghostery/adblocker-electron'
+          )
+          const { fetch } = await import('undici')
           const cachePath = join(getDataDir(), 'native-adblocker.bin')
-          const blocker = await ElectronBlocker.fromPrebuiltAdsAndTracking(
+          const blocker = await NativeBlocker.fromPrebuiltAdsAndTracking(
             fetch as unknown as typeof globalThis.fetch,
             {
               path: cachePath,

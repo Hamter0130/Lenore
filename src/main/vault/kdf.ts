@@ -3,7 +3,6 @@
 // scrypt implementation. No synchronous KDF is exposed on this path.
 
 import { randomBytes, scrypt as scryptCallback } from 'node:crypto'
-import { Algorithm, Version, hashRaw } from '@node-rs/argon2'
 import { VaultError, isVaultError } from './errors.ts'
 import {
   KEY_BYTES,
@@ -58,6 +57,9 @@ export async function deriveKey(
   let key: Buffer
   if (spec.name === 'argon2id') {
     try {
+      // Lazy: the native Argon2 binding is only needed when a vault actually
+      // derives a key, so unlock/auth latency pays for it instead of browser startup.
+      const { Algorithm, Version, hashRaw } = await import('@node-rs/argon2')
       const raw = await hashRaw(
         password,
         {

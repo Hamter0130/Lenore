@@ -1,12 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { session, type Extension, type Session } from 'electron'
-import {
-  installChromeWebStore,
-  installExtension,
-  loadAllExtensions,
-  uninstallExtension
-} from 'electron-chrome-web-store'
 import { getDataDir, storeManager } from './store'
 import {
   actionKindOf,
@@ -25,6 +19,24 @@ import type {
 } from '../shared/types'
 
 export type { ExtensionActionInfo }
+
+type ChromeWebStoreModule = typeof import('electron-chrome-web-store')
+
+let chromeWebStoreModule: Promise<ChromeWebStoreModule> | null = null
+
+/**
+ * electron-chrome-web-store loads on first use: its module init is only
+ * needed once a Space actually loads extensions, not during browser startup.
+ */
+function chromeWebStore(): Promise<ChromeWebStoreModule> {
+  if (!chromeWebStoreModule) {
+    chromeWebStoreModule = import('electron-chrome-web-store').catch((err) => {
+      chromeWebStoreModule = null
+      throw err
+    })
+  }
+  return chromeWebStoreModule
+}
 
 const EXTENSION_ID_RE = /^[a-p]{32}$/
 
@@ -672,7 +684,7 @@ class ExtensionManager {
     for (const { partition, ses } of this.allSpaceSessions()) {
       if (!this.loadedPartitions.has(partition)) continue
       try {
-        await loadAllExtensions(ses, root, { allowUnpacked: false })
+        await (await chromeWebStore()).loadAllExtensions(ses, root, { allowUnpacked: false })
         await this.probeStoreLoadFailures(ses, partition, disabled)
         for (const rec of store.unpackedExtensions) {
           if (disabled.has(rec.id) || ses.getExtension(rec.id)) continue
@@ -717,7 +729,7 @@ class ExtensionManager {
         // Register the Chrome Web Store helper preload + IPC for this Space so
         // the "Add to Chrome" button on chromewebstore.google.com works.
         try {
-          await installChromeWebStore({
+          await (await chromeWebStore()).installChromeWebStore({
             session: ses,
             extensionsPath: this.getExtensionsPath(),
             loadExtensions: false,
@@ -726,7 +738,7 @@ class ExtensionManager {
         } catch (err) {
           console.warn(`[Extensions] Could not enable Chrome Web Store in ${partition}:`, err)
         }
-        await loadAllExtensions(ses, this.getExtensionsPath(), { allowUnpacked: false })
+        await (await chromeWebStore()).loadAllExtensions(ses, this.getExtensionsPath(), { allowUnpacked: false })
         const disabled = new Set<string>(storeManager.get().settings.disabledExtensions || [])
         await this.probeStoreLoadFailures(ses, partition, disabled)
         this.loadedPartitions.add(partition)
@@ -808,7 +820,7 @@ class ExtensionManager {
     for (let i = 0; i < sessions.length; i++) {
       const { partition, ses } = sessions[i]
       try {
-        await installExtension(id, {
+        await (await chromeWebStore()).installExtension(id, {
           session: ses,
           extensionsPath,
           // Extensions never get local file:// access (Chrome-style default).
@@ -1017,7 +1029,7 @@ class ExtensionManager {
     } else {
       for (const { partition, ses } of this.allSpaceSessions()) {
         try {
-          await uninstallExtension(id, { session: ses, extensionsPath })
+          await (await chromeWebStore()).uninstallExtension(id, { session: ses, extensionsPath })
           this.loadedPartitions.add(partition)
         } catch (err) {
           console.warn(`[Extensions] Could not remove ${id} from ${partition}:`, err)
