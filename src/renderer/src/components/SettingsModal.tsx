@@ -2919,7 +2919,7 @@ const AboutSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) => 
         </span>
         <div className="st-hero-text">
           <div className="st-hero-title">Lenore Browser</div>
-          <p className="st-hero-desc">Browse In Style</p>
+          <p className="st-hero-desc">Surf in Style</p>
         </div>
       </section>
 
