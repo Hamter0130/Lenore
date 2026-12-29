@@ -673,7 +673,8 @@ test('Chrome bookmarks detection: BOM, .bak fallback and clear status reasons', 
           'Profile 3': { name: 'BackupFallback' },
           'Profile 4': { name: 'LeftoverEmpty' },
           'Profile 5': { name: 'TopLevelChildren' },
-          'Profile 6': { name: 'BackupOnly' }
+          'Profile 6': { name: 'BackupOnly' },
+          'Profile 8': { name: 'AccountBookmarksOnly' }
         }
       }
     })
@@ -740,12 +741,24 @@ test('Chrome bookmarks detection: BOM, .bak fallback and clear status reasons', 
         }
       }
     })
+    // Signed-in Chrome profile with no local Bookmarks file: account bookmarks
+    // live in AccountBookmarks. This is the real-world case where the panel
+    // used to say "No bookmarks file in this profile".
+    writeJson(join(userData, 'Profile 8', 'AccountBookmarks'), {
+      checksum: 'fake',
+      roots: {
+        bookmark_bar: {
+          type: 'folder',
+          children: [{ type: 'url', name: 'Account link', url: 'https://account.example/' }]
+        }
+      }
+    })
 
     const profiles = discoverBrowserProfiles('chrome', 'win32', fake.env, fake.home)
     const byId = Object.fromEntries(profiles.map((entry) => [entry.profile.id, entry]))
     assert.deepEqual(
       profiles.map((entry) => entry.profile.id),
-      ['Default', 'Profile 1', 'Profile 2', 'Profile 3', 'Profile 5', 'Profile 6']
+      ['Default', 'Profile 1', 'Profile 2', 'Profile 3', 'Profile 5', 'Profile 6', 'Profile 8']
     )
 
     // The reported Chrome bug: detected profile with a real Bookmarks store
@@ -780,6 +793,13 @@ test('Chrome bookmarks detection: BOM, .bak fallback and clear status reasons', 
     assert.equal(byId['Profile 5'].profile.features.bookmarks, 1)
     assert.equal(byId['Profile 6'].profile.bookmarksStatus, 'ok')
     assert.ok(byId['Profile 6'].bookmarksFile.endsWith('Bookmarks.bak'))
+    assert.equal(byId['Profile 8'].profile.bookmarksStatus, 'ok')
+    assert.equal(byId['Profile 8'].profile.features.bookmarks, 1)
+    assert.equal(describeBrowserBookmarksStatus(byId['Profile 8'].profile), '1 found')
+    assert.ok(byId['Profile 8'].bookmarksFile.endsWith('AccountBookmarks'))
+    assert.deepEqual(bookmarksFromProfile(byId['Profile 8']), [
+      { url: 'https://account.example/', title: 'Account link' }
+    ])
 
     // A profile with only a Preferences file still counts (settings import)
     // but its missing bookmark store is explained clearly.
@@ -847,10 +867,13 @@ Path=Profiles/does-not-exist
       'No bookmarks file in this profile'
     )
 
-    // Detection only reports a browser as detected when real profiles exist,
-    // never merely because its executable path was found.
+    // Detection needs both: an installed executable AND a real usable profile.
+    // Leftover profile data from an uninstalled browser (old Zen folder) stays
+    // Not found, and an executable with no profile store is not offered.
     const engine = read('src/main/browserEngine.ts')
-    assert.match(engine, /detected: profiles\.length > 0/)
+    assert.match(engine, /const detected = info\.detected && profiles\.length > 0/)
+    assert.match(engine, /profiles: detected \? publicBrowserProfiles\(profiles\) : \[\]/)
+    assert.doesNotMatch(engine, /detected: profiles\.length > 0/)
     assert.doesNotMatch(engine, /info\.detected \|\| profiles\.length/)
   } finally {
     rmSync(fake.home, { recursive: true, force: true })
@@ -868,6 +891,7 @@ test('profile discovery only opens allow-listed files and never sensitive databa
   for (const allowed of [
     "'Local State'",
     "'Bookmarks'",
+    "'AccountBookmarks'",
     "'Preferences'",
     "'manifest.json'",
     "'profiles.ini'",

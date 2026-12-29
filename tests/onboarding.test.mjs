@@ -236,6 +236,18 @@ test('look presets and glass styles come from the real Settings options', () => 
     assert.ok(preset.accent.startsWith('#'))
     assert.ok(preset.toneMode === 'light' || preset.toneMode === 'dark')
   }
+  // The Look step must not repeat the current mode/accent/palette as floating
+  // notes beside the block headings; the controls already show the selection.
+  const wizard = read('src/renderer/src/components/FirstRunWizard.tsx')
+  assert.doesNotMatch(wizard, /tone === 'light' \? 'Light UI' : 'Dark UI'/)
+  assert.doesNotMatch(wizard, /<span className="fr-note">\{accent\}<\/span>/)
+  assert.doesNotMatch(wizard, /<span className="fr-note">\{previewPreset\.name\}<\/span>/)
+  // Detection requires an installed executable plus a usable profile store.
+  const engine = read('src/main/browserEngine.ts')
+  assert.match(engine, /const detected = info\.detected && profiles\.length > 0/)
+  // Chrome signed-in profiles keep bookmarks in AccountBookmarks.
+  const profiles = read('src/main/browserProfiles.ts')
+  assert.match(profiles, /const candidates = \['Bookmarks', 'Bookmarks\.bak', 'AccountBookmarks'\]/)
   // The Look step offers both Dark UI and Light UI starting themes.
   assert.ok(ONBOARDING_LOOK_PRESETS.some((p) => p.toneMode === 'dark'))
   assert.ok(ONBOARDING_LOOK_PRESETS.some((p) => p.toneMode === 'light'))

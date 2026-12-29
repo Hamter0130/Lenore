@@ -810,7 +810,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                 <p className="fr-lede">
                   Pick a browser to bring over bookmarks or your Arc sidebar. Only the items you
                   tick are read — browsing history, saved passwords and cookies are never opened or
-                  imported, account sync is not imported, and your other browser is never changed.
+                  imported, and your other browser is never changed.
                 </p>
 
                 {!browsersLoaded ? (
@@ -1386,7 +1386,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                     <div className="fr-block fr-block--tight">
                       <div className="fr-block-head">
                         <h2 className="fr-subhead">Mode</h2>
-                        <span className="fr-note">{tone === 'light' ? 'Light UI' : 'Dark UI'}</span>
                       </div>
                       <div
                         className="fr-segmented"
@@ -1421,7 +1420,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                     <div className="fr-block fr-block--tight">
                       <div className="fr-block-head">
                         <h2 className="fr-subhead">Accent</h2>
-                        <span className="fr-note">{accent}</span>
                       </div>
                       <div
                         className="fr-swatches"
@@ -1461,7 +1459,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({ snapshot, onFini
                     <div className="fr-block fr-block--tight">
                       <div className="fr-block-head">
                         <h2 className="fr-subhead">Palette</h2>
-                        <span className="fr-note">{previewPreset.name}</span>
                       </div>
                       <div
                         className="fr-theme-grid"

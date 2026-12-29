@@ -13899,17 +13899,21 @@ export class BrowserEngine {
       home
     ).map((info) => {
       let profiles: DiscoveredBrowserProfile[] = []
-      try {
-        profiles = discoverBrowserProfiles(info.id, process.platform, env, home)
-      } catch {
-        profiles = []
+      if (info.detected) {
+        try {
+          profiles = discoverBrowserProfiles(info.id, process.platform, env, home)
+        } catch {
+          profiles = []
+        }
       }
+      // "Detected" means the browser is installed AND has a real, usable
+      // profile store. Neither an executable alone nor leftover profile data
+      // from an uninstalled browser (e.g. an old Zen folder) is enough.
+      const detected = info.detected && profiles.length > 0
       return {
         ...info,
-        // "Detected" means a real, usable profile store exists. An installed
-        // executable (or an empty leftover profile folder) is not enough.
-        detected: profiles.length > 0,
-        profiles: publicBrowserProfiles(profiles)
+        detected,
+        profiles: detected ? publicBrowserProfiles(profiles) : []
       }
     })
   }

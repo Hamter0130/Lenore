@@ -302,12 +302,14 @@ interface ChromiumBookmarksRead {
 }
 
 /**
- * Reads the Chromium Bookmarks JSON (falling back to Bookmarks.bak when the
- * primary file is missing or unreadable). Returns a status so the UI can
- * explain an empty or broken store instead of silently reporting "none".
+ * Reads the Chromium Bookmarks JSON, falling back to Bookmarks.bak and then
+ * AccountBookmarks (where a signed-in Chrome profile keeps its synced
+ * bookmark tree when no local Bookmarks file exists). Returns a status so the
+ * UI can explain an empty or broken store instead of silently reporting
+ * "none".
  */
 function readChromiumBookmarks(profileDir: string): ChromiumBookmarksRead {
-  const candidates = ['Bookmarks', 'Bookmarks.bak']
+  const candidates = ['Bookmarks', 'Bookmarks.bak', 'AccountBookmarks']
   let firstExisting: string | null = null
   let sawUnreadable = false
   for (const name of candidates) {
