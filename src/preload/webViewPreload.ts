@@ -139,24 +139,145 @@ function installPageMediaHook(): void {
     else delete handlers[action]
   }
 
-  // Record handlers without replacing the page's own registrations.
+  // MediaSession interception: record action handlers, capture position state
+  // (setPositionState has no getter) and report immediately on metadata /
+  // playbackState / seek updates. This keeps the sidebar accurate even when a
+  // page keeps its media element off-DOM or exposes duration as 0/Infinity.
+  let positionState: {
+    duration: number
+    playbackRate: number
+    position: number
+    at: number
+  } | null = null
+  let notifyChange: (delay: number) => void = () => {}
+
   try {
-    const nav = navigator as unknown as { mediaSession?: { setActionHandler?: (...a: unknown[]) => unknown } }
-    const proto = nav.mediaSession
-      ? Object.getPrototypeOf(nav.mediaSession)
-      : null
-    const original = proto?.setActionHandler as
-      | ((this: unknown, action: string, handler: unknown) => unknown)
-      | undefined
-    if (proto && typeof original === 'function') {
-      proto.setActionHandler = function (this: unknown, action: string, handler: unknown) {
+    const nav = navigator as unknown as { mediaSession?: Record<string, unknown> }
+    const ms = nav.mediaSession as unknown
+    const proto = ms ? (Object.getPrototypeOf(ms) as Record<string, unknown> | null) : null
+    if (proto) {
+      // Record handlers without replacing the page's own registrations.
+      const originalSetAction = proto.setActionHandler
+      if (typeof originalSetAction === 'function') {
+        proto.setActionHandler = function (this: unknown, action: string, handler: unknown) {
+          try {
+            setRecordedHandler(action, handler)
+          } catch {
+            // ignore
+          }
+          return (originalSetAction as (...a: unknown[]) => unknown).call(this, action, handler)
+        }
+      }
+      const originalSetPosition = proto.setPositionState
+      if (typeof originalSetPosition === 'function') {
+        proto.setPositionState = function (this: unknown, state?: Record<string, unknown>) {
+          try {
+            if (state && typeof state === 'object') {
+              const d = Number(state.duration)
+              const p = Number(state.position)
+              const r = Number(state.playbackRate)
+              if (Number.isFinite(d) && d >= 0) {
+                positionState = {
+                  duration: d,
+                  playbackRate: Number.isFinite(r) && r > 0 ? r : 1,
+                  position: Number.isFinite(p) ? Math.max(0, d > 0 ? Math.min(d, p) : p) : 0,
+                  at: Date.now()
+                }
+                notifyChange(0)
+              }
+            }
+          } catch {
+            // ignore
+          }
+          return (originalSetPosition as (...a: unknown[]) => unknown).apply(
+            this,
+            arguments as unknown as unknown[]
+          )
+        }
+      }
+      const wrapAccessor = (prop: string, afterSet: () => void): void => {
         try {
-          setRecordedHandler(action, handler)
+          const desc = Object.getOwnPropertyDescriptor(proto, prop)
+          if (!desc || typeof desc.set !== 'function' || !desc.configurable) return
+          const originalSet = desc.set
+          Object.defineProperty(proto, prop, {
+            configurable: true,
+            enumerable: desc.enumerable,
+            get: desc.get,
+            set: function (this: unknown, value: unknown) {
+              originalSet.call(this, value)
+              try {
+                afterSet()
+              } catch {
+                // ignore
+              }
+            }
+          })
         } catch {
           // ignore
         }
-        return original.call(this, action, handler)
       }
+      wrapAccessor('metadata', () => notifyChange(0))
+      wrapAccessor('playbackState', () => notifyChange(0))
+    }
+  } catch {
+    // Older runtimes without MediaSession keep the element-only tracking.
+  }
+
+  // Track media elements the page creates off-DOM (new Audio(), createElement)
+  // in addition to document.querySelectorAll: some players never append their
+  // audio element to the document.
+  const knownMedia: HTMLMediaElement[] = []
+  const rememberMedia = (el: unknown): void => {
+    if (!(el instanceof HTMLMediaElement)) return
+    for (let i = 0; i < knownMedia.length; i++) if (knownMedia[i] === el) return
+    if (knownMedia.length >= 64) knownMedia.shift()
+    knownMedia.push(el)
+  }
+  try {
+    const docProto = Document.prototype as unknown as {
+      createElement: (this: Document, tagName: string, options?: ElementCreationOptions) => Element
+      __lenoreMediaCreatePatched?: boolean
+    }
+    if (!docProto.__lenoreMediaCreatePatched) {
+      docProto.__lenoreMediaCreatePatched = true
+      const originalCreate = docProto.createElement
+      docProto.createElement = function (
+        this: Document,
+        name: string,
+        options?: ElementCreationOptions
+      ) {
+        const el = originalCreate.call(this, name, options)
+        try {
+          rememberMedia(el)
+        } catch {
+          // ignore
+        }
+        return el
+      }
+    }
+    const OriginalAudio = window.Audio
+    if (
+      typeof OriginalAudio === 'function' &&
+      !(OriginalAudio as unknown as { __lenoreWrapped?: boolean }).__lenoreWrapped
+    ) {
+      const WrappedAudio = function (this: unknown, src?: string) {
+        const el = new OriginalAudio(src)
+        try {
+          rememberMedia(el)
+        } catch {
+          // ignore
+        }
+        return el
+      } as unknown as typeof Audio
+      WrappedAudio.prototype = OriginalAudio.prototype
+      try {
+        Object.setPrototypeOf(WrappedAudio, OriginalAudio)
+      } catch {
+        // ignore
+      }
+      ;(WrappedAudio as unknown as { __lenoreWrapped?: boolean }).__lenoreWrapped = true
+      window.Audio = WrappedAudio
     }
   } catch {
     // ignore
@@ -166,13 +287,18 @@ function installPageMediaHook(): void {
 
   const collectMedia = (): HTMLMediaElement[] => {
     const out: HTMLMediaElement[] = []
+    const seen = new Set<HTMLMediaElement>()
+    const add = (el: unknown): void => {
+      if (!(el instanceof HTMLMediaElement) || seen.has(el)) return
+      seen.add(el)
+      out.push(el)
+    }
     try {
-      document.querySelectorAll('video, audio').forEach((el) => {
-        if (el instanceof HTMLMediaElement) out.push(el)
-      })
+      document.querySelectorAll('video, audio').forEach(add)
     } catch {
       // ignore
     }
+    for (let i = 0; i < knownMedia.length; i++) add(knownMedia[i])
     return out
   }
 
@@ -195,24 +321,32 @@ function installPageMediaHook(): void {
     return null
   }
 
-  const artworkOf = (meta: unknown): string => {
+  const artworkEntries = (meta: unknown): Array<{ src: string; sizes: string }> => {
     const art = (meta as { artwork?: unknown } | null)?.artwork
-    if (!Array.isArray(art)) return ''
-    const items = art
-      .map((a) => ({
-        src: typeof (a as { src?: unknown })?.src === 'string' ? String((a as { src: string }).src) : '',
-        sizes: typeof (a as { sizes?: unknown })?.sizes === 'string' ? String((a as { sizes: string }).sizes) : ''
-      }))
-      .filter((a) => a.src)
-    if (!items.length) return ''
-    const scored = items.map((a) => {
+    if (!Array.isArray(art)) return []
+    const out: Array<{ src: string; sizes: string }> = []
+    for (const item of art) {
+      const src = typeof (item as { src?: unknown })?.src === 'string' ? String((item as { src: string }).src).trim() : ''
+      if (!src || src.length > 900_000) continue
+      const sizes = typeof (item as { sizes?: unknown })?.sizes === 'string' ? String((item as { sizes: string }).sizes) : ''
+      out.push({ src, sizes })
+      if (out.length >= 16) break
+    }
+    return out
+  }
+
+  const artworkOf = (meta: unknown): string => {
+    const scored = artworkEntries(meta).map((a) => {
       const m = a.sizes.match(/(\d+)\s*x\s*(\d+)/i)
-      return { ...a, px: m ? parseInt(m[1], 10) : 0 }
+      const px = m ? Math.max(parseInt(m[1], 10) || 0, parseInt(m[2], 10) || 0) : 0
+      return { src: a.src, px }
     })
-    // Smallest artwork that is still crisp enough for the sidebar tile.
-    const enough = scored.filter((a) => a.px >= 96).sort((a, b) => a.px - b.px)
+    if (!scored.length) return ''
+    // Best size for the sidebar tile: smallest >= 256px, else largest known.
+    const enough = scored.filter((a) => a.px >= 256).sort((a, b) => a.px - b.px)
     if (enough.length) return enough[0].src
-    return scored.sort((a, b) => b.px - a.px)[0].src
+    const sized = scored.filter((a) => a.px > 0).sort((a, b) => b.px - a.px)
+    return (sized[0] || scored[0]).src
   }
 
   // Blob artwork URLs only resolve inside the page, so inline them as data URLs.
@@ -257,10 +391,18 @@ function installPageMediaHook(): void {
     }
     const meta = ms?.metadata || null
     const pageUrl = location.href
-    const playing = Boolean(media && !media.paused && !media.ended)
-    const state = ms?.playbackState === 'playing'
+    const metaTitle = typeof (meta as { title?: unknown })?.title === 'string' ? (meta as { title: string }).title : ''
+    const metaArtist = typeof (meta as { artist?: unknown })?.artist === 'string' ? (meta as { artist: string }).artist : ''
+    const metaAlbum = typeof (meta as { album?: unknown })?.album === 'string' ? (meta as { album: string }).album : ''
+    const rawArtwork = artworkEntries(meta)
+    const hasMetaInfo = Boolean(metaTitle.trim() || metaArtist.trim() || metaAlbum.trim() || rawArtwork.length)
+    const sessionPlaying = ms?.playbackState === 'playing'
+    const sessionPaused = ms?.playbackState === 'paused'
+    const mediaPlaying = Boolean(media && !media.paused && !media.ended)
+    const playing = mediaPlaying || sessionPlaying
 
-    if (!media || (!playing && media.ended && !media.loop)) {
+    // Nothing reported by a media element or MediaSession: page is idle.
+    if (!media && !hasMetaInfo && !sessionPlaying && !sessionPaused) {
       stopTicker()
       if (lastKey !== '__empty__') {
         lastKey = '__empty__'
@@ -270,16 +412,44 @@ function installPageMediaHook(): void {
       return
     }
 
-    const metaTitle = typeof (meta as { title?: unknown })?.title === 'string' ? (meta as { title: string }).title : ''
-    const metaArtist = typeof (meta as { artist?: unknown })?.artist === 'string' ? (meta as { artist: string }).artist : ''
-    const metaAlbum = typeof (meta as { album?: unknown })?.album === 'string' ? (meta as { album: string }).album : ''
     const docTitle = (document.title || '').trim()
-    let host = location.hostname.replace(/^www\./i, '')
+    const host = location.hostname.replace(/^www\./i, '')
     const title = (metaTitle || docTitle || host || 'Playing media').trim()
     const artist = (metaArtist || (metaTitle ? host : '') || host).trim()
-    const duration =
-      Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0
-    const position = Number.isFinite(media.currentTime) ? Math.max(0, media.currentTime) : 0
+
+    // Duration/position: trust a media element with a real timeline; otherwise
+    // use the latest MediaSession position state extrapolated while playing.
+    // Spotify's MSE player exposes duration 0/Infinity on the element, so the
+    // session position state is what turns the LIVE badge into a real bar.
+    const elDuration =
+      media && Number.isFinite(media.duration) && media.duration > 0 ? media.duration : 0
+    const elPosition =
+      media && Number.isFinite(media.currentTime) ? Math.max(0, media.currentTime) : null
+    let psDuration = 0
+    let psPosition: number | null = null
+    let psRate = 0
+    if (positionState) {
+      const elapsed = playing
+        ? Math.max(0, (Date.now() - positionState.at) / 1000) * positionState.playbackRate
+        : 0
+      psRate = positionState.playbackRate
+      psDuration = positionState.duration > 0 ? positionState.duration : 0
+      const rawPos = positionState.position + elapsed
+      psPosition = psDuration > 0 ? Math.min(psDuration, Math.max(0, rawPos)) : Math.max(0, rawPos)
+    }
+    const duration = elDuration || psDuration
+    let position: number
+    if (elDuration > 0 && elPosition !== null) position = elPosition
+    else if (psPosition !== null && (elPosition === null || psPosition > 0 || elPosition === 0)) position = psPosition
+    else position = elPosition ?? 0
+    if (duration > 0) position = Math.min(duration, position)
+    const rate =
+      media && Number.isFinite(media.playbackRate) && media.playbackRate > 0
+        ? media.playbackRate
+        : psRate > 0
+          ? psRate
+          : 1
+
     let artwork = artworkOf(meta)
     if (artwork.startsWith('blob:')) {
       const cached = blobArtwork.get(artwork)
@@ -319,10 +489,11 @@ function installPageMediaHook(): void {
       artist,
       album: metaAlbum,
       artworkUrl: artwork,
+      artwork: rawArtwork,
       duration,
       position,
-      paused: !playing && !state,
-      rate: media.playbackRate || 1,
+      paused: !playing,
+      rate,
       canNext: typeof handlers.nexttrack === 'function',
       canPrev: typeof handlers.previoustrack === 'function',
       pageUrl,
@@ -333,6 +504,7 @@ function installPageMediaHook(): void {
       payload.artist,
       payload.album,
       payload.artworkUrl,
+      payload.artwork.map((a) => a.src + ' ' + a.sizes).join(','),
       payload.duration,
       payload.paused,
       payload.canNext,
@@ -365,6 +537,7 @@ function installPageMediaHook(): void {
       report()
     }, delay)
   }
+  notifyChange = (delay: number): void => scheduleReport(delay)
 
   const onMediaEvent = (event: Event): void => {
     const target = event.target

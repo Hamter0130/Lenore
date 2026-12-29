@@ -105,6 +105,46 @@ export function normalizeArtworkUrl(value: unknown): string {
   }
 }
 
+/** Minimum album-art edge length that stays crisp in the sidebar card. */
+export const MEDIA_ARTWORK_TARGET_PX = 256
+
+/**
+ * Chooses the best-sized artwork from a MediaSession metadata artwork list
+ * (or a plain URL string). Every candidate is sanitized with
+ * normalizeArtworkUrl first, so blob:, file: and javascript: entries are
+ * skipped. Prefers the smallest image at least MEDIA_ARTWORK_TARGET_PX wide
+ * (Spotify ships 64/300/640), else the largest known size, else the first
+ * valid entry.
+ */
+export function pickArtworkUrl(artwork: unknown): string {
+  if (typeof artwork === 'string') return normalizeArtworkUrl(artwork)
+  if (!Array.isArray(artwork)) return ''
+  const candidates: Array<{ src: string; px: number }> = []
+  for (const entry of artwork.slice(0, 32)) {
+    if (!entry || typeof entry !== 'object') continue
+    const rawSrc = (entry as { src?: unknown }).src
+    const src = normalizeArtworkUrl(typeof rawSrc === 'string' ? rawSrc : '')
+    if (!src) continue
+    const rawSizes = (entry as { sizes?: unknown }).sizes
+    const sizes = typeof rawSizes === 'string' ? rawSizes : ''
+    const match = sizes.match(/(\d+)\s*x\s*(\d+)/i)
+    let px = 0
+    if (match) {
+      const width = parseInt(match[1], 10)
+      const height = parseInt(match[2], 10)
+      px = Math.max(Number.isFinite(width) ? width : 0, Number.isFinite(height) ? height : 0)
+    }
+    candidates.push({ src, px })
+  }
+  if (!candidates.length) return ''
+  const enough = candidates
+    .filter((c) => c.px >= MEDIA_ARTWORK_TARGET_PX)
+    .sort((a, b) => a.px - b.px)
+  if (enough.length) return enough[0].src
+  const sized = candidates.filter((c) => c.px > 0).sort((a, b) => b.px - a.px)
+  return (sized[0] || candidates[0]).src
+}
+
 const GENERIC_SERVICE_SEGMENTS = new Set([
   '',
   'web player',
@@ -203,11 +243,16 @@ export function normalizeMediaReport(
   const position = duration > 0 ? Math.min(duration, rawPosition) : rawPosition
   const rate = Math.min(4, Math.max(0.25, finiteNumber(data.rate, 1) || 1))
 
+  // Prefer the best-sized entry from a MediaSession artwork list when the
+  // page sends one; fall back to the single artworkUrl (which also carries
+  // blob -> data: URLs resolved inside the page).
+  const artworkUrl = pickArtworkUrl(data.artwork) || normalizeArtworkUrl(data.artworkUrl)
+
   const state: MediaCoreState = {
     title,
     artist,
     album: text(data.album, 160),
-    artworkUrl: normalizeArtworkUrl(data.artworkUrl),
+    artworkUrl,
     duration,
     position,
     paused: Boolean(data.paused),

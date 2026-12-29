@@ -3,7 +3,11 @@
 // Run with: npm run test:unit
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
+  MEDIA_ARTWORK_TARGET_PX,
   MEDIA_EMPTY_GRACE_MS,
   buildFallbackMediaState,
   isMediaSkipService,
@@ -11,10 +15,13 @@ import {
   mediaSiteLabel,
   normalizeArtworkUrl,
   normalizeMediaReport,
-  parseMediaDocumentTitle
+  parseMediaDocumentTitle,
+  pickArtworkUrl
 } from '../src/shared/mediaState.ts'
 
 const NOW = 1_700_000_000_000
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const read = (rel) => readFileSync(join(root, rel), 'utf8')
 
 test('media state: grace window is a short positive one-shot delay', () => {
   assert.ok(Number.isFinite(MEDIA_EMPTY_GRACE_MS))
@@ -112,6 +119,109 @@ test('media state: artwork accepts only http(s) and data:image URLs', () => {
   assert.equal(normalizeArtworkUrl('data:text/html,<b>x</b>'), '')
   assert.equal(normalizeArtworkUrl(123), '')
   assert.equal(normalizeArtworkUrl(undefined), '')
+})
+
+test('media state: artwork picks the best-sized MediaSession entry', () => {
+  const spotify = [
+    { src: 'https://i.scdn.co/image/small', sizes: '64x64' },
+    { src: 'https://i.scdn.co/image/large', sizes: '640x640' },
+    { src: 'https://i.scdn.co/image/medium', sizes: '300x300' }
+  ]
+  assert.equal(pickArtworkUrl(spotify), 'https://i.scdn.co/image/medium')
+  assert.equal(pickArtworkUrl('https://i.scdn.co/image/abc'), 'https://i.scdn.co/image/abc')
+  assert.equal(pickArtworkUrl(' data:image/png;base64,AAAA '), 'data:image/png;base64,AAAA')
+  // No entry reaches the target: take the largest known.
+  assert.equal(
+    pickArtworkUrl([
+      { src: 'https://i.scdn.co/image/a', sizes: '64x64' },
+      { src: 'https://i.scdn.co/image/b', sizes: '128x128' }
+    ]),
+    'https://i.scdn.co/image/b'
+  )
+  // Missing/invalid sizes: take the first valid URL.
+  assert.equal(
+    pickArtworkUrl([{ src: 'https://i.scdn.co/image/only' }, { src: 'https://i.scdn.co/image/x', sizes: 'bogus' }]),
+    'https://i.scdn.co/image/only'
+  )
+  // Unsafe schemes are skipped before choosing.
+  assert.equal(
+    pickArtworkUrl([
+      { src: 'javascript:alert(1)', sizes: '1000x1000' },
+      { src: 'blob:https://open.spotify.com/123', sizes: '640x640' },
+      { src: 'https://i.scdn.co/image/ok', sizes: '300x300' }
+    ]),
+    'https://i.scdn.co/image/ok'
+  )
+  assert.equal(
+    pickArtworkUrl([{ src: 'javascript:alert(1)', sizes: '300x300' }, { src: 'blob:x', sizes: '300x300' }]),
+    ''
+  )
+  assert.equal(pickArtworkUrl(null), '')
+  assert.equal(pickArtworkUrl([]), '')
+  assert.ok(MEDIA_ARTWORK_TARGET_PX >= 128 && MEDIA_ARTWORK_TARGET_PX <= 512)
+})
+
+test('media state: report uses MediaSession metadata + artwork list without a media element', () => {
+  const out = normalizeMediaReport(
+    {
+      hasMedia: true,
+      pageUrl: 'https://open.spotify.com/playlist/abc',
+      title: "Don't Be so Serious",
+      artist: 'Low Roar',
+      album: 'Death Stranding',
+      artwork: [
+        { src: 'https://i.scdn.co/image/64', sizes: '64x64' },
+        { src: 'https://i.scdn.co/image/300', sizes: '300x300' },
+        { src: 'https://i.scdn.co/image/640', sizes: '640x640' }
+      ],
+      duration: 373,
+      position: 34,
+      paused: false,
+      rate: 1,
+      canNext: true,
+      canPrev: true
+    },
+    { now: NOW }
+  )
+  assert.equal(out.hasMedia, true)
+  assert.equal(out.state.title, "Don't Be so Serious")
+  assert.equal(out.state.artist, 'Low Roar')
+  assert.equal(out.state.album, 'Death Stranding')
+  assert.equal(out.state.artworkUrl, 'https://i.scdn.co/image/300')
+  assert.equal(out.state.duration, 373)
+  assert.equal(out.state.position, 34)
+})
+
+test('media state: artwork list falls back to artworkUrl and rejects unsafe entries', () => {
+  const fromDataUrl = normalizeMediaReport(
+    {
+      hasMedia: true,
+      pageUrl: 'https://open.spotify.com/',
+      title: 'Track',
+      artist: 'Artist',
+      artwork: [
+        { src: 'javascript:alert(1)', sizes: '300x300' },
+        { src: 'blob:https://open.spotify.com/opaque', sizes: '640x640' }
+      ],
+      artworkUrl: 'data:image/png;base64,AAAA'
+    },
+    { now: NOW }
+  )
+  assert.equal(fromDataUrl.state.artworkUrl, 'data:image/png;base64,AAAA')
+
+  const noArtwork = normalizeMediaReport(
+    {
+      hasMedia: true,
+      pageUrl: 'https://open.spotify.com/',
+      title: 'Track',
+      artist: 'Artist',
+      artwork: [{ src: 'file:///C:/art.png', sizes: '300x300' }],
+      artworkUrl: 'javascript:alert(1)'
+    },
+    { now: NOW }
+  )
+  // Empty artwork lets the sidebar fall back to the tab favicon.
+  assert.equal(noArtwork.state.artworkUrl, '')
 })
 
 test('media state: non-object reports are ignored', () => {
@@ -301,6 +411,25 @@ test('media state: unknown audible sites fall back without skip buttons', () => 
     canPrev: false,
     reportedAt: NOW
   })
+})
+
+test('media state: sidebar artwork renders remote art with no-referrer and falls back to favicon', () => {
+  const mediaBar = read('src/renderer/src/components/MediaBar.tsx')
+  // Artwork wins while it loads; onError flips artFailed and the favicon is used.
+  assert.match(mediaBar, /const artSrc = media && media\.artworkUrl && !artFailed \? media\.artworkUrl : ''/)
+  assert.match(mediaBar, /const favSrc = !artSrc && fallbackIcon && !iconFailed \? fallbackIcon : ''/)
+  assert.match(mediaBar, /onError=\{\(\) => setArtFailed\(true\)\}/)
+  assert.match(mediaBar, /onError=\{\(\) => setIconFailed\(true\)\}/)
+  // Every artwork/favicon <img> must not leak a Referer header.
+  const imgs = mediaBar.match(/<img[\s\S]*?\/>/g) || []
+  assert.ok(imgs.length >= 4, 'expected rail + card artwork/favicon images')
+  for (const img of imgs) {
+    assert.match(img, /referrerPolicy="no-referrer"/)
+  }
+  // The shell CSP allows the proxied lenore-asset: artwork scheme in <img>.
+  const html = read('src/renderer/index.html')
+  assert.match(html, /img-src[^;]*lenore-asset:/)
+  assert.match(html, /img-src[^;]*data:/)
 })
 
 test('media state: fallback honors paused input and rejects non-web pages', () => {

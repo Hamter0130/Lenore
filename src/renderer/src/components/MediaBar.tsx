@@ -391,6 +391,8 @@ export const MediaBar: React.FC<MediaBarProps> = ({ theme, tabs, variant = 'card
             src={artSrc}
             alt=""
             draggable={false}
+            referrerPolicy="no-referrer"
+            decoding="async"
             className="w-full h-full object-cover"
             onError={() => setArtFailed(true)}
           />
@@ -399,6 +401,8 @@ export const MediaBar: React.FC<MediaBarProps> = ({ theme, tabs, variant = 'card
             src={favSrc}
             alt=""
             draggable={false}
+            referrerPolicy="no-referrer"
+            decoding="async"
             className="w-4 h-4 object-contain"
             onError={() => setIconFailed(true)}
           />
@@ -461,6 +465,8 @@ export const MediaBar: React.FC<MediaBarProps> = ({ theme, tabs, variant = 'card
             src={artSrc}
             alt=""
             draggable={false}
+            referrerPolicy="no-referrer"
+            decoding="async"
             className="absolute inset-0 w-full h-full object-cover pointer-events-none"
             onError={() => setArtFailed(true)}
           />
@@ -469,6 +475,8 @@ export const MediaBar: React.FC<MediaBarProps> = ({ theme, tabs, variant = 'card
             src={favSrc}
             alt=""
             draggable={false}
+            referrerPolicy="no-referrer"
+            decoding="async"
             className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-10 h-10 object-contain opacity-90 pointer-events-none"
             onError={() => setIconFailed(true)}
           />
