@@ -691,7 +691,7 @@ export class SegmentedDownloadTask {
     this.headers = { ...options.headers }
     this.etag = options.etag ?? null
     this.lastModified = options.lastModified ?? null
-    this.concurrency = Math.max(1, Math.min(8, Math.round(options.concurrency || 6) || 6))
+    this.concurrency = Math.max(1, Math.min(8, Math.round(options.concurrency || 8) || 8))
     this.onProgress = options.onProgress
     this.onStateChange = options.onStateChange
     if (!Number.isFinite(this.totalBytes) || this.totalBytes <= 0) {
@@ -716,7 +716,7 @@ export class SegmentedDownloadTask {
 
   /** Number of segments the file will be split into for a given size/concurrency. */
   static plan(totalBytes: number, concurrency: number): number {
-    const c = Math.max(1, Math.min(8, Math.round(concurrency || 6) || 6))
+    const c = Math.max(1, Math.min(8, Math.round(concurrency || 8) || 8))
     if (totalBytes <= MIN_SEGMENT_BYTES) return 1
     return Math.max(1, Math.min(c, Math.ceil(totalBytes / MIN_SEGMENT_BYTES)))
   }
@@ -1409,8 +1409,13 @@ export class SegmentedDownloadTask {
       else if (this.lastModified) headers['If-Range'] = this.lastModified
 
       let done = false
-      let writing = false
       let endSeen = false
+      /** Chunks handed to the writer whose write callbacks have not fired yet. */
+      let pendingWrites = 0
+      /** Bytes in those pending writes, reserved against the segment length. */
+      let inFlightBytes = 0
+      /** True while the response is paused waiting for the writer to drain. */
+      let waitingDrain = false
       /** Leading body bytes to skip when a 200 response starts at byte 0. */
       let discard = 0
 
@@ -1560,9 +1565,20 @@ export class SegmentedDownloadTask {
           }
 
           att.res = res
+          const attemptWriter = att.writer
+          const onDrain = (): void => {
+            waitingDrain = false
+            if (done || !att.active || !this.isRunActive(runId)) return
+            try {
+              res.resume()
+            } catch {
+              // ignore
+            }
+          }
+          attemptWriter?.on('drain', onDrain)
 
           const onData = (chunk: Buffer): void => {
-            if (done || writing) return
+            if (done) return
             if (!att.active || !this.isRunActive(runId)) {
               finish(new CancelledError())
               return
@@ -1578,9 +1594,10 @@ export class SegmentedDownloadTask {
               data = data.subarray(discard)
               discard = 0
             }
-            const remaining = length - seg.done
+            const remaining = length - seg.done - inFlightBytes
             if (remaining <= 0) {
-              finish()
+              // Every byte of this segment is already queued or written: ignore
+              // any extra body bytes and let the pending writes settle 'end'.
               return
             }
             const slice = data.length > remaining ? data.subarray(0, remaining) : data
@@ -1597,13 +1614,16 @@ export class SegmentedDownloadTask {
               finish(new Error('segment writer is no longer available'))
               return
             }
-            writing = true
-            res.pause()
+            const sliceLength = slice.length
+            pendingWrites += 1
+            inFlightBytes += sliceLength
             let settled = false
             const onWritten = (werr?: Error | null): void => {
               if (settled) return
               settled = true
-              writing = false
+              pendingWrites -= 1
+              inFlightBytes -= sliceLength
+              if (done) return
               if (werr) {
                 finish(
                   !att.active || !this.isRunActive(runId) || att.writer !== writer
@@ -1621,34 +1641,36 @@ export class SegmentedDownloadTask {
                 finish(new CancelledError())
                 return
               }
-              seg.done += slice.length
+              seg.done += sliceLength
               if (seg.done >= length) {
                 finish()
                 return
               }
-              if (endSeen) {
+              if (endSeen && pendingWrites === 0) {
                 finish()
                 return
               }
-              try {
-                res.resume()
-              } catch {
-                // ignore
-              }
             }
             try {
-              writer.write(slice, onWritten)
+              const ok = writer.write(slice, onWritten)
+              // Standard stream backpressure: pause the response only when the
+              // writer's buffer is full, and resume when it drains. Chunks no
+              // longer wait for the previous chunk's write callback.
+              if (!ok && !waitingDrain) {
+                waitingDrain = true
+                res.pause()
+              }
             } catch (err) {
               // write() throws synchronously once the stream is destroyed.
               onWritten(err instanceof Error ? err : new Error(String(err)))
             }
           }
           const onEnd = (): void => {
-            // 'end' can arrive while a chunk is still being flushed: let the
-            // pending write settle first, then finish (the worker retries from
-            // the new offset if the segment is still short).
+            // 'end' can arrive while chunks are still queued to the writer: let
+            // the pending writes settle first, then finish (the worker retries
+            // from the new offset if the segment is still short).
             endSeen = true
-            if (!writing) finish()
+            if (pendingWrites === 0) finish()
           }
           const onError = (err: Error): void =>
             finish(err instanceof Error ? err : new Error(String(err)))
@@ -1656,9 +1678,9 @@ export class SegmentedDownloadTask {
           const onClose = (): void => {
             if (done) return
             // Node emits 'close' right after 'end' once the response is
-            // complete, possibly while our last chunk is still flushing to
-            // disk. Completion is decided by onEnd/onWritten in that case; only
-            // a close without 'end' is a premature disconnect.
+            // complete, possibly while queued writes are still flushing to
+            // disk. Completion is decided by onEnd/write callbacks in that case;
+            // only a close without 'end' is a premature disconnect.
             if (endSeen) return
             finish(new Error('connection closed before the segment finished'))
           }
@@ -1668,6 +1690,7 @@ export class SegmentedDownloadTask {
             res.removeListener('aborted', onAborted)
             res.removeListener('close', onClose)
             res.removeListener('error', onError)
+            attemptWriter?.removeListener('drain', onDrain)
             // Keep a no-op handler: a reset during teardown must never surface
             // as an uncaught 'error' event.
             res.on('error', () => {})

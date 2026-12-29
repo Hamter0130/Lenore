@@ -55,7 +55,7 @@ test('download accelerator diagnostics cover accept/skip reason, probes, segment
   assert.match(probe, /probeHeaders\['Accept-Encoding'\] = 'identity'/)
   assert.match(probe, /acceptRangesHeader/)
   // Skip decisions log an exact reason before falling back to the DownloadItem path.
-  assert.match(engine, /reissued-after-handoff/)
+  assert.match(engine, /reissued-accelerator-skip/)
   assert.match(engine, /const reason = !probe\.supported\s*\?\s*probe\.reason/)
   assert.match(engine, /logAcceleratorDiagnostic\(\s*'accepted',\s*'will-download'/)
   assert.match(engine, /logAcceleratorDiagnostic\('skipped', 'will-download', skipReason/)
@@ -65,6 +65,93 @@ test('download accelerator diagnostics cover accept/skip reason, probes, segment
   assert.match(downloader, /\[DownloadDiag\] segmented completed host=.*throughput=/)
   assert.match(debug, /LENORE_DEBUG_DOWNLOADS/)
   assert.match(debug, /export function downloadDebugLog/)
+})
+
+test('download accelerator defaults to 8 connections everywhere', () => {
+  const store = read('src/main/store.ts')
+  const engine = read('src/main/browserEngine.ts')
+  const downloader = read('src/main/downloader.ts')
+  const settings = read('src/renderer/src/components/SettingsModal.tsx')
+  assert.match(store, /downloadConcurrency: 8,/)
+  const clampStart = engine.indexOf('private clampDownloadConcurrency(')
+  const clampEnd = engine.indexOf('\n  }', clampStart)
+  assert.ok(clampStart > 0 && clampEnd > clampStart, 'clampDownloadConcurrency exists')
+  const clamp = engine.slice(clampStart, clampEnd)
+  assert.match(clamp, /if \(!Number\.isFinite\(n\) \|\| n <= 0\) return 8/)
+  assert.match(clamp, /Math\.max\(1, Math\.min\(8, n\)\)/)
+  assert.match(settings, /Math\.round\(Number\(settings\.downloadConcurrency\) \|\| 8\)/)
+  assert.match(settings, /new Set\(\[4, 6, 8, concurrency\]\)/)
+  assert.match(downloader, /Math\.round\(options\.concurrency \|\| 8\) \|\| 8/)
+  assert.match(downloader, /Math\.round\(concurrency \|\| 8\) \|\| 8/)
+  assert.doesNotMatch(store, /downloadConcurrency: 6,/)
+  assert.doesNotMatch(settings, /settings\.downloadConcurrency\) \|\| 6\)/)
+})
+
+test('reissue markers suppress handoff but let handoff-timeout reissues use the accelerator', () => {
+  const engine = read('src/main/browserEngine.ts')
+  const start = engine.indexOf('private handleWillDownload(')
+  const end = engine.indexOf('private recordHandedOffDownload(', start)
+  assert.ok(start > 0 && end > start, 'handleWillDownload section exists')
+  const section = engine.slice(start, end)
+  // Marker carries both the handoff loop guard and the accelerator-skip flag.
+  assert.match(
+    engine,
+    /private reissueMarkers = new WeakMap<\s*Session,\s*Map<string, \{ at: number; skipAccelerator: boolean \}>\s*>\(\)/
+  )
+  // Default reissue (fallback/retry/media) still skips both handoff and accelerator.
+  assert.match(
+    engine,
+    /private reissueViaDownloadItem\(\s*ses: Session,\s*url: string,\s*options: \{ skipAccelerator\?: boolean \} = \{\}\s*\): boolean/
+  )
+  assert.match(engine, /const skipAccelerator = options\.skipAccelerator !== false/)
+  assert.match(engine, /map\.set\(url, \{ at: Date\.now\(\), skipAccelerator \}\)/)
+  // Consume returns both flags and treats expired markers as absent.
+  assert.match(
+    engine,
+    /private consumeReissueMarker\(\s*ses: Session,\s*url: string\s*\): \{ reissued: boolean; skipAccelerator: boolean \}/
+  )
+  assert.match(engine, /if \(Date\.now\(\) - marker\.at >= 60_000\) return \{ reissued: false, skipAccelerator: false \}/)
+  assert.match(engine, /return \{ reissued: true, skipAccelerator: marker\.skipAccelerator \}/)
+  // Handoff still skips reissued downloads (no extension loop) but triage does not.
+  assert.match(section, /const reissuedDownload = reissue\.reissued/)
+  assert.match(section, /const skipAcceleratorForReissue = reissue\.skipAccelerator/)
+  assert.match(section, /!reissuedDownload && isHandoffEligibleUrl\(url\)/)
+  assert.match(section, /reissued: reissuedDownload/)
+  assert.match(section, /skipAcceleratorForReissue \? 'reissued-accelerator-skip' : ''/)
+  const skipBlock = section.slice(section.indexOf('const skipEngine'), section.indexOf('void this.tryInterceptWithEngine'))
+  assert.match(skipBlock, /skipAcceleratorForReissue/)
+  assert.doesNotMatch(skipBlock, /reissuedDownload/)
+  // The unclaimed handoff timeout reissues into the accelerator-enabled path.
+  assert.match(section, /reissueViaDownloadItem\(ses, url, \{ skipAccelerator: false \}\)/)
+})
+
+test('segmented downloads use stream backpressure instead of stop-and-wait chunk writes', () => {
+  const downloader = read('src/main/downloader.ts')
+  const start = downloader.indexOf('private fetchSegmentOnce(')
+  const end = downloader.indexOf('\n  private fail(', start)
+  assert.ok(start > 0 && end > start, 'fetchSegmentOnce exists')
+  const fetchOnce = downloader.slice(start, end)
+  // Chunks are queued without waiting for the previous write callback.
+  assert.match(fetchOnce, /let pendingWrites = 0/)
+  assert.match(fetchOnce, /let inFlightBytes = 0/)
+  assert.match(fetchOnce, /let waitingDrain = false/)
+  assert.doesNotMatch(fetchOnce, /let writing = false/)
+  assert.doesNotMatch(fetchOnce, /writing = true/)
+  assert.match(fetchOnce, /const remaining = length - seg\.done - inFlightBytes/)
+  // Pause only when write() reports backpressure; resume on 'drain'.
+  assert.match(fetchOnce, /attemptWriter\?\.on\('drain', onDrain\)/)
+  assert.match(fetchOnce, /attemptWriter\?\.removeListener\('drain', onDrain\)/)
+  assert.match(fetchOnce, /const ok = writer\.write\(slice, onWritten\)/)
+  assert.match(fetchOnce, /if \(!ok && !waitingDrain\) \{\s*waitingDrain = true\s*res\.pause\(\)\s*\}/)
+  assert.match(fetchOnce, /waitingDrain = false[\s\S]{0,120}res\.resume\(\)/)
+  // Completion still waits for queued writes before settling 'end'.
+  assert.match(fetchOnce, /if \(pendingWrites === 0\) finish\(\)/)
+  assert.match(fetchOnce, /if \(endSeen && pendingWrites === 0\) \{/)
+  // Append-only part files and epoch/attempt teardown remain intact.
+  assert.match(downloader, /createWriteStream\(this\.segmentFile\(seg\.index\), \{ flags: 'a' \}\)/)
+  assert.match(fetchOnce, /if \(!att\.active \|\| !this\.isRunActive\(runId\)\)/)
+  assert.match(fetchOnce, /!att\.active \|\| !this\.isRunActive\(runId\) \|\| att\.writer !== writer/)
+  assert.match(downloader, /seg\.done = this\.partSize\(seg\)/)
 })
 
 test('DownloadSpeedMeter derives live KB/s and MB/s from DownloadItem progress samples', () => {
@@ -104,9 +191,11 @@ test('browser DownloadItem progress feeds speedBps and the Downloads popup displ
   const handoffStart = engine.indexOf('private handleWillDownload(')
   const handoffEnd = engine.indexOf('private recordHandedOffDownload(', handoffStart)
   const handoffSection = engine.slice(handoffStart, handoffEnd)
-  assert.match(handoffSection, /const reissuedDownload = this\.consumeReissueMarker\(ses, url\)/)
-  assert.match(handoffSection, /skipEngine[\s\S]{0,160}reissuedDownload/)
-  assert.match(handoffSection, /reissueViaDownloadItem\(ses, url\)/)
+  assert.match(handoffSection, /const reissue = this\.consumeReissueMarker\(ses, url\)/)
+  assert.match(handoffSection, /const reissuedDownload = reissue\.reissued/)
+  assert.match(handoffSection, /const skipAcceleratorForReissue = reissue\.skipAccelerator/)
+  assert.match(handoffSection, /skipEngine[\s\S]{0,160}skipAcceleratorForReissue/)
+  assert.match(handoffSection, /reissueViaDownloadItem\(ses, url, \{ skipAccelerator: false \}\)/)
   const popover = read('src/renderer/src/components/DownloadsPopover.tsx')
   assert.match(popover, /d\.state === 'progressing' && d\.speedBps && d\.speedBps > 0/)
   assert.match(popover, /metaParts\.push\(`\$\{formatBytes\(d\.speedBps\)\}\/s`\)/)
@@ -150,7 +239,7 @@ test('handoff cancels before any Save As prompt or built-in entry and claims nev
   assert.ok(resumeStart > 0 && resumeEnd > resumeStart, 'resumeInLenore section exists')
   const resume = section.slice(resumeStart, resumeEnd)
   assert.match(resume, /setExtDownloadFilenameHint\(ses, url, handoffFilename\)/)
-  assert.match(resume, /reissueViaDownloadItem\(ses, url\)/)
+  assert.match(resume, /reissueViaDownloadItem\(ses, url, \{ skipAccelerator: false \}\)/)
   assert.doesNotMatch(resume, /assignDownloadTarget\(|setSaveDialogOptions\(|item\.cancel\(\)/)
 })
 

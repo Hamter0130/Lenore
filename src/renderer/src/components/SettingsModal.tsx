@@ -2050,7 +2050,7 @@ const DownloadsSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot })
   const [ytdlpUrl, setYtdlpUrl] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const dirLabel = settings.downloadDirectory?.trim() || 'System Downloads folder'
-  const concurrency = Math.max(1, Math.min(8, Math.round(Number(settings.downloadConcurrency) || 6)))
+  const concurrency = Math.max(1, Math.min(8, Math.round(Number(settings.downloadConcurrency) || 8)))
   const toolProgress = snapshot.mediaToolProgress || []
 
   // Snapshots are the live source of truth for the managed tools (they carry

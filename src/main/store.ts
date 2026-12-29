@@ -159,7 +159,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   startupUrls: [],
   downloadDirectory: '',
   askWhereToSave: false,
-  downloadConcurrency: 6,
+  downloadConcurrency: 8,
   ytDlpPath: '',
   ffmpegPath: '',
   developerMode: false,

@@ -721,11 +721,16 @@ export class BrowserEngine {
   /** Timers that clear a finished ("done") progress entry after it was shown. */
   private mediaToolClearTimers = new Map<MediaToolName, ReturnType<typeof setTimeout>>()
   /**
-   * URLs the engine itself asked Chromium to download after deciding not to
-   * accelerate them (retry, non-range media): the next will-download for that
-   * URL skips triage and goes straight to the DownloadItem path.
+   * URLs the engine itself asked Chromium to download again. Every marker
+   * suppresses the extension handoff for the next will-download (preventing a
+   * handoff loop). Fallback/retry markers also skip accelerator triage because
+   * the server already failed the range probe; handoff-timeout reissues set
+   * skipAccelerator=false so they enter the segmented accelerator.
    */
-  private reissueMarkers = new WeakMap<Session, Map<string, number>>()
+  private reissueMarkers = new WeakMap<
+    Session,
+    Map<string, { at: number; skipAccelerator: boolean }>
+  >()
   /** Media streams sniffed per Space id (newest first, capped). */
   private mediaStreams = new Map<string, DetectedStream[]>()
   private mediaHookSessions = new WeakSet<Session>()
@@ -1979,14 +1984,14 @@ export class BrowserEngine {
       target.dialog ||
       !target.path ||
       !/^https?:/i.test(url) ||
-      reissuedDownload
+      skipAcceleratorForReissue
     if (skipEngine) {
       const skipReason = [
         forceDialog ? 'force-dialog' : '',
         target.dialog ? 'save-as-dialog' : '',
         !target.path ? 'no-target-path' : '',
         !/^https?:/i.test(url) ? 'non-http-url' : '',
-        reissuedDownload ? 'reissued-after-handoff' : ''
+        skipAcceleratorForReissue ? 'reissued-accelerator-skip' : ''
       ]
         .filter(Boolean)
         .join('+')
@@ -2008,9 +2013,12 @@ export class BrowserEngine {
     // "downloads" permission may claim a plain http(s) browser download. If no
     // extension claims it, the download is re-issued in Lenore automatically.
     const extInitiated = this.consumeExtInitiatedDownload(ses, url)
-    // Consumed once here so both accelerator triage and handoff skip a
-    // re-issued download, whichever finishes first.
-    const reissuedDownload = this.consumeReissueMarker(ses, url)
+    // Consumed once here so both accelerator triage and handoff see the same
+    // reissue state. Handoff-timeout reissues suppress only the handoff and
+    // still enter the segmented accelerator.
+    const reissue = this.consumeReissueMarker(ses, url)
+    const reissuedDownload = reissue.reissued
+    const skipAcceleratorForReissue = reissue.skipAccelerator
     // The handoff decision is independent of askWhereToSave: when a downloads
     // extension is enabled the browser item is cancelled before any save
     // target is chosen, so the Save As dialog can only open once the claim
@@ -2089,7 +2097,7 @@ export class BrowserEngine {
               url,
               null
             )
-            if (!this.reissueViaDownloadItem(ses, url)) {
+            if (!this.reissueViaDownloadItem(ses, url, { skipAccelerator: false })) {
               try {
                 this.clearExtDownloadFilenameHint(ses, url)
               } catch {
@@ -2188,10 +2196,10 @@ export class BrowserEngine {
     this.broadcastSnapshot()
   }
 
-  /** Parallel connections for the accelerator, clamped to 1-8 (default 6). */
+  /** Parallel connections for the accelerator, clamped to 1-8 (default 8). */
   private clampDownloadConcurrency(value: unknown): number {
     const n = Math.round(Number(value))
-    if (!Number.isFinite(n) || n <= 0) return 6
+    if (!Number.isFinite(n) || n <= 0) return 8
     return Math.max(1, Math.min(8, n))
   }
 
@@ -2542,18 +2550,28 @@ export class BrowserEngine {
     this.notifyDownloadProblem(`Download failed: ${entry.filename} — ${entry.error}. Use Retry to resume.`)
   }
 
-  /** Marks a URL so the next will-download for it skips accelerator triage. */
-  private reissueViaDownloadItem(ses: Session, url: string): boolean {
+  /**
+   * Marks a URL for the next will-download so the extension handoff is still
+   * suppressed. Fallback/retry callers also skip accelerator triage by default
+   * (the server already failed the range probe); handoff-timeout reissues pass
+   * skipAccelerator:false so the reissued download can use the accelerator.
+   */
+  private reissueViaDownloadItem(
+    ses: Session,
+    url: string,
+    options: { skipAccelerator?: boolean } = {}
+  ): boolean {
     let map = this.reissueMarkers.get(ses)
     if (!map) {
       map = new Map()
       this.reissueMarkers.set(ses, map)
     }
-    map.set(url, Date.now())
+    const skipAccelerator = options.skipAccelerator !== false
+    map.set(url, { at: Date.now(), skipAccelerator })
     try {
       ses.downloadURL(url)
       downloadDebugLog(
-        `[DownloadDiag] reissued via DownloadItem host=${downloadDiagHost(url)} (next will-download skips accelerator and handoff)`
+        `[DownloadDiag] reissued via DownloadItem host=${downloadDiagHost(url)} (handoff suppressed; accelerator ${skipAccelerator ? 'suppressed' : 'eligible'})`
       )
       return true
     } catch (err) {
@@ -2565,13 +2583,17 @@ export class BrowserEngine {
     }
   }
 
-  private consumeReissueMarker(ses: Session, url: string): boolean {
+  private consumeReissueMarker(
+    ses: Session,
+    url: string
+  ): { reissued: boolean; skipAccelerator: boolean } {
     const map = this.reissueMarkers.get(ses)
-    if (!map) return false
-    const at = map.get(url)
-    if (at === undefined) return false
+    if (!map) return { reissued: false, skipAccelerator: false }
+    const marker = map.get(url)
+    if (marker === undefined) return { reissued: false, skipAccelerator: false }
     map.delete(url)
-    return Date.now() - at < 60_000
+    if (Date.now() - marker.at >= 60_000) return { reissued: false, skipAccelerator: false }
+    return { reissued: true, skipAccelerator: marker.skipAccelerator }
   }
 
   /** Resolves the Space session + fresh header snapshot for a stored entry. */
@@ -10883,10 +10905,10 @@ export class BrowserEngine {
     this.extInitiatedDownloads.get(ses)?.delete(url)
   }
 
-  /** Read-only check for a pending accelerator re-issue marker (does not consume it). */
+  /** Read-only check for a pending re-issue marker (does not consume it). */
   private peekReissueMarker(ses: Session, url: string): boolean {
-    const at = this.reissueMarkers.get(ses)?.get(url)
-    return at !== undefined && Date.now() - at < 60_000
+    const marker = this.reissueMarkers.get(ses)?.get(url)
+    return marker !== undefined && Date.now() - marker.at < 60_000
   }
 
   /**
