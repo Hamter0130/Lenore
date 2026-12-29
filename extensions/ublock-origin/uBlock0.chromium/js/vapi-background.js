@@ -1462,7 +1462,24 @@ vAPI.adminStorage = (( ) => {
             store = await webext.storage.managed.get();
         } catch {
         }
-        vAPI.storage.set({ cachedManagedStorage: store || {} });
+        store = store || {};
+        // Lenore: don't rewrite an unchanged cache on every launch. In
+        // Electron the first chrome.storage.local.set after the background
+        // page starts stalls queued storage reads for several hundred ms,
+        // which delays readyToFilter and therefore the first document load
+        // behind Lenore's fail-closed gate. Skip the write when the cached
+        // value already matches, and don't cache an empty policy at all
+        // (reading chrome.storage.managed stays fast in that case).
+        try {
+            const bin = await vAPI.storage.get('cachedManagedStorage');
+            if ( bin instanceof Object && Object.hasOwn(bin, 'cachedManagedStorage') ) {
+                if ( JSON.stringify(bin.cachedManagedStorage) === JSON.stringify(store) ) { return; }
+            } else if ( Object.keys(store).length === 0 ) {
+                return;
+            }
+        } catch {
+        }
+        vAPI.storage.set({ cachedManagedStorage: store });
     };
 
     return {

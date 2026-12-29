@@ -174,6 +174,21 @@ test('settings reconfiguration waits on the shared gate instead of checking load
   assert.ok(update.indexOf('await adblockManager.whenUblockReady(partition)') < update.indexOf('await this.enableLocalOnlyUblock(partition)'))
 })
 
+test('bundled uBO skips redundant managed-storage cache writes during startup', () => {
+  const vapi = read('../extensions/ublock-origin/uBlock0.chromium/js/vapi-background.js')
+  const start = vapi.indexOf('const cacheManagedStorage = async ( ) => {')
+  assert.ok(start > 0, 'cacheManagedStorage exists')
+  const end = vapi.indexOf('    return {', start)
+  const fn = vapi.slice(start, end)
+  // The cached value is read and compared before deciding to write; an
+  // unchanged cache and an empty policy both return without calling set().
+  const compareAt = fn.indexOf("JSON.stringify(bin.cachedManagedStorage) === JSON.stringify(store)")
+  const emptyAt = fn.indexOf('Object.keys(store).length === 0')
+  const writeAt = fn.lastIndexOf('vAPI.storage.set({ cachedManagedStorage: store })')
+  assert.ok(compareAt > 0 && emptyAt > 0 && writeAt > compareAt && writeAt > emptyAt)
+  assert.ok(fn.indexOf('return;', compareAt) > compareAt && fn.indexOf('return;', compareAt) < writeAt)
+})
+
 test('active Space session warmup starts right after engine construction and is reused by init', () => {
   const index = read('../src/main/index.ts')
   const constructAt = index.indexOf('engine = new BrowserEngine(')
