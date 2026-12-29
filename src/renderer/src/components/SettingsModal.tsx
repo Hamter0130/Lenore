@@ -47,6 +47,7 @@ import {
   themeWithWallpaper
 } from '../../../shared/themes'
 import { formatMemoryMb, normalizeMemoryBadgeThreshold } from '../../../shared/memoryFormat'
+import { handedOffEngineLabel, handedOffLabel } from '../../../shared/downloads'
 import {
   GRAIN_INTENSITY_MAX,
   GRAIN_INTENSITY_MIN,
@@ -1979,6 +1980,8 @@ const BookmarksSection: React.FC<{
 // ---------------------------------------------------------------------------
 
 function downloadStateLabel(entry: DownloadEntry): string {
+  const handedOff = handedOffLabel(entry)
+  if (handedOff) return handedOff
   if (entry.state === 'completed') return 'Completed'
   if (entry.state === 'cancelled') return 'Cancelled'
   if (entry.state === 'interrupted') return 'Failed'
@@ -1988,6 +1991,8 @@ function downloadStateLabel(entry: DownloadEntry): string {
 }
 
 function downloadEngineLabel(entry: DownloadEntry): string {
+  const handedOff = handedOffEngineLabel(entry)
+  if (handedOff) return handedOff
   if (entry.engine === 'segmented') {
     const total = entry.segments && entry.segments > 0 ? entry.segments : 1
     const active =
@@ -2045,7 +2050,7 @@ const DownloadsSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot })
   const [ytdlpUrl, setYtdlpUrl] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const dirLabel = settings.downloadDirectory?.trim() || 'System Downloads folder'
-  const concurrency = Math.max(1, Math.min(8, Math.round(Number(settings.downloadConcurrency) || 6)))
+  const concurrency = Math.max(1, Math.min(8, Math.round(Number(settings.downloadConcurrency) || 8)))
   const toolProgress = snapshot.mediaToolProgress || []
 
   // Snapshots are the live source of truth for the managed tools (they carry
@@ -2489,8 +2494,11 @@ const DownloadsSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot })
               const canRetry =
                 d.state === 'interrupted' &&
                 (!isExternal || d.engine === 'yt-dlp' || d.engine === 'ffmpeg')
+              const handedOff = d.state === 'handed-off'
               const metaParts: string[] = [downloadStateLabel(d)]
-              if (d.state === 'progressing' && d.totalBytes > 0) {
+              if (handedOff) {
+                // External manager owns the transfer; byte counts are not meaningful here.
+              } else if (d.state === 'progressing' && d.totalBytes > 0) {
                 metaParts.push(`${formatBytes(d.receivedBytes)} of ${formatBytes(d.totalBytes)}`)
               } else if (d.state === 'progressing' || d.state === 'paused') {
                 metaParts.push(formatBytes(d.receivedBytes))
@@ -2527,7 +2535,9 @@ const DownloadsSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot })
                             ? 'bg-sky-500/15 border-sky-400/25 text-sky-300'
                             : d.state === 'paused'
                               ? 'bg-amber-500/15 border-amber-400/25 text-amber-300'
-                              : 'bg-white/5 border-white/10 text-zinc-400'
+                              : handedOff
+                                ? 'bg-amber-500/15 border-amber-400/25 text-amber-300'
+                                : 'bg-white/5 border-white/10 text-zinc-400'
                       }`}
                     >
                       {d.state === 'progressing' ? (
@@ -2539,9 +2549,12 @@ const DownloadsSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot })
                       )}
                     </div>
                     <button
-                      onClick={() => void run(() => window.lenore.openDownload(d.id))}
-                      className="min-w-0 flex-1 text-left"
-                      title={d.path || d.filename}
+                      onClick={() => {
+                        if (!handedOff) void run(() => window.lenore.openDownload(d.id))
+                      }}
+                      disabled={handedOff}
+                      className={`min-w-0 flex-1 text-left ${handedOff ? 'cursor-default' : ''}`}
+                      title={handedOff ? d.filename : d.path || d.filename}
                     >
                       <div className="text-xs font-medium text-zinc-100 truncate">{d.filename}</div>
                       <div className="text-[11px] text-zinc-500 truncate">
@@ -2625,6 +2638,19 @@ const DownloadsSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot })
                           className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition"
                         >
                           <FolderOpen className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {handedOff && (
+                        <button
+                          onClick={() =>
+                            void run(() => window.lenore.downloadInLenoreInstead(d.id))
+                          }
+                          title="Download this file in Lenore instead of the external download manager"
+                          data-download-action="download-in-lenore"
+                          data-download-id={d.id}
+                          className="px-2 py-1 rounded-lg text-[10.5px] font-medium bg-white/[0.06] text-amber-200 hover:bg-amber-500/15 hover:text-amber-100 border border-amber-400/20 transition whitespace-nowrap"
+                        >
+                          Download in Lenore instead
                         </button>
                       )}
                       <button

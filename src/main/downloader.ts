@@ -53,6 +53,7 @@ import { open } from 'node:fs/promises'
 import { request as httpRequest, type IncomingMessage, type ClientRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
+import { downloadDebugLog } from '../shared/debug'
 
 /** Suffix of the scratch folder that holds in-flight segment data and metadata. */
 export const PART_DIR_SUFFIX = '.lenore-part'
@@ -67,6 +68,8 @@ const REQUEST_TIMEOUT_MS = 30_000
 const MAX_RANGE_RESTARTS = 1
 /** How often progress/speed is reported to the caller. */
 const PROGRESS_INTERVAL_MS = 300
+/** How often a LENORE_DEBUG_DOWNLOADS summary line is written during a transfer. */
+const DIAG_PROGRESS_INTERVAL_MS = 5_000
 /** File name prefix of one segment's on-disk part file inside `.lenore-part`. */
 const SEGMENT_FILE_PREFIX = 'seg-'
 const SEGMENT_FILE_SUFFIX = '.part'
@@ -126,6 +129,19 @@ function isHttpUrl(url: string): boolean {
   } catch {
     return false
   }
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host
+  } catch {
+    return '(invalid-url)'
+  }
+}
+
+function formatRate(bytes: number, elapsedMs: number): string {
+  if (!(bytes > 0) || !(elapsedMs > 0)) return '0.00 MB/s'
+  return `${(bytes / (elapsedMs / 1000) / (1024 * 1024)).toFixed(2)} MB/s`
 }
 
 /** Decodes RFC 5987 ext-value (e.g. UTF-8''na%C3%AFve.txt) or a plain token. */
@@ -354,6 +370,8 @@ export interface DownloadProbe {
   status: number
   totalBytes: number
   acceptsRanges: boolean
+  /** Raw Accept-Ranges response header (null when the server sent none). */
+  acceptRangesHeader: string | null
   mimeType: string
   /** Filename from Content-Disposition, when the server sent a usable one. */
   filename: string | null
@@ -369,6 +387,7 @@ function unsupportedProbe(reason: string, extra: Partial<DownloadProbe> = {}): D
     status: extra.status ?? 0,
     totalBytes: extra.totalBytes ?? 0,
     acceptsRanges: false,
+    acceptRangesHeader: extra.acceptRangesHeader ?? null,
     mimeType: extra.mimeType ?? '',
     filename: extra.filename ?? null,
     etag: extra.etag ?? null,
@@ -418,12 +437,21 @@ export async function probeDownload(
   const dispositionName = filenameFromDisposition(headerValue(res.headers, 'content-disposition'))
   const etag = headerValue(res.headers, 'etag') || null
   const lastModified = headerValue(res.headers, 'last-modified') || null
+  const acceptRangesHeader = headerValue(res.headers, 'accept-ranges') || null
   const contentEncoding = (headerValue(res.headers, 'content-encoding') || '').toLowerCase()
   const contentLength = Number(headerValue(res.headers, 'content-length') || '0')
   // The headers are all we need: release the socket immediately.
   res.destroy()
 
-  const base = { finalUrl, status, mimeType, filename: dispositionName, etag, lastModified }
+  const base = {
+    finalUrl,
+    status,
+    mimeType,
+    filename: dispositionName,
+    etag,
+    lastModified,
+    acceptRangesHeader
+  }
   if (crossOrigin) return unsupportedProbe('cross-origin-redirect', base)
   if (status === 401 || status === 403 || status === 407) {
     return unsupportedProbe(`auth-required (${status})`, base)
@@ -648,9 +676,12 @@ export class SegmentedDownloadTask {
   private finished = false
 
   private active = 0
+  private peakActive = 0
   private speedBps = 0
   private lastSampleAt = 0
   private lastSampleBytes = 0
+  private startedAt = 0
+  private diagLastAt = 0
   private progressTimer: NodeJS.Timeout | null = null
 
   constructor(options: SegmentedTaskOptions) {
@@ -660,7 +691,7 @@ export class SegmentedDownloadTask {
     this.headers = { ...options.headers }
     this.etag = options.etag ?? null
     this.lastModified = options.lastModified ?? null
-    this.concurrency = Math.max(1, Math.min(8, Math.round(options.concurrency || 6) || 6))
+    this.concurrency = Math.max(1, Math.min(8, Math.round(options.concurrency || 8) || 8))
     this.onProgress = options.onProgress
     this.onStateChange = options.onStateChange
     if (!Number.isFinite(this.totalBytes) || this.totalBytes <= 0) {
@@ -685,7 +716,7 @@ export class SegmentedDownloadTask {
 
   /** Number of segments the file will be split into for a given size/concurrency. */
   static plan(totalBytes: number, concurrency: number): number {
-    const c = Math.max(1, Math.min(8, Math.round(concurrency || 6) || 6))
+    const c = Math.max(1, Math.min(8, Math.round(concurrency || 8) || 8))
     if (totalBytes <= MIN_SEGMENT_BYTES) return 1
     return Math.max(1, Math.min(c, Math.ceil(totalBytes / MIN_SEGMENT_BYTES)))
   }
@@ -921,6 +952,11 @@ export class SegmentedDownloadTask {
     this.lastSampleAt = Date.now()
     this.lastSampleBytes = this.receivedBytes
     this.speedBps = 0
+    if (this.startedAt === 0) this.startedAt = this.lastSampleAt
+    this.diagLastAt = this.lastSampleAt
+    downloadDebugLog(
+      `[DownloadDiag] segmented start host=${hostOf(this.url)} segments=${this.segments.length} concurrency=${this.concurrency} total=${this.totalBytes} resumeBytes=${this.receivedBytes}`
+    )
     if (!this.progressTimer) {
       this.progressTimer = setInterval(() => this.emitProgress(), PROGRESS_INTERVAL_MS)
       this.progressTimer.unref?.()
@@ -961,6 +997,9 @@ export class SegmentedDownloadTask {
       this.reconcileSegments()
       this.persistMeta()
       this.emitProgress(true)
+      downloadDebugLog(
+        `[DownloadDiag] segmented paused host=${hostOf(this.url)} received=${this.receivedBytes}/${this.totalBytes} peakActiveSegments=${this.peakActive}`
+      )
       this.onStateChange?.('paused')
     })()
   }
@@ -1112,6 +1151,12 @@ export class SegmentedDownloadTask {
     this.lastSampleAt = now
     this.lastSampleBytes = received
     if (silent) return
+    if (this.running && !this.paused && now - this.diagLastAt >= DIAG_PROGRESS_INTERVAL_MS) {
+      this.diagLastAt = now
+      downloadDebugLog(
+        `[DownloadDiag] segmented progress host=${hostOf(this.url)} activeSegments=${this.active} segments=${this.segments.length} received=${received}/${this.totalBytes} speed=${(this.speedBps / (1024 * 1024)).toFixed(2)} MB/s`
+      )
+    }
     this.onProgress?.({
       receivedBytes: received,
       totalBytes: this.totalBytes,
@@ -1133,6 +1178,7 @@ export class SegmentedDownloadTask {
       if (this.active >= this.concurrency) break
       if (this.workers.has(seg.index) || this.attempts.has(seg.index)) continue
       this.active++
+      if (this.active > this.peakActive) this.peakActive = this.active
       this.workers.set(seg.index, { runId, index: seg.index })
       void this.runSegment(seg, runId)
         .catch((err: unknown) => {
@@ -1179,6 +1225,12 @@ export class SegmentedDownloadTask {
     this.lastSampleAt = Date.now()
     this.lastSampleBytes = 0
     this.speedBps = 0
+    this.startedAt = this.lastSampleAt
+    this.diagLastAt = this.lastSampleAt
+    this.peakActive = 0
+    downloadDebugLog(
+      `[DownloadDiag] segmented restart-from-zero host=${hostOf(this.url)} reason="${reason.message}"`
+    )
     void (async () => {
       await this.waitForClosing()
       if (!this.isRunActive(runId)) return
@@ -1357,8 +1409,13 @@ export class SegmentedDownloadTask {
       else if (this.lastModified) headers['If-Range'] = this.lastModified
 
       let done = false
-      let writing = false
       let endSeen = false
+      /** Chunks handed to the writer whose write callbacks have not fired yet. */
+      let pendingWrites = 0
+      /** Bytes in those pending writes, reserved against the segment length. */
+      let inFlightBytes = 0
+      /** True while the response is paused waiting for the writer to drain. */
+      let waitingDrain = false
       /** Leading body bytes to skip when a 200 response starts at byte 0. */
       let discard = 0
 
@@ -1508,9 +1565,20 @@ export class SegmentedDownloadTask {
           }
 
           att.res = res
+          const attemptWriter = att.writer
+          const onDrain = (): void => {
+            waitingDrain = false
+            if (done || !att.active || !this.isRunActive(runId)) return
+            try {
+              res.resume()
+            } catch {
+              // ignore
+            }
+          }
+          attemptWriter?.on('drain', onDrain)
 
           const onData = (chunk: Buffer): void => {
-            if (done || writing) return
+            if (done) return
             if (!att.active || !this.isRunActive(runId)) {
               finish(new CancelledError())
               return
@@ -1526,9 +1594,10 @@ export class SegmentedDownloadTask {
               data = data.subarray(discard)
               discard = 0
             }
-            const remaining = length - seg.done
+            const remaining = length - seg.done - inFlightBytes
             if (remaining <= 0) {
-              finish()
+              // Every byte of this segment is already queued or written: ignore
+              // any extra body bytes and let the pending writes settle 'end'.
               return
             }
             const slice = data.length > remaining ? data.subarray(0, remaining) : data
@@ -1545,13 +1614,16 @@ export class SegmentedDownloadTask {
               finish(new Error('segment writer is no longer available'))
               return
             }
-            writing = true
-            res.pause()
+            const sliceLength = slice.length
+            pendingWrites += 1
+            inFlightBytes += sliceLength
             let settled = false
             const onWritten = (werr?: Error | null): void => {
               if (settled) return
               settled = true
-              writing = false
+              pendingWrites -= 1
+              inFlightBytes -= sliceLength
+              if (done) return
               if (werr) {
                 finish(
                   !att.active || !this.isRunActive(runId) || att.writer !== writer
@@ -1569,34 +1641,36 @@ export class SegmentedDownloadTask {
                 finish(new CancelledError())
                 return
               }
-              seg.done += slice.length
+              seg.done += sliceLength
               if (seg.done >= length) {
                 finish()
                 return
               }
-              if (endSeen) {
+              if (endSeen && pendingWrites === 0) {
                 finish()
                 return
               }
-              try {
-                res.resume()
-              } catch {
-                // ignore
-              }
             }
             try {
-              writer.write(slice, onWritten)
+              const ok = writer.write(slice, onWritten)
+              // Standard stream backpressure: pause the response only when the
+              // writer's buffer is full, and resume when it drains. Chunks no
+              // longer wait for the previous chunk's write callback.
+              if (!ok && !waitingDrain) {
+                waitingDrain = true
+                res.pause()
+              }
             } catch (err) {
               // write() throws synchronously once the stream is destroyed.
               onWritten(err instanceof Error ? err : new Error(String(err)))
             }
           }
           const onEnd = (): void => {
-            // 'end' can arrive while a chunk is still being flushed: let the
-            // pending write settle first, then finish (the worker retries from
-            // the new offset if the segment is still short).
+            // 'end' can arrive while chunks are still queued to the writer: let
+            // the pending writes settle first, then finish (the worker retries
+            // from the new offset if the segment is still short).
             endSeen = true
-            if (!writing) finish()
+            if (pendingWrites === 0) finish()
           }
           const onError = (err: Error): void =>
             finish(err instanceof Error ? err : new Error(String(err)))
@@ -1604,9 +1678,9 @@ export class SegmentedDownloadTask {
           const onClose = (): void => {
             if (done) return
             // Node emits 'close' right after 'end' once the response is
-            // complete, possibly while our last chunk is still flushing to
-            // disk. Completion is decided by onEnd/onWritten in that case; only
-            // a close without 'end' is a premature disconnect.
+            // complete, possibly while queued writes are still flushing to
+            // disk. Completion is decided by onEnd/write callbacks in that case;
+            // only a close without 'end' is a premature disconnect.
             if (endSeen) return
             finish(new Error('connection closed before the segment finished'))
           }
@@ -1616,6 +1690,7 @@ export class SegmentedDownloadTask {
             res.removeListener('aborted', onAborted)
             res.removeListener('close', onClose)
             res.removeListener('error', onError)
+            attemptWriter?.removeListener('drain', onDrain)
             // Keep a no-op handler: a reset during teardown must never surface
             // as an uncaught 'error' event.
             res.on('error', () => {})
@@ -1650,6 +1725,9 @@ export class SegmentedDownloadTask {
     this.attempts.clear()
     this.workers.clear()
     this.wakeWaiters()
+    downloadDebugLog(
+      `[DownloadDiag] segmented interrupted host=${hostOf(this.url)} segments=${this.segments.length} peakActiveSegments=${this.peakActive} received=${this.receivedBytes}/${this.totalBytes} error="${message}"`
+    )
     this.onStateChange?.('interrupted', { error: message })
   }
 
@@ -1700,6 +1778,10 @@ export class SegmentedDownloadTask {
         return
       }
       this.speedBps = 0
+      const elapsedMs = this.startedAt > 0 ? Date.now() - this.startedAt : 0
+      downloadDebugLog(
+        `[DownloadDiag] segmented completed host=${hostOf(this.url)} segments=${this.segments.length} activeSegments=0 peakActiveSegments=${this.peakActive} bytes=${this.totalBytes} elapsed=${(elapsedMs / 1000).toFixed(2)}s throughput=${formatRate(this.totalBytes, elapsedMs)}`
+      )
       this.onProgress?.({
         receivedBytes: this.totalBytes,
         totalBytes: this.totalBytes,

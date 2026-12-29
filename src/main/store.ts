@@ -23,6 +23,7 @@ import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../s
 import { normalizeWallpaperPalette, paletteFromTheme, parseCssColor } from '../shared/themeTokens'
 import { normalizeThemePickerFields, setPickerTuning } from '../shared/coloredPicker'
 import { normalizeWebsiteTheme } from './websiteTheme'
+import { capDownloadsKeepingHandedOff } from '../shared/downloads'
 import { normalizeMemoryBadgeThreshold } from '../shared/memoryFormat'
 import {
   GRAIN_INTENSITY_DEFAULT,
@@ -158,7 +159,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   startupUrls: [],
   downloadDirectory: '',
   askWhereToSave: false,
-  downloadConcurrency: 6,
+  downloadConcurrency: 8,
   ytDlpPath: '',
   ffmpegPath: '',
   developerMode: false,
@@ -858,13 +859,14 @@ class StoreManager {
           archivedTabs: raw.archivedTabs || [],
           history: (raw.history || []).slice(0, MAX_HISTORY_ENTRIES),
           bookmarks: raw.bookmarks || [],
-          downloads: (raw.downloads || [])
-            .map((d) => ({
+          downloads: capDownloadsKeepingHandedOff(
+            (raw.downloads || []).map((d) => ({
               ...d,
               // A download that was in flight when the app closed is no longer running.
               state: d.state === 'progressing' ? 'interrupted' : d.state
-            }))
-            .slice(0, MAX_DOWNLOAD_ENTRIES),
+            })),
+            MAX_DOWNLOAD_ENTRIES
+          ),
           unpackedExtensions: raw.unpackedExtensions || [],
           airTrafficRules: (raw.airTrafficRules || fallback.airTrafficRules).map((rule) => {
             // `openInLittleArc` was the legacy name of `openInLenoreMini`.
@@ -992,7 +994,9 @@ class StoreManager {
     const data = this.data
     if (!data) return
     if (data.history.length > MAX_HISTORY_ENTRIES) data.history.length = MAX_HISTORY_ENTRIES
-    if (data.downloads.length > MAX_DOWNLOAD_ENTRIES) data.downloads.length = MAX_DOWNLOAD_ENTRIES
+    if (data.downloads.length > MAX_DOWNLOAD_ENTRIES) {
+      data.downloads = capDownloadsKeepingHandedOff(data.downloads, MAX_DOWNLOAD_ENTRIES)
+    }
     const never = data.settings.vaultNeverSaveOrigins
     if (!Array.isArray(never)) {
       data.settings.vaultNeverSaveOrigins = []

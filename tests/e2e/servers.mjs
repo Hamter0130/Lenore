@@ -262,6 +262,23 @@ function handler(req, res) {
     res.end()
     return
   }
+  if (url.pathname.startsWith('/download/')) {
+    const rawName = decodeURIComponent(url.pathname.slice('/download/'.length))
+    const name = rawName.replace(/[^A-Za-z0-9._-]/g, '_') || 'download.bin'
+    const body = Buffer.from('LENORE-E2E-DOWNLOAD:' + name + '\n', 'utf8')
+    // Deliberately ignore Range: the accelerator probe should report no
+    // byte-range support and let the browser DownloadItem path take over.
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-disposition': 'attachment; filename="' + name + '"',
+      'content-length': String(body.length),
+      'accept-ranges': 'none',
+      'cache-control': 'no-store',
+      'access-control-allow-origin': '*'
+    })
+    res.end(body)
+    return
+  }
   if (url.pathname !== '/favicon.ico') pingLog.push('req:' + req.headers.host + url.pathname)
   const send = (html, status = 200) => {
     res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })

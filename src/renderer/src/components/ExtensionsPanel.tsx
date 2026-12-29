@@ -13,6 +13,14 @@ import {
   Trash2
 } from 'lucide-react'
 import type { InstalledExtension } from '../../../shared/types'
+import {
+  actionBadgeForState,
+  actionTitleForState,
+  describeLimitedApiDetails,
+  describeLimitedApis,
+  limitedApisNote
+} from '../../../shared/extensionAction'
+import { ExtToggle } from './ExtToggle'
 
 interface ExtensionsPanelProps {
   developerMode: boolean
@@ -31,33 +39,6 @@ function cleanError(err: unknown): string {
     .replace(/^Error:\s*/i, '')
 }
 
-const ExtToggle: React.FC<{
-  checked: boolean
-  onChange: () => void
-  disabled?: boolean
-  label: string
-}> = ({ checked, onChange, disabled, label }) => (
-  <button
-    type="button"
-    role="switch"
-    aria-checked={checked}
-    aria-label={label}
-    disabled={disabled}
-    onClick={onChange}
-    className={`relative w-9 h-5 rounded-full shrink-0 transition-colors duration-150 border disabled:opacity-40 ${
-      checked
-        ? 'bg-emerald-500/80 border-emerald-300/50'
-        : 'bg-black/40 border-white/15 hover:bg-black/55'
-    }`}
-  >
-    <span
-      className={`absolute top-0.5 left-0.5 w-3.5 h-3.5 rounded-full bg-white shadow transition-transform duration-150 ${
-        checked ? 'translate-x-4' : ''
-      }`}
-    />
-  </button>
-)
-
 export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
   developerMode,
   spaceId,
@@ -70,6 +51,7 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
   const [input, setInput] = useState('')
   const [installing, setInstalling] = useState(false)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [toggleErrors, setToggleErrors] = useState<Record<string, string>>({})
   const [loadingUnpacked, setLoadingUnpacked] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -147,12 +129,18 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
     if (busyId) return
     const next = ext.enabled === false
     setBusyId(ext.id)
-    setError(null)
+    setToggleErrors((prev) => {
+      if (!(ext.id in prev)) return prev
+      const copy = { ...prev }
+      delete copy[ext.id]
+      return copy
+    })
     try {
       setExtensions(await window.lenore.setExtensionEnabled(ext.id, next))
       flash(`${next ? 'Enabled' : 'Disabled'} ${ext.name}`)
     } catch (err) {
-      setError(cleanError(err))
+      // Shown inline under the switch for the failing row (role=alert).
+      setToggleErrors((prev) => ({ ...prev, [ext.id]: cleanError(err) }))
     } finally {
       setBusyId(null)
     }
@@ -345,6 +333,8 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
             const isOpen = Boolean(expanded[ext.id])
             const busy = busyId === ext.id
             const pinned = (pinnedExtensions || []).includes(ext.id)
+            const actionBadge = actionBadgeForState(ext.actionState)
+            const actionTitle = actionTitleForState(ext.actionState)
             return (
               <div
                 key={ext.id}
@@ -385,7 +375,26 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                           Disabled
                         </span>
                       )}
+                      {actionBadge && (
+                        <span
+                          data-extension-action-badge={ext.id}
+                          title={actionTitle || actionBadge.text}
+                          style={{ backgroundColor: actionBadge.backgroundColor, color: actionBadge.color }}
+                          className="max-w-[140px] truncate rounded px-1.5 py-0.5 text-[9.5px] font-semibold"
+                        >
+                          {actionBadge.text}
+                        </span>
+                      )}
                     </div>
+                    {actionTitle && (
+                      <div
+                        data-extension-action-title={ext.id}
+                        title={actionTitle}
+                        className="text-[10.5px] text-zinc-300 mt-1 whitespace-normal break-words"
+                      >
+                        {actionTitle}
+                      </div>
+                    )}
                     {developerMode && (
                       <div className="text-[10px] text-zinc-500 font-mono mt-0.5 truncate">
                         ID: {ext.id}
@@ -394,6 +403,25 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                     {ext.description && (
                       <div className="text-[11px] text-zinc-400 mt-1 line-clamp-2">
                         {ext.description}
+                      </div>
+                    )}
+                    {ext.loadError && (
+                      <div
+                        data-extension-load-error={ext.id}
+                        role="alert"
+                        title={ext.loadError}
+                        className="text-[10.5px] text-rose-200/95 mt-1 break-words"
+                      >
+                        Could not load: {ext.loadError}
+                      </div>
+                    )}
+                    {ext.limitedApis && ext.limitedApis.length > 0 && (
+                      <div
+                        data-extension-limits-text={ext.id}
+                        title={limitedApisNote(ext.limitedApis)}
+                        className="text-[10.5px] text-amber-200/85 mt-1 whitespace-normal break-words"
+                      >
+                        Limited in Lenore: {describeLimitedApis(ext.limitedApis)}
                       </div>
                     )}
                     <div className="flex items-center flex-wrap gap-1.5 mt-2.5">
@@ -471,6 +499,8 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                       label={`Enable ${ext.name}`}
                       checked={enabled}
                       disabled={busy}
+                      loading={busy}
+                      error={toggleErrors[ext.id]}
                       onChange={() => void toggleEnabled(ext)}
                     />
                     <span className="text-[10px] text-zinc-500">{enabled ? 'On' : 'Off'}</span>
@@ -509,6 +539,22 @@ export const ExtensionsPanel: React.FC<ExtensionsPanelProps> = ({
                         {ext.optionsUrl ? 'Has options page' : 'No options page'}
                       </span>
                     </div>
+                    {ext.limitedApis && ext.limitedApis.length > 0 && (
+                      <div className="sm:col-span-2" data-extension-limits-details={ext.id}>
+                        <div className="text-zinc-500 mb-0.5">Limited APIs</div>
+                        <ul className="list-disc pl-4 space-y-0.5 text-[10.5px] text-amber-200/85">
+                          {describeLimitedApiDetails(ext.limitedApis).map((item) => (
+                            <li key={item.api} className="whitespace-normal break-words">
+                              <span className="font-mono text-amber-100/90">{item.api}</span> —{' '}
+                              {item.text}
+                            </li>
+                          ))}
+                        </ul>
+                        <div className="text-[10.5px] text-zinc-400 mt-0.5">
+                          Everything else runs normally.
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

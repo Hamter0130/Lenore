@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Example Download Catcher",
+  "version": "1.0",
+  "description": "Generic fake download-manager extension used by Lenore's E2E handoff test.",
+  "permissions": [
+    "downloads"
+  ],
+  "action": {
+    "default_title": "Example Download Catcher"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

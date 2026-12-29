@@ -182,7 +182,8 @@ import {
   legacyWorkspacePartitions,
   workspaceSessionPartition
 } from '../shared/workspaceSession'
-import { debugLog } from '../shared/debug'
+import { debugLog, downloadDebugLog } from '../shared/debug'
+import { capDownloadsKeepingHandedOff } from '../shared/downloads'
 import {
   authorizeExtensionOp,
   authorizeNavigationUrl,
@@ -194,6 +195,13 @@ import {
   validateEraseQuery,
   type ExtensionPermissionPolicy
 } from '../shared/extensionBridgePolicy'
+import {
+  DownloadHandoff,
+  isHandoffEligibleUrl,
+  shouldOfferDownloadHandoff,
+  type PendingDownloadClaim
+} from './downloadHandoff'
+import { DownloadSpeedMeter } from './downloadSpeed'
 import { registerSenderRole } from './senderGuard'
 import {
   createExtensionPopupUrlGuard,
@@ -417,6 +425,43 @@ function downloadPathKey(path: string): string {
   return process.platform === 'win32' ? path.toLowerCase() : path
 }
 
+function downloadDiagHost(url: string): string {
+  try {
+    return new URL(url).host
+  } catch {
+    return '(invalid-url)'
+  }
+}
+
+/**
+ * One-line accelerator decision diagnostic for LENORE_DEBUG_DOWNLOADS=1.
+ * Logs hosts (never full URLs or cookies), probe status, Accept-Ranges header
+ * and the exact accept/skip reason.
+ */
+function logAcceleratorDiagnostic(
+  action: 'accepted' | 'skipped',
+  context: string,
+  reason: string,
+  requestedUrl: string,
+  probe: DownloadProbe | null,
+  extraFields: string[] = [],
+  finalUrlOverride?: string
+): void {
+  const finalHost = downloadDiagHost(finalUrlOverride || probe?.finalUrl || requestedUrl)
+  const parts = [
+    `[DownloadDiag] accelerator ${action}`,
+    `context=${context}`,
+    `reason=${reason}`,
+    `host=${finalHost}`,
+    `requestedHost=${downloadDiagHost(requestedUrl)}`,
+    `status=${probe ? probe.status : 'n/a'}`,
+    `206=${probe ? (probe.status === 206 ? 'yes' : 'no') : 'n/a'}`,
+    `acceptRanges=${probe ? probe.acceptRangesHeader ?? '(none)' : 'n/a'}`
+  ]
+  if (extraFields.length > 0) parts.push(...extraFields)
+  downloadDebugLog(parts.join(' '))
+}
+
 /**
  * Chromium's DownloadItem writes to a private scratch folder (one per item)
  * instead of the user's final path. Cancelling a DownloadItem makes Chromium
@@ -625,6 +670,13 @@ export class BrowserEngine {
   private reservedDownloadPaths = new Set<string>()
   /** Download URLs that must show the native Save-as dialog even when askWhereToSave is off. */
   private forceSaveDialogUrls = new Set<string>()
+  /** Pause-claim-resume handoff for loaded extension download managers (session+URL+filename keyed). */
+  private downloadHandoff = new DownloadHandoff()
+  /** Stable per-session tokens for handoff keys (WeakMap keeps sessions collectable). */
+  private downloadSessionKeys = new WeakMap<Session, number>()
+  private nextDownloadSessionKey = 1
+  /** URLs started by chrome.downloads.download so their re-entrant will-download skips handoff. */
+  private extInitiatedDownloads = new WeakMap<Session, Map<string, number>>()
   /** Active segmented-accelerator tasks keyed by download entry id. */
   private downloadTasks = new Map<string, SegmentedDownloadTask>()
   /** Chromium DownloadItems tracked by the fallback path, for pause/resume. */
@@ -669,11 +721,16 @@ export class BrowserEngine {
   /** Timers that clear a finished ("done") progress entry after it was shown. */
   private mediaToolClearTimers = new Map<MediaToolName, ReturnType<typeof setTimeout>>()
   /**
-   * URLs the engine itself asked Chromium to download after deciding not to
-   * accelerate them (retry, non-range media): the next will-download for that
-   * URL skips triage and goes straight to the DownloadItem path.
+   * URLs the engine itself asked Chromium to download again. Every marker
+   * suppresses the extension handoff for the next will-download (preventing a
+   * handoff loop). Fallback/retry markers also skip accelerator triage because
+   * the server already failed the range probe; handoff-timeout reissues set
+   * skipAccelerator=false so they enter the segmented accelerator.
    */
-  private reissueMarkers = new WeakMap<Session, Map<string, number>>()
+  private reissueMarkers = new WeakMap<
+    Session,
+    Map<string, { at: number; skipAccelerator: boolean }>
+  >()
   /** Media streams sniffed per Space id (newest first, capped). */
   private mediaStreams = new Map<string, DetectedStream[]>()
   private mediaHookSessions = new WeakSet<Session>()
@@ -1735,6 +1792,11 @@ export class BrowserEngine {
     } catch {
       filenameHint = undefined
     }
+    /** Runs the normal Lenore download path (save target + entry + accelerator triage). */
+    let lenoreStarted = false
+    const startLenoreDownload = (): void => {
+    if (lenoreStarted) return
+    lenoreStarted = true
     const target = this.assignDownloadTarget(item, forceDialog, filenameHint)
     if (!target.ok) {
       try {
@@ -1772,10 +1834,15 @@ export class BrowserEngine {
         engine: 'browser'
       }
       store.downloads.unshift(entry)
-      if (store.downloads.length > 100) store.downloads.length = 100
+      store.downloads = capDownloadsKeepingHandedOff(store.downloads, 100)
       this.downloadItems.set(entry.id, item)
       const staging = target.staging
       if (staging) this.downloadStagingDirs.set(entry.id, staging)
+      // Browser DownloadItems do not report a speed themselves (this path is
+      // also used for re-issued downloads after an unclaimed handoff), so
+      // derive a smoothed bytes/sec value from progress samples.
+      const speedMeter = new DownloadSpeedMeter()
+      speedMeter.reset(Math.max(0, item.getReceivedBytes()), Date.now())
       storeManager.scheduleSave()
       this.broadcastSnapshot()
 
@@ -1784,6 +1851,7 @@ export class BrowserEngine {
         this.downloadItems.delete(entry.id)
         entry.activeSegments = 0
         entry.speedBps = 0
+        speedMeter.pause()
         entry.receivedBytes = Math.max(0, item.getReceivedBytes())
         entry.totalBytes = Math.max(0, item.getTotalBytes())
         let settled: 'completed' | 'cancelled' | 'interrupted' = state
@@ -1851,7 +1919,9 @@ export class BrowserEngine {
       }
 
       item.on('updated', (_e, state) => {
-        entry.receivedBytes = Math.max(0, item.getReceivedBytes())
+        const now = Date.now()
+        const receivedBytes = Math.max(0, item.getReceivedBytes())
+        entry.receivedBytes = receivedBytes
         entry.totalBytes = Math.max(0, item.getTotalBytes())
         if (state === 'interrupted') {
           // Electron 45 does not reliably emit 'done' for an interrupted
@@ -1870,11 +1940,19 @@ export class BrowserEngine {
             entry.state = 'paused'
             entry.speedBps = 0
             entry.activeSegments = 0
-          } else if (entry.state !== 'progressing') {
-            // Resumed after a pause/interruption.
-            entry.state = 'progressing'
-            entry.endedAt = undefined
-            entry.error = undefined
+            speedMeter.pause()
+          } else {
+            const resumed = entry.state !== 'progressing'
+            if (resumed) {
+              // Resumed after a pause/interruption.
+              entry.state = 'progressing'
+              entry.endedAt = undefined
+              entry.error = undefined
+              speedMeter.reset(receivedBytes, now)
+              entry.speedBps = 0
+            } else {
+              entry.speedBps = speedMeter.sample(receivedBytes, now)
+            }
           }
           this.scheduleStatsBroadcast()
         }
@@ -1906,8 +1984,18 @@ export class BrowserEngine {
       target.dialog ||
       !target.path ||
       !/^https?:/i.test(url) ||
-      this.consumeReissueMarker(ses, url)
+      skipAcceleratorForReissue
     if (skipEngine) {
+      const skipReason = [
+        forceDialog ? 'force-dialog' : '',
+        target.dialog ? 'save-as-dialog' : '',
+        !target.path ? 'no-target-path' : '',
+        !/^https?:/i.test(url) ? 'non-http-url' : '',
+        skipAcceleratorForReissue ? 'reissued-accelerator-skip' : ''
+      ]
+        .filter(Boolean)
+        .join('+')
+      logAcceleratorDiagnostic('skipped', 'will-download', skipReason, url, null)
       runDownloadItem()
       return
     }
@@ -1919,12 +2007,199 @@ export class BrowserEngine {
         console.warn('[Downloads] Accelerator triage failed; using the download path:', err)
         runDownloadItem()
       })
+    }
+
+    // External download manager handoff: any loaded extension with the
+    // "downloads" permission may claim a plain http(s) browser download. If no
+    // extension claims it, the download is re-issued in Lenore automatically.
+    const extInitiated = this.consumeExtInitiatedDownload(ses, url)
+    // Consumed once here so both accelerator triage and handoff see the same
+    // reissue state. Handoff-timeout reissues suppress only the handoff and
+    // still enter the segmented accelerator.
+    const reissue = this.consumeReissueMarker(ses, url)
+    const reissuedDownload = reissue.reissued
+    const skipAcceleratorForReissue = reissue.skipAccelerator
+    // The handoff decision is independent of askWhereToSave: when a downloads
+    // extension is enabled the browser item is cancelled before any save
+    // target is chosen, so the Save As dialog can only open once the claim
+    // window ends unclaimed.
+    const handoffCandidates =
+      !forceDialog && !extInitiated && !reissuedDownload && isHandoffEligibleUrl(url)
+        ? this.extensionsWithDownloadsPermission(ses)
+        : []
+    if (
+      shouldOfferDownloadHandoff({
+        url,
+        forceDialog,
+        extensionInitiated: extInitiated,
+        reissued: reissuedDownload,
+        hasDownloadsExtension: handoffCandidates.length > 0
+      })
+    ) {
+      const targets = handoffCandidates
+      if (targets.length > 0) {
+        const handoffFilename = (filenameHint || item.getFilename() || '').trim() || 'download'
+        const handoffSpaceId = this.spaceIdForSession(ses)
+        const handoffStartedAt = Date.now()
+        let handoffMime = ''
+        let handoffTotal = 0
+        try {
+          handoffMime = item.getMimeType() || ''
+          handoffTotal = Math.max(0, item.getTotalBytes())
+        } catch {
+          // item metadata is best-effort
+        }
+        // Cancel the browser item immediately instead of pausing: Electron
+        // opens its default native Save As dialog for any will-download item
+        // without a save path once this handler returns, and a buffered tiny
+        // download can finish during the claim window. Extensions still
+        // receive synthetic download events; if none claims it, resumeInLenore
+        // re-issues the URL through the normal Lenore download path.
+        let cancelledForHandoff = false
+        try {
+          item.cancel()
+          cancelledForHandoff = true
+        } catch (err) {
+          console.warn('[Downloads] Could not cancel download for handoff:', err)
+        }
+        if (cancelledForHandoff) {
+          logAcceleratorDiagnostic(
+            'skipped',
+            'will-download',
+            'extension-handoff-window',
+            url,
+            null,
+            [`extensions=${targets.length}`]
+          )
+          let pendingClaimId: string | null = null
+          const cancelPending = (): void => {
+            if (!pendingClaimId) return
+            this.downloadHandoff.cancel(pendingClaimId)
+            pendingClaimId = null
+          }
+          const resumeInLenore = (): void => {
+            cancelPending()
+            // Cookie-bearing URLs still enter the handoff window: download
+            // manager extensions commonly trigger their own fetch from the
+            // same response (often using the cookies permission), so
+            // re-issuing in Lenore early would duplicate that download. An
+            // extension must claim the handoff; if it does not, the timeout
+            // re-issues the URL in Lenore with the browser's cookies intact.
+            try {
+              this.setExtDownloadFilenameHint(ses, url, handoffFilename)
+            } catch {
+              // filename hint is best-effort
+            }
+            logAcceleratorDiagnostic(
+              'skipped',
+              'will-download',
+              'extension-handoff-unclaimed-reissued',
+              url,
+              null
+            )
+            if (!this.reissueViaDownloadItem(ses, url, { skipAccelerator: false })) {
+              try {
+                this.clearExtDownloadFilenameHint(ses, url)
+              } catch {
+                // ignore
+              }
+            }
+          }
+          try {
+            const claim = this.downloadHandoff.begin({
+              sessionId: this.downloadSessionKey(ses),
+              url,
+              filename: handoffFilename,
+              onClaim: (claimed) => {
+                // An extension claimed this exact download: record only the
+                // handed-off placeholder; the browser item was already
+                // cancelled, so nothing else can save or duplicate it.
+                pendingClaimId = null
+                logAcceleratorDiagnostic(
+                  'skipped',
+                  'will-download',
+                  'extension-handoff-claimed',
+                  claimed.url || url,
+                  null,
+                  [`claimedBy=${claimed.claimedBy || 'external'}`],
+                  url
+                )
+                this.recordHandedOffDownload({
+                  filename: claimed.filename || handoffFilename,
+                  url: claimed.url,
+                  mimeType: handoffMime,
+                  totalBytes: handoffTotal,
+                  startedAt: handoffStartedAt,
+                  spaceId: handoffSpaceId,
+                  handedOffTo: claimed.claimedBy || 'external'
+                })
+              },
+              onResume: () => {
+                // Nobody claimed it in time: re-issue into Lenore's own path.
+                pendingClaimId = null
+                resumeInLenore()
+              }
+            })
+            if (!claim) {
+              resumeInLenore()
+            } else {
+              pendingClaimId = claim.claimId
+              this.emitExtensionDownloadEvent(ses, targets, claim, item, {
+                mimeType: handoffMime,
+                totalBytes: handoffTotal
+              })
+            }
+          } catch (err) {
+            console.warn(
+              '[Downloads] Download handoff failed; keeping the download in Lenore:',
+              err
+            )
+            cancelPending()
+            resumeInLenore()
+          }
+          return
+        }
+      }
+    }
+    startLenoreDownload()
   }
 
-  /** Parallel connections for the accelerator, clamped to 1-8 (default 6). */
+  /** Creates the persistent placeholder for a download claimed by an external manager. */
+  private recordHandedOffDownload(input: {
+    filename: string
+    url: string
+    mimeType: string
+    totalBytes: number
+    startedAt: number
+    spaceId: string
+    handedOffTo?: string
+  }): void {
+    const store = storeManager.get()
+    const entry: DownloadEntry = {
+      id: randomUUID(),
+      filename: input.filename || 'download',
+      url: input.url,
+      path: '',
+      mimeType: input.mimeType || '',
+      totalBytes: Math.max(0, input.totalBytes),
+      receivedBytes: 0,
+      state: 'handed-off',
+      startedAt: input.startedAt,
+      endedAt: Date.now(),
+      spaceId: input.spaceId,
+      engine: 'browser',
+      handedOffTo: input.handedOffTo || 'external'
+    }
+    store.downloads.unshift(entry)
+    store.downloads = capDownloadsKeepingHandedOff(store.downloads, 100)
+    storeManager.scheduleSave()
+    this.broadcastSnapshot()
+  }
+
+  /** Parallel connections for the accelerator, clamped to 1-8 (default 8). */
   private clampDownloadConcurrency(value: unknown): number {
     const n = Math.round(Number(value))
-    if (!Number.isFinite(n) || n <= 0) return 6
+    if (!Number.isFinite(n) || n <= 0) return 8
     return Math.max(1, Math.min(8, n))
   }
 
@@ -2011,7 +2286,17 @@ export class BrowserEngine {
     debugLog(
       `[Downloads] accelerator probe ${url.slice(0, 140)} -> supported=${probe.supported} (${probe.reason}) total=${probe.totalBytes} ranges=${probe.acceptsRanges}`
     )
-    if (!probe.supported || !probe.finalUrl || probe.totalBytes <= 0) return false
+    if (!probe.supported || !probe.finalUrl || probe.totalBytes <= 0) {
+      const reason = !probe.supported
+        ? probe.reason
+        : !probe.finalUrl
+          ? 'missing-final-url'
+          : 'missing-total-bytes'
+      logAcceleratorDiagnostic('skipped', 'will-download', reason, url, probe, [
+        `concurrency=${concurrency}`
+      ])
+      return false
+    }
     // The DownloadItem may have finished (or been cancelled) while the probe
     // was running. A finished item means the file is already in the scratch
     // folder: leave it to the normal path so runDownloadItem moves it into the
@@ -2019,11 +2304,23 @@ export class BrowserEngine {
     // writes to `finalPath`, so Chromium's cancel clean-up cannot touch the
     // accelerator's file.)
     let progressing = true
+    let itemState = 'unknown'
     try {
-      const state = item.getState()
-      if (state === 'cancelled') return true
-      progressing = state === 'progressing'
+      itemState = String(item.getState())
+      if (itemState === 'cancelled') {
+        logAcceleratorDiagnostic(
+          'skipped',
+          'will-download',
+          'item-cancelled-during-probe',
+          url,
+          probe,
+          [`concurrency=${concurrency}`]
+        )
+        return true
+      }
+      progressing = itemState === 'progressing'
     } catch {
+      itemState = 'destroyed'
       // item already gone: fall through and let cancel() handle it
     }
     if (progressing) {
@@ -2042,14 +2339,41 @@ export class BrowserEngine {
           stateNow = 'destroyed'
         }
         // Completed/interrupted in the meantime: let the normal path settle it.
-        if (stateNow !== 'cancelled') return false
+        if (stateNow !== 'cancelled') {
+          logAcceleratorDiagnostic(
+            'skipped',
+            'will-download',
+            `item-cancel-failed (state=${stateNow})`,
+            url,
+            probe,
+            [`concurrency=${concurrency}`]
+          )
+          return false
+        }
       }
     } else {
+      logAcceleratorDiagnostic(
+        'skipped',
+        'will-download',
+        `item-not-progressing (state=${itemState})`,
+        url,
+        probe,
+        [`concurrency=${concurrency}`]
+      )
       return false
     }
     // Chromium deletes its scratch file on cancel; drop the scratch folder too.
     if (staging) this.scheduleStagingCleanup(staging.dir)
     if (reservedKey) this.reservedDownloadPaths.delete(reservedKey)
+    const plannedSegments = SegmentedDownloadTask.plan(probe.totalBytes, concurrency)
+    logAcceleratorDiagnostic(
+      'accepted',
+      'will-download',
+      probe.reason || 'range-supported',
+      url,
+      probe,
+      [`total=${probe.totalBytes}`, `concurrency=${concurrency}`, `segments=${plannedSegments}`]
+    )
     this.beginSegmentedDownload({
       id: randomUUID(),
       url,
@@ -2105,7 +2429,7 @@ export class BrowserEngine {
         speedBps: 0
       }
       store.downloads.unshift(entry)
-      if (store.downloads.length > 100) store.downloads.length = 100
+      store.downloads = capDownloadsKeepingHandedOff(store.downloads, 100)
     }
     entry.engine = 'segmented'
     entry.url = args.url
@@ -2226,31 +2550,50 @@ export class BrowserEngine {
     this.notifyDownloadProblem(`Download failed: ${entry.filename} — ${entry.error}. Use Retry to resume.`)
   }
 
-  /** Marks a URL so the next will-download for it skips accelerator triage. */
-  private reissueViaDownloadItem(ses: Session, url: string): void {
+  /**
+   * Marks a URL for the next will-download so the extension handoff is still
+   * suppressed. Fallback/retry callers also skip accelerator triage by default
+   * (the server already failed the range probe); handoff-timeout reissues pass
+   * skipAccelerator:false so the reissued download can use the accelerator.
+   */
+  private reissueViaDownloadItem(
+    ses: Session,
+    url: string,
+    options: { skipAccelerator?: boolean } = {}
+  ): boolean {
     let map = this.reissueMarkers.get(ses)
     if (!map) {
       map = new Map()
       this.reissueMarkers.set(ses, map)
     }
-    map.set(url, Date.now())
+    const skipAccelerator = options.skipAccelerator !== false
+    map.set(url, { at: Date.now(), skipAccelerator })
     try {
       ses.downloadURL(url)
+      downloadDebugLog(
+        `[DownloadDiag] reissued via DownloadItem host=${downloadDiagHost(url)} (handoff suppressed; accelerator ${skipAccelerator ? 'suppressed' : 'eligible'})`
+      )
+      return true
     } catch (err) {
       map.delete(url)
       this.notifyDownloadProblem(
         `Could not start the download: ${err instanceof Error ? err.message : String(err)}`
       )
+      return false
     }
   }
 
-  private consumeReissueMarker(ses: Session, url: string): boolean {
+  private consumeReissueMarker(
+    ses: Session,
+    url: string
+  ): { reissued: boolean; skipAccelerator: boolean } {
     const map = this.reissueMarkers.get(ses)
-    if (!map) return false
-    const at = map.get(url)
-    if (at === undefined) return false
+    if (!map) return { reissued: false, skipAccelerator: false }
+    const marker = map.get(url)
+    if (marker === undefined) return { reissued: false, skipAccelerator: false }
     map.delete(url)
-    return Date.now() - at < 60_000
+    if (Date.now() - marker.at >= 60_000) return { reissued: false, skipAccelerator: false }
+    return { reissued: true, skipAccelerator: marker.skipAccelerator }
   }
 
   /** Resolves the Space session + fresh header snapshot for a stored entry. */
@@ -2404,6 +2747,31 @@ export class BrowserEngine {
   }
 
   /**
+   * Replaces a handed-off placeholder with a real Lenore download of
+   * the same URL (explicit user action). The re-issue marker makes the next
+   * will-download skip both the external handoff and the accelerator, so it
+   * always goes through Lenore's normal browser-download path.
+   */
+  async downloadInLenoreInstead(id: string): Promise<void> {
+    const entry = this.getDownload(id)
+    if (!entry) throw new Error('Download not found.')
+    if (entry.state !== 'handed-off') {
+      throw new Error('This download was not handed to an external download manager.')
+    }
+    if (!/^https?:/i.test(entry.url)) {
+      throw new Error('This download cannot be restarted in Lenore.')
+    }
+    const ctx = await this.sessionContextForEntry(entry)
+    this.setExtDownloadFilenameHint(ctx.ses, entry.url, entry.filename)
+    const started = this.reissueViaDownloadItem(ctx.ses, entry.url)
+    if (!started) {
+      this.clearExtDownloadFilenameHint(ctx.ses, entry.url)
+      return
+    }
+    this.removeDownload(id)
+  }
+
+  /**
    * Internal, non-recursive restart path shared by resumeDownload and
    * retryDownload. Neither public method calls the other any more; both call
    * this helper once. Segmented entries resume from their persisted part
@@ -2422,6 +2790,16 @@ export class BrowserEngine {
     const snapshot = this.downloadRequestSnapshots.get(id)
     if (entry.engine === 'segmented') {
       if (snapshot) {
+        const segments = SegmentedDownloadTask.plan(snapshot.totalBytes, concurrency)
+        logAcceleratorDiagnostic(
+          'accepted',
+          'retry-snapshot',
+          'resume-part-folder',
+          entry.url,
+          null,
+          [`total=${snapshot.totalBytes}`, `concurrency=${concurrency}`, `segments=${segments}`],
+          snapshot.url
+        )
         this.beginSegmentedDownload({
           id: entry.id,
           url: entry.url,
@@ -2443,6 +2821,15 @@ export class BrowserEngine {
       const probe = await probeDownload(entry.url, ctx.headers, { timeoutMs: 15_000 })
       if (probe.supported && probe.finalUrl && probe.totalBytes > 0) {
         this.reservedDownloadPaths.add(downloadPathKey(entry.path))
+        const segments = SegmentedDownloadTask.plan(probe.totalBytes, concurrency)
+        logAcceleratorDiagnostic(
+          'accepted',
+          'retry-reprobe',
+          probe.reason || 'range-supported',
+          entry.url,
+          probe,
+          [`total=${probe.totalBytes}`, `concurrency=${concurrency}`, `segments=${segments}`]
+        )
         this.beginSegmentedDownload({
           id: entry.id,
           url: entry.url,
@@ -2460,6 +2847,14 @@ export class BrowserEngine {
         return
       }
       // The server no longer offers ranges: restart as a browser download.
+      const fallbackReason = !probe.supported
+        ? probe.reason
+        : !probe.finalUrl
+          ? 'missing-final-url'
+          : 'missing-total-bytes'
+      logAcceleratorDiagnostic('skipped', 'retry-reprobe', fallbackReason, entry.url, probe, [
+        `concurrency=${concurrency}`
+      ])
       debugLog(
         `[Downloads] Retry for ${entry.filename}: accelerator unsupported (${probe.reason}); restarting as a browser download`
       )
@@ -2555,7 +2950,7 @@ export class BrowserEngine {
       activeSegments: 0
     }
     store.downloads.unshift(entry)
-    if (store.downloads.length > 100) store.downloads.length = 100
+    store.downloads = capDownloadsKeepingHandedOff(store.downloads, 100)
     this.downloadRequestSnapshots.set(entry.id, {
       url: target,
       headers: headers || {},
@@ -2703,7 +3098,7 @@ export class BrowserEngine {
       activeSegments: 0
     }
     store.downloads.unshift(entry)
-    if (store.downloads.length > 100) store.downloads.length = 100
+    store.downloads = capDownloadsKeepingHandedOff(store.downloads, 100)
     this.downloadRequestSnapshots.set(entry.id, {
       url,
       headers,
@@ -2802,6 +3197,7 @@ export class BrowserEngine {
     ses: Session,
     headers: Record<string, string>
   ): Promise<'segmented' | 'browser'> {
+    const concurrency = this.clampDownloadConcurrency(storeManager.get().settings.downloadConcurrency)
     const probe: DownloadProbe = await probeDownload(url, headers, { timeoutMs: 15_000 })
     if (probe.supported && probe.finalUrl && probe.totalBytes > 0) {
       const dirRes = this.prepareDownloadDir()
@@ -2814,6 +3210,15 @@ export class BrowserEngine {
         this.reservedDownloadPaths.has(downloadPathKey(p))
       )
       this.reservedDownloadPaths.add(downloadPathKey(finalPath))
+      const segments = SegmentedDownloadTask.plan(probe.totalBytes, concurrency)
+      logAcceleratorDiagnostic(
+        'accepted',
+        'media-direct',
+        probe.reason || 'range-supported',
+        url,
+        probe,
+        [`total=${probe.totalBytes}`, `concurrency=${concurrency}`, `segments=${segments}`]
+      )
       this.beginSegmentedDownload({
         id: randomUUID(),
         url,
@@ -2826,10 +3231,18 @@ export class BrowserEngine {
         etag: probe.etag,
         lastModified: probe.lastModified,
         spaceId,
-        concurrency: this.clampDownloadConcurrency(storeManager.get().settings.downloadConcurrency)
+        concurrency
       })
       return 'segmented'
     }
+    const fallbackReason = !probe.supported
+      ? probe.reason
+      : !probe.finalUrl
+        ? 'missing-final-url'
+        : 'missing-total-bytes'
+    logAcceleratorDiagnostic('skipped', 'media-direct', fallbackReason, url, probe, [
+      `concurrency=${concurrency}`
+    ])
     debugLog(
       `[Downloads] Direct URL falling back to the browser download path (${probe.reason})`
     )
@@ -3548,6 +3961,8 @@ export class BrowserEngine {
     // Favicon URL rewrites are pure for the duration of one snapshot (they
     // depend only on the favicon, the Space and favorite status). Memoize per
     // snapshot so each distinct (favorite, Space, favicon) pair is built once.
+    const activeSpace = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+    const activePartition = activeSpace ? this.partitionForSpace(activeSpace) : null
     const faviconMemo = new Map<string, string | undefined>()
     const faviconRewrite = (
       favicon: string | undefined,
@@ -3572,14 +3987,14 @@ export class BrowserEngine {
       historyRevision: this.historyRevision,
       historyCount: Math.min(store.history.length, SNAPSHOT_HISTORY_LIMIT),
       downloadsRevision: this.downloadsRevision,
-      downloadsCount: Math.min(store.downloads.length, SNAPSHOT_DOWNLOADS_LIMIT),
+      downloadsCount: capDownloadsKeepingHandedOff(store.downloads, SNAPSHOT_DOWNLOADS_LIMIT).length,
       mediaStreams: this.getMediaStreams(),
       mediaTools: getMediaToolsStateSync(),
       mediaToolProgress: this.getMediaToolProgress(),
       airTrafficRules: store.airTrafficRules,
       boosts: store.boosts,
       easels: store.easels,
-      extensions: extensionManager.list(),
+      extensions: extensionManager.listForPartition(activePartition),
       settings: store.settings,
       peek: { ...this.peekState },
       extensionPopup: { ...this.extensionPopupState },
@@ -3615,10 +4030,10 @@ export class BrowserEngine {
 
   /** Downloads rows as views see them: newest first, capped, detached copies. */
   private buildDownloadsView(): DownloadEntry[] {
-    return storeManager
-      .get()
-      .downloads.slice(0, SNAPSHOT_DOWNLOADS_LIMIT)
-      .map((d) => ({ ...d }))
+    return capDownloadsKeepingHandedOff(
+      storeManager.get().downloads,
+      SNAPSHOT_DOWNLOADS_LIMIT
+    ).map((d) => ({ ...d }))
   }
 
   /** Full history collection for `lenore:get-history` (carries its revision). */
@@ -3687,11 +4102,15 @@ export class BrowserEngine {
       overlayWc?.send('lenore:history-delta', delta)
     }
 
+    const downloadsCurrent = capDownloadsKeepingHandedOff(
+      store.downloads,
+      SNAPSHOT_DOWNLOADS_LIMIT
+    )
     const downloads = diffCollection(
       this.publishedDownloads,
-      store.downloads,
+      downloadsCurrent,
       this.downloadsRevision + 1,
-      SNAPSHOT_DOWNLOADS_LIMIT
+      downloadsCurrent.length
     )
     if (downloads.changed) {
       this.downloadsRevision += 1
@@ -10417,6 +10836,176 @@ export class BrowserEngine {
     this.extDownloadFilenameHints.get(ses)?.delete(url)
   }
 
+  /** Stable token for a Session object, used in handoff keys. */
+  private downloadSessionKey(ses: Session): string {
+    let id = this.downloadSessionKeys.get(ses)
+    if (id === undefined) {
+      id = this.nextDownloadSessionKey++
+      this.downloadSessionKeys.set(ses, id)
+    }
+    return `s${id}`
+  }
+
+  /** Display name for a verified extension id, for generic handoff labels. */
+  private extensionNameForId(extId: string): string {
+    try {
+      const installed = extensionManager.get(extId)
+      if (installed?.name) return installed.name
+    } catch {
+      // ignore: fall back to the generic label
+    }
+    return 'External download manager'
+  }
+
+  /** Loaded extensions in this session whose manifest grants the "downloads" permission. */
+  private extensionsWithDownloadsPermission(ses: Session): string[] {
+    const ids: string[] = []
+    try {
+      const list = ses.extensions?.getAllExtensions?.() || []
+      for (const ext of list) {
+        try {
+          if (permissionPolicyFromManifest(ext.manifest).permissions.includes('downloads')) {
+            if (typeof ext.id === 'string' && !ids.includes(ext.id)) ids.push(ext.id)
+          }
+        } catch {
+          // ignore malformed manifests
+        }
+      }
+    } catch {
+      // session without extensions support
+    }
+    return ids
+  }
+
+  /** Marks a URL as started by chrome.downloads.download for this session. */
+  private markExtInitiatedDownload(ses: Session, url: string): void {
+    let map = this.extInitiatedDownloads.get(ses)
+    if (!map) {
+      map = new Map()
+      this.extInitiatedDownloads.set(ses, map)
+    }
+    const now = Date.now()
+    for (const [key, at] of map) {
+      if (now - at > 60_000 || map.size > 32) map.delete(key)
+    }
+    map.set(url, now)
+  }
+
+  /** Single-use: true when this URL was started by an extension's downloads.download. */
+  private consumeExtInitiatedDownload(ses: Session, url: string): boolean {
+    const map = this.extInitiatedDownloads.get(ses)
+    if (!map) return false
+    const at = map.get(url)
+    if (at === undefined) return false
+    map.delete(url)
+    return Date.now() - at < 60_000
+  }
+
+  private clearExtInitiatedDownload(ses: Session, url: string): void {
+    this.extInitiatedDownloads.get(ses)?.delete(url)
+  }
+
+  /** Read-only check for a pending re-issue marker (does not consume it). */
+  private peekReissueMarker(ses: Session, url: string): boolean {
+    const marker = this.reissueMarkers.get(ses)?.get(url)
+    return marker !== undefined && Date.now() - marker.at < 60_000
+  }
+
+  /**
+   * Sends chrome.downloads.onCreated then onDeterminingFilename for a
+   * handoff download to every loaded extension with the "downloads"
+   * permission in this session. Electron 45 has no native chrome.downloads
+   * events for browser downloads (verified by spike), so the host dispatches
+   * them over the service-worker channel the shim listens on. Best-effort,
+   * never throws.
+   */
+  private emitExtensionDownloadEvent(
+    ses: Session,
+    extensionIds: string[],
+    claim: PendingDownloadClaim,
+    item: Electron.DownloadItem,
+    metadata?: { mimeType: string; totalBytes: number }
+  ): void {
+    const downloadId = claim.downloadId
+    let mime = metadata?.mimeType || ''
+    let totalBytes = Math.max(0, metadata?.totalBytes || 0)
+    if (!metadata) {
+      try {
+        mime = item.getMimeType() || ''
+        totalBytes = Math.max(0, item.getTotalBytes())
+      } catch {
+        // item already destroyed
+      }
+    }
+    const downloadItem = {
+      id: downloadId,
+      url: claim.url,
+      finalUrl: claim.url,
+      filename: claim.filename,
+      mime,
+      totalBytes,
+      receivedBytes: 0,
+      state: 'in_progress',
+      paused: false,
+      canResume: false,
+      danger: 'safe',
+      exists: false,
+      startTime: new Date().toISOString()
+    }
+    void (async () => {
+      const sws = (ses as unknown as { serviceWorkers?: Session['serviceWorkers'] }).serviceWorkers
+      if (!sws) return
+      for (const extId of extensionIds) {
+        const scope = `chrome-extension://${extId}/`
+        let worker: ServiceWorkerMain | undefined
+        try {
+          const running = typeof sws.getAllRunning === 'function' ? sws.getAllRunning() : {}
+          for (const key of Object.keys(running)) {
+            const versionId = Number(key)
+            const rawInfo =
+              typeof sws.getInfoFromVersionID === 'function'
+                ? (sws.getInfoFromVersionID(versionId) as unknown)
+                : (running as Record<string, unknown>)[key]
+            const info = (rawInfo && typeof rawInfo === 'object' ? rawInfo : {}) as {
+              scope?: unknown
+            }
+            if (typeof info.scope === 'string' && info.scope.startsWith(scope)) {
+              worker =
+                typeof sws.getWorkerFromVersionID === 'function'
+                  ? sws.getWorkerFromVersionID(versionId)
+                  : undefined
+              break
+            }
+          }
+          if (!worker && typeof sws.startWorkerForScope === 'function') {
+            worker = await sws.startWorkerForScope(scope)
+          }
+        } catch (err) {
+          debugLog('[Downloads] Could not start extension worker for handoff:', err)
+          continue
+        }
+        if (!worker || typeof worker.send !== 'function') continue
+        try {
+          this.extAttachWorker?.(worker)
+        } catch {
+          // ignore: dispatch below still happens
+        }
+        for (const type of ['onCreated', 'onDeterminingFilename'] as const) {
+          try {
+            worker.send('lenore:ext-download-event', {
+              extId,
+              type,
+              claimId: claim.claimId,
+              item: downloadItem
+            })
+          } catch (err) {
+            debugLog('[Downloads] Could not dispatch download event to extension:', err)
+          }
+        }
+      }
+    })()
+  }
+
   /**
    * Finds the running MV3 service worker for an extension in a session and
    * dispatches chrome.action.onClicked into it. Returns true when the worker
@@ -10628,6 +11217,27 @@ export class BrowserEngine {
         }
       }
       switch (op) {
+        case 'action.setState': {
+          // Toolbar badge/title reported by the calling worker. Identity and
+          // Space come from the verified worker scope + session, never from
+          // the payload, so one extension cannot overwrite another's state.
+          const partition = this.partitionForSpace(space)
+          const before = extensionManager.getActionState(partition, extId)
+          const changed = extensionManager.updateActionState(partition, extId, payload)
+          if (changed) {
+            const after = extensionManager.getActionState(partition, extId)
+            if (
+              !before ||
+              !after ||
+              before.badgeText !== after.badgeText ||
+              before.badgeBackgroundColor !== after.badgeBackgroundColor ||
+              before.title !== after.title
+            ) {
+              this.broadcastSnapshot()
+            }
+          }
+          return undefined
+        }
         case 'tabs.create': {
           authorize(typeof payload.url === 'string' ? payload.url : null)
           const nav = authorizeNavigationUrl(extId, policy, payload.url)
@@ -10818,6 +11428,18 @@ export class BrowserEngine {
           const filename = filenameDecision.filename ?? undefined
           const url = urlDecision.url
           const ses = caller.session
+          // If this matches a browser download offered to the generic
+          // extension handoff, the claim records the handed-off placeholder
+          // so the extension's own download is the only copy.
+          this.downloadHandoff.claimMatchingDownload({
+            sessionId: this.downloadSessionKey(ses),
+            url,
+            filename,
+            claimedBy: this.extensionNameForId(extId)
+          })
+          // Mark every extension-started download so its re-entrant
+          // will-download skips the handoff instead of looping.
+          this.markExtInitiatedDownload(ses, url)
           if (filename) this.setExtDownloadFilenameHint(ses, url, filename)
           if (payload.saveAs === true && filename) {
             this.forceSaveDialogUrls.add(url)
@@ -10827,6 +11449,7 @@ export class BrowserEngine {
             ses.downloadURL(url)
           } catch (err) {
             if (filename) this.clearExtDownloadFilenameHint(ses, url)
+            this.clearExtInitiatedDownload(ses, url)
             throw err
           }
           // The will-download pipeline creates the tracked entry
@@ -10859,6 +11482,16 @@ export class BrowserEngine {
         }
         case 'downloads.cancel': {
           authorize(null)
+          // A download manager extension claims its handoff download by calling
+          // cancel on the exact synthetic id it was given. Accepted only after
+          // the "downloads" permission check above, for this caller's session
+          // and a matching pending handoff id.
+          const claimed = this.downloadHandoff.claimByDownloadId(
+            payload.downloadId,
+            this.downloadSessionKey(caller.session),
+            this.extensionNameForId(extId)
+          )
+          if (claimed) return undefined
           const id = this.lenoreDownloadIdForChrome(payload.downloadId)
           if (id) this.stopDownloadActivity(id)
           return undefined
@@ -10882,6 +11515,18 @@ export class BrowserEngine {
             throw new Error(`chrome.downloads.erase: ${queryDecision.reason}`)
           }
           const query = queryDecision.query
+          // erase({id}) is the second half of the same claim sequence; accept
+          // it only for the exact handoff download in the caller's session.
+          if (
+            query.id !== undefined &&
+            this.downloadHandoff.claimByDownloadId(
+              query.id,
+              this.downloadSessionKey(caller.session),
+              this.extensionNameForId(extId)
+            )
+          ) {
+            return undefined
+          }
           const targetId =
             query.id !== undefined ? this.lenoreDownloadIdForChrome(query.id) : undefined
           for (const d of [...storeManager.get().downloads]) {
@@ -10902,6 +11547,17 @@ export class BrowserEngine {
               // ignore: show is best-effort
             }
           }
+          return undefined
+        }
+        case 'downloads.suggest': {
+          authorize(null)
+          // A worker may only claim a pending handoff in its own session;
+          // claimId is the random token delivered with the download event.
+          this.downloadHandoff.claimById(
+            payload.claimId,
+            this.downloadSessionKey(caller.session),
+            this.extensionNameForId(extId)
+          )
           return undefined
         }
         default:
@@ -13293,9 +13949,16 @@ export class BrowserEngine {
   // ---------------------------------------------------------------------------
   // Extensions (Chrome-style page)
   // ---------------------------------------------------------------------------
+  /** Installed extensions decorated with the active Space's action state. */
+  private extensionsForActiveSpace(): InstalledExtension[] {
+    const store = storeManager.get()
+    const space = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+    return extensionManager.listForPartition(space ? this.partitionForSpace(space) : null)
+  }
+
   async getExtensions(): Promise<InstalledExtension[]> {
     await extensionManager.syncAcrossSessions()
-    return extensionManager.list()
+    return this.extensionsForActiveSpace()
   }
 
   async installStoreExtension(input: string): Promise<{

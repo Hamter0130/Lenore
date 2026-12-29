@@ -176,7 +176,7 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'lenore:extensions-list': SHELL_POPUP, // Extensions popup lists; Settings manages
   'lenore:extensions-install': SHELL,
   'lenore:extensions-uninstall': SHELL,
-  'lenore:extensions-set-enabled': SHELL,
+  'lenore:extensions-set-enabled': SHELL_POPUP, // shell Settings + Extensions popover
   'lenore:extensions-load-unpacked': SHELL,
   'lenore:extensions-open-store': SHELL,
   'lenore:extensions-open-popup': SHELL_POPUP,
@@ -211,6 +211,7 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'lenore:download-pause': SHELL_POPUP,
   'lenore:download-resume': SHELL_POPUP,
   'lenore:download-retry': SHELL_POPUP,
+  'lenore:download-in-lenore': SHELL_POPUP,
   'lenore:downloads-popup-size': POPUP_ONLY,
   // Currently unused by the renderer (main closes on Escape/toggle); allowed
   // for the popup itself so a self-dismiss remains legal.

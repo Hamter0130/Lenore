@@ -7,12 +7,23 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
+  actionBadgeForState,
+  actionBadgeTextColor,
   actionKindOf,
+  actionTitleForState,
+  describeLimitedApiDetails,
   describeLimitedApis,
+  extensionCountLabel,
+  extensionCounts,
+  LIMITED_API_DESCRIPTIONS,
   LIMITED_EXTENSION_APIS,
+  limitedApiDescription,
   limitedApisNote,
   limitedApisOf,
-  limitedApisProp
+  limitedApisProp,
+  normalizeActionBadgeText,
+  normalizeActionColor,
+  normalizeActionTitle
 } from '../src/shared/extensionAction.ts'
 
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
@@ -171,18 +182,75 @@ test('limitedApisOf lists only declared stubbed/unwired APIs, in canonical order
 test('describeLimitedApis / limitedApisNote / limitedApisProp produce concise honest text', () => {
   assert.equal(describeLimitedApis(['cookies', 'contextMenus']), 'cookies, contextMenus')
   assert.equal(describeLimitedApis([]), '')
-  assert.equal(
-    limitedApisNote(['cookies']),
-    'Limited in Lenore: cookies is stubbed or not wired, so extension features that rely on it will not work. Everything else runs normally.'
-  )
-  assert.equal(
-    limitedApisNote(['cookies', 'contextMenus']),
-    'Limited in Lenore: cookies, contextMenus are stubbed or not wired, so extension features that rely on them will not work. Everything else runs normally.'
-  )
+  const cookieNote = limitedApisNote(['cookies'])
+  assert.ok(cookieNote)
+  assert.match(cookieNote, /^Limited in Lenore: cookies — /)
+  assert.ok(cookieNote.includes(LIMITED_API_DESCRIPTIONS.cookies))
+  assert.ok(cookieNote.endsWith('Everything else runs normally.'))
+  assert.doesNotMatch(cookieNote, /stubbed|not wired/i)
+  const multi = limitedApisNote(['cookies', 'contextMenus'])
+  assert.ok(multi)
+  assert.ok(multi.indexOf('cookies — ') < multi.indexOf('contextMenus — '))
+  assert.ok(multi.includes(LIMITED_API_DESCRIPTIONS.contextMenus))
+  // Unknown API names still produce a coherent note instead of "undefined".
+  const unknown = limitedApisNote(['someFutureApi'])
+  assert.match(unknown, /^Limited in Lenore: someFutureApi is not available/)
+  assert.doesNotMatch(unknown, /undefined/)
   assert.equal(limitedApisNote([]), undefined)
   // Optional-field form omits the field when nothing is limited.
   assert.equal(limitedApisProp({ permissions: ['storage'] }), undefined)
   assert.deepEqual(limitedApisProp({ permissions: ['cookies'] }), ['cookies'])
+})
+
+test('every limited API has its own plain-language description', () => {
+  assert.deepEqual(
+    Object.keys(LIMITED_API_DESCRIPTIONS).sort(),
+    [...LIMITED_EXTENSION_APIS].sort()
+  )
+  for (const api of LIMITED_EXTENSION_APIS) {
+    const text = limitedApiDescription(api)
+    assert.equal(typeof text, 'string', api)
+    assert.ok(text.length > 20, api)
+    assert.doesNotMatch(text, /stubbed|not wired/i, api)
+    assert.equal(describeLimitedApiDetails([api])[0].api, api)
+    assert.equal(describeLimitedApiDetails([api])[0].text, text)
+  }
+  assert.equal(limitedApiDescription('webRequest'), undefined)
+  assert.equal(limitedApiDescription('__proto__'), undefined)
+  assert.deepEqual(
+    describeLimitedApiDetails(['cookies', 'nope', 'alarms']).map((d) => d.api),
+    ['cookies', 'alarms']
+  )
+})
+
+test('limited notes are wrapped in the DOM with a keyboard/touch accessible Details toggle', () => {
+  // Menu row: summary is wrapped (no truncate) and the full note lives in the
+  // DOM (hidden until expanded) instead of only in a title attribute.
+  const limitsBlock = sliceBetween(
+    menu,
+    '{showLimits && (\n                <div className="px-3.5 pb-2',
+    '</div>\n              )}'
+  )
+  assert.match(limitsBlock, /data-extension-limits-text=\{ext\.id\}/)
+  assert.doesNotMatch(limitsBlock, /\btruncate\b/)
+  assert.match(limitsBlock, /whitespace-normal break-words/)
+  assert.match(limitsBlock, /data-extension-limits-toggle=\{ext\.id\}/)
+  assert.match(limitsBlock, /aria-expanded=\{limitsExpanded\}/)
+  assert.match(limitsBlock, /aria-controls=\{`extension-limits-details-\$\{ext\.id\}`\}/)
+  assert.match(limitsBlock, /onClick=\{\(\) => toggleLimits\(ext\.id\)\}/)
+  assert.match(limitsBlock, /focus-visible:ring-2/)
+  assert.match(limitsBlock, /data-extension-limits-full=\{ext\.id\}/)
+  assert.match(limitsBlock, /hidden=\{!limitsExpanded\}/)
+  assert.match(limitsBlock, /\{limitedNote\}/)
+  // Panel: wrapped summary plus per-API plain-language details in the
+  // expanded card details.
+  const panel = read('../src/renderer/src/components/ExtensionsPanel.tsx')
+  const panelSummary = sliceBetween(panel, 'data-extension-limits-text={ext.id}', '</div>')
+  assert.match(panelSummary, /whitespace-normal break-words/)
+  assert.doesNotMatch(panelSummary, /\btruncate\b/)
+  assert.match(panel, /data-extension-limits-details=\{ext\.id\}/)
+  assert.match(panel, /describeLimitedApiDetails\(ext\.limitedApis\)/)
+  assert.match(panel, /Everything else runs normally\./)
 })
 
 test('InstalledExtension and ExtensionActionInfo carry limitedApis; host fills all paths', () => {
@@ -229,4 +297,132 @@ test('menu shows an amber limited badge and inline note instead of hiding the ex
   assert.match(menu, /\$\{limitedSuffix\}`\}/)
   // Limited extensions are not "unavailable": no such word returns.
   assert.doesNotMatch(menu, /unavailable/i)
+})
+
+// ---------------------------------------------------------------------------
+// Extensions menu toggle / disabled count / load-error surfacing.
+// ---------------------------------------------------------------------------
+
+test('extensionCounts and extensionCountLabel keep disabled extensions visible as "off"', () => {
+  const rows = [
+    { enabled: true, loaded: true },
+    { enabled: true, loaded: true },
+    { enabled: true, loaded: true },
+    // A stale action-info snapshot must not count a disabled extension as loaded.
+    { enabled: false, loaded: true }
+  ]
+  const counts = extensionCounts(rows)
+  assert.deepEqual(counts, { total: 4, enabled: 3, disabled: 1, loaded: 3, notLoaded: 0 })
+  assert.equal(extensionCountLabel(counts), '3 loaded · 1 off')
+
+  // No disabled extensions: no "off" suffix.
+  assert.equal(
+    extensionCountLabel(extensionCounts([
+      { enabled: true, loaded: true },
+      { enabled: true, loaded: false }
+    ])),
+    '1 loaded · 1 not loaded'
+  )
+  // Multiple disabled extensions and enabled-but-not-loaded are both shown.
+  const mixed = extensionCounts([
+    { enabled: true, loaded: true },
+    { enabled: true, loaded: false },
+    { enabled: false, loaded: false },
+    { enabled: false, loaded: true }
+  ])
+  assert.deepEqual(mixed, { total: 4, enabled: 2, disabled: 2, loaded: 1, notLoaded: 1 })
+  assert.equal(extensionCountLabel(mixed), '1 loaded · 2 off · 1 not loaded')
+  assert.equal(extensionCountLabel(extensionCounts([])), '0 loaded')
+})
+
+test('Extensions menu header uses the count helper and each row gets an accessible shared toggle', () => {
+  assert.match(menu, /extensionCounts\(/)
+  assert.match(menu, /extensionCountLabel\(counts\)/)
+  assert.match(menu, /data-extension-count-label/)
+  assert.doesNotMatch(menu, /\{loadedCount\}<\/span>/)
+  // Rows toggle through the host, keep per-id busy/error state, and refresh
+  // action info after the call settles.
+  assert.match(menu, /from '\.\/ExtToggle'/)
+  assert.match(menu, /<ExtToggle/)
+  assert.match(menu, /setExtensionEnabled\(ext\.id, next\)/)
+  assert.match(menu, /toggleErrors\[ext\.id\]/)
+  assert.match(menu, /data-extension-enabled=\{rowEnabled \? 'true' : 'false'\}/)
+  assert.match(menu, /const enabledKey = extList\.map\(/)
+  assert.match(menu, /\[spaceId, extKey, enabledKey, infoNonce\]/)
+  // The panel reuses the same switch instead of keeping its own copy.
+  const panel = read('../src/renderer/src/components/ExtensionsPanel.tsx')
+  assert.match(panel, /from '\.\/ExtToggle'/)
+  assert.doesNotMatch(panel, /const ExtToggle\s*:/)
+  assert.match(panel, /<ExtToggle/)
+  const toggle = read('../src/renderer/src/components/ExtToggle.tsx')
+  assert.match(toggle, /role="switch"/)
+  assert.match(toggle, /aria-checked=\{checked\}/)
+  assert.match(toggle, /aria-busy=\{loading \? true : undefined\}/)
+  assert.match(toggle, /focus-visible:ring-/)
+  assert.match(toggle, /Loader2/)
+  assert.match(toggle, /role="alert"/)
+  assert.match(toggle, /data-ext-toggle-error/)
+})
+
+test('per-extension load errors are captured in the host and surfaced in both UIs', () => {
+  const installed = sliceBetween(types, 'export interface InstalledExtension {', '}')
+  assert.match(installed, /loadError\?: string/)
+  const actionInfo = sliceBetween(types, 'export interface ExtensionActionInfo {', '}')
+  assert.match(actionInfo, /loadError\?: string/)
+  // Host records failures per partition+id and clears them on success.
+  assert.match(extMain, /private loadErrors = new Map<string, string>\(\)/)
+  assert.match(extMain, /private async probeStoreLoadFailures\(/)
+  assert.equal((extMain.match(/await this\.probeStoreLoadFailures\(/g) || []).length, 2)
+  assert.match(extMain, /this\.recordLoadError\(partition, rec\.id, err\)/)
+  assert.match(extMain, /this\.recordLoadError\(partition, ext\.id, err\)/)
+  assert.match(extMain, /loadError: this\.getLoadError\(partition, id\)/)
+  assert.match(extMain, /loadError: this\.loadErrorForInstalled\(idEntry\.name\)/)
+  // Both the menu row and the settings card show the error inline (not title-only).
+  assert.match(menu, /data-extension-load-error-text=\{ext\.id\}/)
+  assert.match(menu, /role="alert"/)
+  assert.match(menu, /Could not load: \{loadError\}/)
+  const panel = read('../src/renderer/src/components/ExtensionsPanel.tsx')
+  assert.match(panel, /data-extension-load-error=\{ext\.id\}/)
+  assert.match(panel, /Could not load: \{ext\.loadError\}/)
+})
+
+// --- extension-reported toolbar action state -------------------------------
+
+test('action state helpers normalize badge text, title and colors', () => {
+  assert.equal(normalizeActionBadgeText('  Off\n'), 'Off')
+  assert.equal(normalizeActionBadgeText(undefined), '')
+  assert.equal(normalizeActionTitle('Download catcher is Off\r\nClick to toggle catching'), 'Download catcher is Off · Click to toggle catching')
+  assert.equal(normalizeActionTitle('  a\n\nb  '), 'a · b')
+  assert.equal(normalizeActionColor('#FF3333'), '#FF3333')
+  assert.equal(normalizeActionColor('rgb(255, 51, 51)'), 'rgb(255, 51, 51)')
+  assert.equal(normalizeActionColor('red'), 'red')
+  assert.equal(normalizeActionColor('url(https://evil.test/x)'), undefined)
+  assert.equal(normalizeActionColor('expression(alert(1))'), undefined)
+  assert.equal(normalizeActionColor([255, 0, 0]), undefined)
+})
+
+test('badge presentation only appears for non-empty reported state', () => {
+  assert.equal(actionBadgeForState(undefined), null)
+  assert.equal(actionBadgeForState({ reportedAt: 1, badgeText: '' }), null)
+  const off = actionBadgeForState({ reportedAt: 1, badgeText: 'Off', badgeBackgroundColor: '#FF3333' })
+  assert.deepEqual(off, { text: 'Off', backgroundColor: '#FF3333', color: '#ffffff' })
+  const light = actionBadgeForState({ reportedAt: 1, badgeText: 'ON', badgeBackgroundColor: '#fef08a' })
+  assert.equal(light.text, 'ON')
+  assert.equal(light.color, '#0c0c11')
+  assert.equal(actionBadgeTextColor(undefined), '#ffffff')
+  assert.equal(actionTitleForState({ reportedAt: 1, badgeText: '' }), undefined)
+  assert.equal(actionTitleForState({ reportedAt: 1, title: 'Off\r\nClick' }), 'Off · Click')
+})
+
+test('host bridge stores and lists action state per partition, not globally', () => {
+  assert.match(extMain, /updateActionState\(/)
+  assert.match(extMain, /listForPartition\(partition: string \| null \| undefined\)/)
+  assert.match(extMain, /actionState: this\.getActionState\(partition, id\)/)
+  assert.match(engine, /case 'action\.setState':/)
+  assert.match(engine, /extensions: extensionManager\.listForPartition\(activePartition\)/)
+  const shim = read('../src/preload/extensionServiceWorkerPreload.ts')
+  assert.match(shim, /setBadgeText/)
+  assert.match(shim, /setTitle/)
+  assert.match(shim, /setBadgeBackgroundColor/)
+  assert.match(shim, /invokeHost\('action\.setState'/)
 })

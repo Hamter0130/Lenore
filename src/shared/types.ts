@@ -414,7 +414,13 @@ export interface Bookmark {
   createdAt: number
 }
 
-export type DownloadState = 'progressing' | 'paused' | 'completed' | 'cancelled' | 'interrupted'
+export type DownloadState =
+  | 'progressing'
+  | 'paused'
+  | 'completed'
+  | 'cancelled'
+  | 'interrupted'
+  | 'handed-off'
 
 /**
  * Which path handled a download:
@@ -450,6 +456,12 @@ export interface DownloadEntry {
   ytDlpVersion?: string
   /** Format selector of the last yt-dlp attempt that failed (e.g. `-f b`). */
   failedFormat?: string
+  /**
+   * Extension download manager that claimed this download (display name).
+   * Present only when state is 'handed-off'; the entry is a persistent
+   * placeholder and is never removed automatically.
+   */
+  handedOffTo?: string
 }
 
 /** A media stream the sniffer saw a Space's session request (no DRM handling). */
@@ -1146,11 +1158,25 @@ export interface InstalledExtension {
   iconUrl?: string
   /** Which manifest action key exists ('none' = no toolbar action at all) */
   actionKind?: 'action' | 'browser_action' | 'none'
+  /** True when the manifest grants the "downloads" permission (can catch downloads). */
+  downloadsPermission?: boolean
+  /** True when this extension is loaded in the active Space's session. */
+  loadedInSession?: boolean
   /**
    * Declared permissions whose chrome.* API Lenore only stubs or does not
    * wire (see LIMITED_EXTENSION_APIS). Omitted when there are none.
    */
   limitedApis?: LimitedExtensionApi[]
+  /**
+   * Last Chromium error when this extension failed to load into a Space
+   * session. Omitted when the last load succeeded (or was never attempted).
+   */
+  loadError?: string
+  /**
+   * Last toolbar-action state this extension reported in the active Space's
+   * session (badge text/color, title). Omitted when it never set any.
+   */
+  actionState?: ExtensionActionState
 }
 
 /** Result of activating an extension's toolbar action in the active Space. */
@@ -1192,6 +1218,8 @@ export interface ExtensionActionInfo {
   actionKind: 'action' | 'browser_action' | 'none'
   /** Localized action.default_title, if any */
   actionTitle?: string
+  /** True when the manifest grants the "downloads" permission (can catch downloads). */
+  downloadsPermission?: boolean
   /**
    * Declared permissions whose chrome.* API Lenore only stubs or does not
    * wire, e.g. ['cookies', 'contextMenus']. Omitted when there are none.
@@ -1206,6 +1234,16 @@ export interface ExtensionActionInfo {
   issue?: string
   /** True when the active Space is ephemeral, so extension state is wiped when the Space closes */
   ephemeral?: boolean
+  /**
+   * Chromium's error when this extension is enabled but failed to load in the
+   * active Space's session, so "not loaded" can say why instead of guessing.
+   */
+  loadError?: string
+  /**
+   * Last toolbar-action state the extension reported in this Space's session
+   * (badge text/color, title). Omitted when it never set any.
+   */
+  actionState?: ExtensionActionState
 }
 
 export interface AppInfo {
@@ -1220,9 +1258,10 @@ export interface AppInfo {
 
 /** Status vocabulary used by the Privacy panel's Background Services list. */
 import type { DnsMode, DnsProviderId } from './dns'
+import type { ExtensionActionState } from './extensionAction'
 import type { LimitedExtensionApi } from './extensionAction'
 export type { DnsMode, DnsProviderId } from './dns'
-export type { LimitedExtensionApi } from './extensionAction'
+export type { ExtensionActionState, LimitedExtensionApi } from './extensionAction'
 
 export type PrivacyServiceStatusLabel = 'Disabled' | 'Local-Only' | 'On-demand' | 'Active'
 

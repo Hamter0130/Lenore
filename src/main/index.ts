@@ -1145,6 +1145,7 @@ function registerIpc(eng: BrowserEngine): void {
   handle('lenore:download-pause', (_e, id: string) => eng.pauseDownload(id))
   handle('lenore:download-resume', (_e, id: string) => eng.resumeDownload(id))
   handle('lenore:download-retry', (_e, id: string) => eng.retryDownload(id))
+  handle('lenore:download-in-lenore', (_e, id: string) => eng.downloadInLenoreInstead(id))
   handle('lenore:media-streams', () => eng.getMediaStreams())
   handle('lenore:media-streams-clear', () => eng.clearMediaStreams())
   handle('lenore:media-download', (_e, id: string) => eng.downloadMediaStream(id))

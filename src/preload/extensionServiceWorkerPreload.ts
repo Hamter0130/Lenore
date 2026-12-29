@@ -54,6 +54,15 @@ const bridgeApi = {
     } catch {
       // ignore
     }
+  },
+  onDownloadEvent: (cb: (payload: AnyObj) => void): void => {
+    ipcRenderer.on('lenore:ext-download-event', (_event, payload: AnyObj) => {
+      try {
+        cb(payload && typeof payload === 'object' ? payload : {})
+      } catch {
+        // never throw from the shim
+      }
+    })
   }
 }
 
@@ -253,9 +262,58 @@ contextBridge.executeInMainWorld({
       invokeHost('downloads.show', { downloadId: downloadId }).catch(function () {});
     };
   }
-  ['onCreated', 'onChanged', 'onDeterminingFilename'].forEach(function (ev) {
-    if (!downloads[ev]) downloads[ev] = noopEvent();
-  });
+  // chrome.downloads events are host-dispatched (Electron 45 fires no native
+  // downloads events for browser downloads, verified by spike). The main
+  // process sends 'lenore:ext-download-event' to workers with the "downloads"
+  // permission while a download is paused for extension handoff; the
+  // onDeterminingFilename listener's suggest() claims it for that download.
+  var downloadListeners = { onCreated: [], onChanged: [], onDeterminingFilename: [] };
+  function downloadEvent(name) {
+    return {
+      addListener: function (fn) {
+        var list = downloadListeners[name];
+        if (typeof fn === 'function' && list.indexOf(fn) === -1) list.push(fn);
+      },
+      removeListener: function (fn) {
+        var list = downloadListeners[name];
+        var i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      },
+      hasListener: function (fn) { return downloadListeners[name].indexOf(fn) >= 0; },
+      hasListeners: function () { return downloadListeners[name].length > 0; }
+    };
+  }
+  downloads.onCreated = downloadEvent('onCreated');
+  downloads.onChanged = downloadEvent('onChanged');
+  downloads.onDeterminingFilename = downloadEvent('onDeterminingFilename');
+  try {
+    bridge.onDownloadEvent(function (payload) {
+      var type = payload && payload.type;
+      var listeners = downloadListeners[type];
+      if (!listeners || !listeners.length) return;
+      var item = payload.item || {};
+      if (type === 'onDeterminingFilename') {
+        var settled = false;
+        var suggest = function (download) {
+          if (settled) return;
+          settled = true;
+          download = download || {};
+          invokeHost('downloads.suggest', {
+            claimId: payload.claimId,
+            filename: typeof download.filename === 'string' ? download.filename : undefined,
+            conflictAction: typeof download.conflictAction === 'string' ? download.conflictAction : undefined
+          }).catch(function () {});
+        };
+        listeners.slice().forEach(function (fn) {
+          try { fn(item, suggest); } catch (e) { console.warn('[ext-api] downloads.onDeterminingFilename listener threw:', e); }
+        });
+      } else {
+        listeners.slice().forEach(function (fn) {
+          try { fn(item); } catch (e) { console.warn('[ext-api] downloads.' + type + ' listener threw:', e); }
+        });
+      }
+    });
+  } catch (e) {}
 
   /* action / browserAction onClicked dispatch ------------------------ */
   var clickedListeners = [];
@@ -276,6 +334,71 @@ contextBridge.executeInMainWorld({
   if (!chrome.browserAction) chrome.browserAction = chrome.action;
   else if (chrome.browserAction !== chrome.action) wrapAction(chrome.browserAction);
   if (!chrome.pageAction) chrome.pageAction = chrome.action;
+
+  /* action / browserAction badge + title state ------------------------ */
+  // Electron's native chrome.action getters return empty values even after
+  // setters, so Lenore tracks the values the extension sets and reports them
+  // to the host (which shows them in the Extensions menu / pinned strip).
+  // Only values an extension actually sets are ever reported: an extension
+  // that never calls these setters has no action state at all.
+  var actionState = { badgeText: '', title: '', badgeBackgroundColor: '', badgeColorArray: null };
+  function setActionMethods(ns, name, fn) {
+    try {
+      Object.defineProperty(ns, name, { value: fn, writable: true, configurable: true });
+    } catch (e) {
+      try { ns[name] = fn; } catch (e2) {}
+    }
+  }
+  function actionColorString(color) {
+    if (typeof color === 'string') return color;
+    if (Array.isArray(color)) {
+      var c = color.map(function (n) { return Number(n) || 0; });
+      var a = c.length > 3 ? c[3] / 255 : 1;
+      // Chrome accepts [r,g,b] or [r,g,b,a], all channels 0-255.
+      return 'rgba(' + Math.round(c[0] || 0) + ', ' + Math.round(c[1] || 0) + ', ' + Math.round(c[2] || 0) + ', ' + a + ')';
+    }
+    return '';
+  }
+  function reportActionState(patch) {
+    return invokeHost('action.setState', patch).catch(function () { return undefined; });
+  }
+  function wrapActionState(ns) {
+    if (!ns || ns._lenoreActionStateWrapped) return;
+    ns._lenoreActionStateWrapped = true;
+    setActionMethods(ns, 'setBadgeText', function (details, cb) {
+      var text = details && typeof details.text === 'string' ? details.text : String((details && details.text) || '');
+      actionState.badgeText = text;
+      return dual(cb, reportActionState({ badgeText: text }).then(function () { return undefined; }));
+    });
+    setActionMethods(ns, 'getBadgeText', function (details, cb) {
+      if (typeof details === 'function') { cb = details; details = undefined; }
+      return dual(cb, Promise.resolve(actionState.badgeText));
+    });
+    setActionMethods(ns, 'setTitle', function (details, cb) {
+      var title = details && typeof details.title === 'string' ? details.title : String((details && details.title) || '');
+      actionState.title = title;
+      return dual(cb, reportActionState({ title: title }).then(function () { return undefined; }));
+    });
+    setActionMethods(ns, 'getTitle', function (details, cb) {
+      if (typeof details === 'function') { cb = details; details = undefined; }
+      return dual(cb, Promise.resolve(actionState.title));
+    });
+    setActionMethods(ns, 'setBadgeBackgroundColor', function (details, cb) {
+      var color = actionColorString(details && details.color);
+      actionState.badgeBackgroundColor = color;
+      actionState.badgeColorArray = Array.isArray(details && details.color)
+        ? [Number(details.color[0]) || 0, Number(details.color[1]) || 0, Number(details.color[2]) || 0, details.color.length > 3 ? Number(details.color[3]) : 255]
+        : null;
+      return dual(cb, reportActionState({ badgeBackgroundColor: color }).then(function () { return undefined; }));
+    });
+    setActionMethods(ns, 'getBadgeBackgroundColor', function (details, cb) {
+      if (typeof details === 'function') { cb = details; details = undefined; }
+      return dual(cb, Promise.resolve(actionState.badgeColorArray ? actionState.badgeColorArray.slice() : [0, 0, 0, 255]));
+    });
+  }
+  wrapActionState(chrome.action);
+  if (chrome.browserAction && chrome.browserAction !== chrome.action) wrapActionState(chrome.browserAction);
+  if (chrome.pageAction && chrome.pageAction !== chrome.action) wrapActionState(chrome.pageAction);
 
   try {
     bridge.onActionClicked(function (payload) {

@@ -369,7 +369,8 @@ export function authorizeExtensionOp(request: ExtensionOpRequest): ExtensionOpAu
     case 'downloads.pause':
     case 'downloads.resume':
     case 'downloads.erase':
-    case 'downloads.show': {
+    case 'downloads.show':
+    case 'downloads.suggest': {
       if (!hasExtensionPermission(policy, 'downloads')) {
         return deny(op + ' requires the "downloads" permission', 'downloads')
       }

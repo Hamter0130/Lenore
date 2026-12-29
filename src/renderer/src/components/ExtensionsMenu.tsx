@@ -8,7 +8,15 @@ import type {
 } from '../../../shared/types'
 import { getThemeAccent } from '../themeAccent'
 import { themeWithWallpaper } from '../../../shared/themes'
-import { describeLimitedApis, limitedApisNote } from '../../../shared/extensionAction'
+import {
+  actionBadgeForState,
+  actionTitleForState,
+  describeLimitedApis,
+  extensionCountLabel,
+  extensionCounts,
+  limitedApisNote
+} from '../../../shared/extensionAction'
+import { ExtToggle } from './ExtToggle'
 import { useJournalSkin } from '../uiSkin'
 
 // ---------------------------------------------------------------------------
@@ -43,6 +51,15 @@ export function notifyExtensionNotice(text: string): void {
 function shortIssue(issue: string): string {
   const first = issue.split(/(?<=\.)\s/)[0] || issue
   return first
+}
+
+function cleanToggleError(raw: string): string {
+  const cleaned = raw
+    .replace(/^Error invoking remote method '[^']+':\s*/i, '')
+    .replace(/^Error:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned || 'Could not update the extension.'
 }
 
 /** Fallback icon: the extension's first letter in a hairline tile. */
@@ -198,8 +215,11 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
         // visible on the pinned icon through its tooltip.
         const limitedApis = ext.limitedApis || []
         const limitedSuffix = limitedApis.length
-          ? ` — limited: ${describeLimitedApis(limitedApis)}`
+          ? ` - limited: ${describeLimitedApis(limitedApis)}`
           : ''
+        const actionBadge = actionBadgeForState(ext.actionState)
+        const actionTitle = actionTitleForState(ext.actionState)
+        const actionSuffix = actionTitle ? ` - ${actionTitle}` : ''
         return (
           <button
             key={ext.id}
@@ -222,12 +242,21 @@ export const TopBarExtensions: React.FC<{ snapshot: AppSnapshot; activeSpace: Sp
                   : hasOptions
                     ? `${ext.name}${ext.version ? ` ${ext.version}` : ''} — no toolbar action; open its options from the Extensions menu`
                     : `${ext.name}${ext.version ? ` ${ext.version}` : ''} — no popup, toolbar action, or options page`
-            }${limitedSuffix}`}
+            }${actionSuffix}${limitedSuffix}`}
             className={`relative w-[26px] h-[26px] rounded-lg flex items-center justify-center shrink-0 transition-colors duration-150 motion-reduce:transition-none ${
               hasTarget ? 'lnr-chrome-btn' : 'lnr-chrome-btn opacity-60'
             }`}
           >
             <ExtIcon ext={ext} size="w-[15px] h-[15px]" />
+            {actionBadge && (
+              <span
+                data-pinned-action-badge={ext.id}
+                style={{ backgroundColor: actionBadge.backgroundColor, color: actionBadge.color }}
+                className="absolute -bottom-0.5 -right-0.5 max-w-[22px] truncate rounded px-[2px] text-[7px] leading-[10px] font-semibold pointer-events-none"
+              >
+                {actionBadge.text}
+              </span>
+            )}
           </button>
         )
       })}
@@ -306,7 +335,7 @@ function rowBadgeFor(
     return {
       text: 'not loaded',
       tone: 'border-amber-400/20 bg-amber-500/10 text-amber-200/90',
-      title: `Not loaded in ${spaceName}${ephemeral ? ' (ephemeral Space: sessions reset on each visit)' : ''}. Open Settings › Extensions to check it.`
+      title: `Not loaded in ${spaceName}${ephemeral ? ' (ephemeral Space: sessions reset on each visit)' : ''}${info.loadError ? ` — ${info.loadError}` : ''}. Open Settings › Extensions to check it.`
     }
   }
   if (!info.popupUrl && info.actionKind === 'none') {
@@ -346,6 +375,14 @@ export const ExtensionsMenu: React.FC = () => {
   const [infosLoading, setInfosLoading] = useState(true)
   const [unresolved, setUnresolved] = useState<string[]>([])
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [togglingId, setTogglingId] = useState<string | null>(null)
+  const [toggleErrors, setToggleErrors] = useState<Record<string, string>>({})
+  /** Optimistic enabled state until setExtensionEnabled settles and the broadcast arrives. */
+  const [enabledOverrides, setEnabledOverrides] = useState<Record<string, boolean>>({})
+  /** Bumped when a toggle settles so action info is refetched from the host. */
+  const [infoNonce, setInfoNonce] = useState(0)
+  /** Per-row "Details" toggle for the plain-language limited-API breakdown. */
+  const [limitsOpen, setLimitsOpen] = useState<Record<string, boolean>>({})
   /** Rows fetched straight from the `lenore:extensions-list` IPC, used when the
    * snapshot's extension array comes back empty or out of sync with it. */
   const [ipcRows, setIpcRows] = useState<InstalledExtension[] | null>(null)
@@ -414,6 +451,27 @@ export const ExtensionsMenu: React.FC = () => {
       })
     }
   }, [snapshot, ipcRows, snapIdsKey, ipcIdsKey])
+
+  // Once the snapshot carries the value a toggle just produced, drop the
+  // optimistic override so the snapshot is authoritative again.
+  useEffect(() => {
+    if (!snapshot) return
+    const list = snapshot.extensions || []
+    setEnabledOverrides((prev) => {
+      const keys = Object.keys(prev)
+      if (!keys.length) return prev
+      let changed = false
+      const next = { ...prev }
+      for (const id of keys) {
+        const ext = list.find((e) => e.id === id)
+        if (ext && (ext.enabled !== false) === prev[id]) {
+          delete next[id]
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [snapshot])
 
   // Report the NATURAL content size (header + rows + footer) to the host.
   // The root is a 100vh flex column, so the measured height is independent of
@@ -486,11 +544,16 @@ export const ExtensionsMenu: React.FC = () => {
     rowsSource = 'ipc'
   }
   const extList = installed
-  const enabledExts = useMemo(() => installed.filter((ext) => ext.enabled !== false), [installed])
+  const isEnabled = (ext: InstalledExtension): boolean =>
+    enabledOverrides[ext.id] ?? ext.enabled !== false
+  const enabledExts = installed.filter((ext) => isEnabled(ext))
   const spaceId = activeSpace?.id || ''
   const ephemeral = activeSpace?.isolation === 'ephemeral'
   // Stable key so snapshot ticks (stats, clock) do not re-query action info.
   const extKey = extList.map((ext) => ext.id).join(',')
+  // Enabled state is part of the action-info query: toggling an extension
+  // changes what getExtensionActionInfo reports (loadedInSession, issue).
+  const enabledKey = extList.map((ext) => `${ext.id}:${isEnabled(ext) ? '1' : '0'}`).join(',')
 
   // Read each extension's action/options from the active Space's live session.
   // IDs are taken from the same snapshot list that drives the rows; null /
@@ -544,7 +607,7 @@ export const ExtensionsMenu: React.FC = () => {
     return () => {
       cancelled = true
     }
-  }, [spaceId, extKey])
+  }, [spaceId, extKey, enabledKey, infoNonce])
 
   const pinnedIds = activeSpace?.pinnedExtensionIds || []
   // Theme the popover accent to the active Space's drawn theme (wallpaper
@@ -609,11 +672,63 @@ export const ExtensionsMenu: React.FC = () => {
     void window.lenore.showExtensionContextMenu(ext.id).catch(() => undefined)
   }
 
+  const toggleLimits = (id: string): void => {
+    setLimitsOpen((prev) => ({ ...prev, [id]: !prev[id] }))
+  }
+
+  const toggleExtension = (ext: InstalledExtension, next: boolean): void => {
+    if (togglingId) return
+    const name = ext.name || 'Extension'
+    setTogglingId(ext.id)
+    setToggleErrors((prev) => {
+      if (!(ext.id in prev)) return prev
+      const copy = { ...prev }
+      delete copy[ext.id]
+      return copy
+    })
+    // Flip optimistically; the row keeps its new state while the host loads
+    // or removes the extension, then reverts if the call fails.
+    setEnabledOverrides((prev) => ({ ...prev, [ext.id]: next }))
+    window.lenore
+      .setExtensionEnabled(ext.id, next)
+      .then((list) => {
+        const updated = Array.isArray(list) ? list.find((e) => e.id === ext.id) : undefined
+        setEnabledOverrides((prev) => ({
+          ...prev,
+          [ext.id]: updated ? updated.enabled !== false : next
+        }))
+        if (Array.isArray(list)) setIpcRows(list)
+        notifyExtensionNotice(`${name} ${next ? 'enabled' : 'disabled'}.`)
+      })
+      .catch((err: unknown) => {
+        const raw = err instanceof Error ? err.message : String(err)
+        const msg = cleanToggleError(raw)
+        setEnabledOverrides((prev) => {
+          if (!(ext.id in prev)) return prev
+          const copy = { ...prev }
+          delete copy[ext.id]
+          return copy
+        })
+        setToggleErrors((prev) => ({ ...prev, [ext.id]: msg }))
+        notifyExtensionNotice(`${name}: ${msg}`)
+      })
+      .finally(() => {
+        setTogglingId((curr) => (curr === ext.id ? null : curr))
+        setInfoNonce((n) => n + 1)
+      })
+  }
+
   const manageExtensions = (): void => {
     void window.lenore.openExtensionsManager().catch(() => undefined)
   }
 
-  const loadedCount = enabledExts.filter((ext) => infos[ext.id]?.loadedInSession).length
+  const counts = extensionCounts(
+    extList.map((ext) => ({
+      enabled: isEnabled(ext),
+      loaded: Boolean(infos[ext.id]?.loadedInSession)
+    }))
+  )
+  const countLabel = extensionCountLabel(counts)
   const pinnedCount = pinnedIds.filter((id) => enabledExts.some((ext) => ext.id === id)).length
   const orphanPins = pinnedIds.filter((id) => !extList.some((ext) => ext.id === id))
   const spaceName = activeSpace?.name || 'this Space'
@@ -648,14 +763,21 @@ export const ExtensionsMenu: React.FC = () => {
       <div className="border-t border-white/[0.06] py-1 shrink-0" data-extension-rows>
         {extList.map((ext) => {
           const info = infos[ext.id]
-          const off = ext.enabled === false
+          const rowEnabled = isEnabled(ext)
+          // Pass the effective enabled state (optimistic override or snapshot)
+          // to the badge so an off extension shows "off" immediately.
+          const effectiveExt: InstalledExtension = { ...ext, enabled: rowEnabled }
+          const off = !rowEnabled
           const name = info?.name || ext.name || 'Extension'
           const version = info?.version || ext.version
           const loaded = Boolean(info?.loadedInSession)
           const pinned = pinnedIds.includes(ext.id)
           const hasOptions = loaded && Boolean(info?.optionsUrl)
-          const badge = rowBadgeFor(ext, info, spaceName, ephemeral)
+          const badge = rowBadgeFor(effectiveExt, info, spaceName, ephemeral)
           const busy = busyId === ext.id
+          const toggling = togglingId === ext.id
+          const toggleError = toggleErrors[ext.id]
+          const loadError = info?.loadError ?? (loaded ? undefined : ext.loadError)
           const failedInfo = unresolved.includes(ext.id)
           // Amber inline note only when the extension declares no toolbar
           // action Lenore can run at all. A loaded action with no popup is
@@ -682,9 +804,13 @@ export const ExtensionsMenu: React.FC = () => {
           // Declared APIs that are stubbed/unwired are listed under the row
           // once the extension is loaded and has a runnable action; the badge
           // alone carries "not loaded" / "no action" states.
+          const actionState = info?.actionState ?? ext.actionState
+          const actionBadge = actionBadgeForState(actionState)
+          const actionTitle = actionTitleForState(actionState)
           const limitedApis = loaded ? info?.limitedApis || [] : []
           const limitedNote = limitedApis.length ? limitedApisNote(limitedApis) : undefined
           const showLimits = Boolean(limitedNote && !actionIssue)
+          const limitsExpanded = Boolean(limitsOpen[ext.id])
           const rowTitle = info?.issue ? `${name} — ${info.issue}` : `${name} · ${clickHint}`
           const rowTitleWithLimits = showLimits
             ? `${rowTitle} — limited: ${describeLimitedApis(limitedApis)}`
@@ -697,17 +823,19 @@ export const ExtensionsMenu: React.FC = () => {
               data-extension-pinned={pinned ? 'true' : 'false'}
               data-extension-issue={actionIssue ? 'true' : undefined}
               data-extension-limited={limitedApis.length ? 'true' : undefined}
+              data-extension-enabled={rowEnabled ? 'true' : 'false'}
+              data-extension-load-error={loadError ? 'true' : undefined}
               onContextMenu={(e) => {
                 e.preventDefault()
                 e.stopPropagation()
                 openMenu(ext)
               }}
-              className="flex items-center gap-0.5 pl-3 pr-1.5 py-[5px] hover:bg-white/[0.035] transition-colors duration-150 motion-reduce:transition-none"
             >
+              <div className="flex items-center gap-0.5 pl-3 pr-1.5 py-[5px] hover:bg-white/[0.035] transition-colors duration-150 motion-reduce:transition-none">
               <button
                 type="button"
                 data-extension-open={ext.id}
-                disabled={!info || busy || off}
+                disabled={!info || busy || toggling || off}
                 title={rowTitleWithLimits}
                 onClick={() => openExtension(ext)}
                 className="flex items-center gap-2.5 min-w-0 flex-1 text-left py-[2px] disabled:opacity-60"
@@ -744,7 +872,26 @@ export const ExtensionsMenu: React.FC = () => {
                         </span>
                       )
                     )}
+                    {actionBadge && (
+                      <span
+                        data-extension-action-badge={ext.id}
+                        title={actionTitle || actionBadge.text}
+                        style={{ backgroundColor: actionBadge.backgroundColor, color: actionBadge.color }}
+                        className="max-w-[92px] truncate rounded px-1 text-[9px] font-semibold leading-[14px] shrink-0"
+                      >
+                        {actionBadge.text}
+                      </span>
+                    )}
                   </span>
+                  {actionTitle && (
+                    <span
+                      data-extension-action-title={ext.id}
+                      title={actionTitle}
+                      className="block text-[9.5px] leading-[13px] text-zinc-400 truncate"
+                    >
+                      {actionTitle}
+                    </span>
+                  )}
                   {actionIssue && (
                     <span
                       data-extension-issue-text={ext.id}
@@ -754,17 +901,27 @@ export const ExtensionsMenu: React.FC = () => {
                       {shortIssue(actionIssue)}
                     </span>
                   )}
-                  {showLimits && (
+                  {loadError && (
                     <span
-                      data-extension-limits-text={ext.id}
-                      title={limitedNote}
-                      className="block text-[9.5px] leading-[13px] text-amber-200/75 truncate"
+                      data-extension-load-error-text={ext.id}
+                      role="alert"
+                      title={loadError}
+                      className="block text-[9.5px] leading-[13px] text-rose-300/90 break-words"
                     >
-                      Limited in Lenore: {describeLimitedApis(limitedApis)}
+                      Could not load: {loadError}
                     </span>
                   )}
                 </span>
               </button>
+              <ExtToggle
+                size="sm"
+                label={rowEnabled ? `Disable ${name}` : `Enable ${name}`}
+                checked={rowEnabled}
+                loading={toggling}
+                disabled={Boolean(togglingId) && !toggling}
+                error={toggleError}
+                onChange={() => toggleExtension(ext, !rowEnabled)}
+              />
               <button
                 type="button"
                 data-extension-options={ext.id}
@@ -813,6 +970,43 @@ export const ExtensionsMenu: React.FC = () => {
               >
                 <Ellipsis className="w-3.5 h-3.5" />
               </button>
+              </div>
+              {showLimits && (
+                <div className="px-3.5 pb-2 text-[9.5px] leading-[13px] text-amber-200/75">
+                  <div className="flex items-start gap-2">
+                    <span
+                      data-extension-limits-text={ext.id}
+                      title={limitedNote}
+                      className="flex-1 min-w-0 whitespace-normal break-words"
+                    >
+                      Limited in Lenore: {describeLimitedApis(limitedApis)}
+                    </span>
+                    <button
+                      type="button"
+                      data-extension-limits-toggle={ext.id}
+                      aria-expanded={limitsExpanded}
+                      aria-controls={`extension-limits-details-${ext.id}`}
+                      aria-label={`${limitsExpanded ? 'Hide' : 'Show'} limited API details for ${name}`}
+                      onClick={() => toggleLimits(ext.id)}
+                      className="shrink-0 rounded px-1.5 py-0.5 border border-amber-300/25 bg-amber-500/10 text-amber-100 hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300/70"
+                    >
+                      {limitsExpanded ? 'Hide details' : 'Details'}
+                    </button>
+                  </div>
+                  <div
+                    id={`extension-limits-details-${ext.id}`}
+                    data-extension-limits-details={ext.id}
+                    hidden={!limitsExpanded}
+                    className="mt-1 space-y-0.5"
+                  >
+                    {limitedNote && (
+                      <div className="whitespace-normal break-words" data-extension-limits-full={ext.id}>
+                        {limitedNote}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )
         })}
@@ -862,8 +1056,9 @@ export const ExtensionsMenu: React.FC = () => {
           <div className="text-[10px] text-zinc-400 leading-4 truncate">
             {activeSpace ? `${activeSpace.emoji} ${activeSpace.name}` : 'Space'}
             <span className="text-zinc-600"> · </span>
-            <span className="font-mono tabular-nums">{loadedCount}</span>
-            <span className="font-mono tabular-nums">/{enabledExts.length}</span> loaded
+            <span data-extension-count-label className="font-mono tabular-nums">
+              {countLabel}
+            </span>
             {orphanPins.length > 0 && (
               <>
                 <span className="text-zinc-600"> · </span>
