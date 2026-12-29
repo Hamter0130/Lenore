@@ -171,6 +171,7 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   pinnedExtensions: [],
   homeWallpaper: null,
   savedWallpapers: [],
+  firstRunCompleted: false,
   vaultNeverSaveOrigins: []
 }
 
@@ -965,6 +966,10 @@ class StoreManager {
             liquidGlass: normalizeLiquidGlassTuning(rawSettings.liquidGlass),
             homeWallpaper: normalizedWallpaper,
             savedWallpapers: normalizedSaved,
+            // First-run onboarding: only an explicit false (fresh profile or
+            // Settings replay) shows the wizard. Older stores without the key
+            // already belong to set-up users, so they normalize to true.
+            firstRunCompleted: rawSettings.firstRunCompleted !== false,
             // Widevine opt-in dismissals: exact hostnames only; junk becomes [].
             drmOptInDismissedHosts: normalizeDismissedHosts(rawSettings.drmOptInDismissedHosts),
             // Never-save origins: corrupt/malformed input becomes an empty list.

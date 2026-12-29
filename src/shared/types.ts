@@ -1021,6 +1021,13 @@ export interface BrowserSettings {
   /** Persistent library of wallpapers the user saved for one-click reuse. */
   savedWallpapers: HomeWallpaper[]
   /**
+   * First-run onboarding flag. Fresh profiles start false so the setup wizard
+   * opens once; finishing or skipping setup stores true. Profiles migrated
+   * from older builds (key absent) are normalized to true on load, and the
+   * Settings About page can explicitly reset it to false to replay setup.
+   */
+  firstRunCompleted?: boolean
+  /**
    * Canonical HTTPS origins where the user chose "Never for this site" in the
    * save-password prompt. Plaintext local metadata (store.json), capped at
    * 200 entries, oldest dropped. Never returned to page preloads.

@@ -108,6 +108,16 @@ import {
   type ArcImportPlan
 } from '../shared/arcImport'
 import {
+  MAX_BOOKMARKS_HTML_BYTES,
+  detectBrowsers,
+  formatBookmarksImportMessage,
+  parseBookmarksHtml,
+  resolveOnboardingPlan,
+  type BookmarksHtmlImportResult,
+  type OnboardingBrowserInfo,
+  type OnboardingFinishResult
+} from '../shared/onboarding'
+import {
   addCaseCard,
   createCaseId,
   createDefaultFolder,
@@ -13855,6 +13865,135 @@ export class BrowserEngine {
   }
 
   // ---------------------------------------------------------------------------
+  // First-run onboarding (Prompt 7)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Lists the supported browsers and whether their executable is installed.
+   * Only standard install paths are probed; profile directories are never read.
+   */
+  detectOnboardingBrowsers(): OnboardingBrowserInfo[] {
+    return detectBrowsers(
+      (candidate) => existsSync(candidate),
+      process.platform,
+      process.env as Record<string, string | undefined>,
+      app.getPath('home')
+    )
+  }
+
+  /**
+   * Opens a picker for a Netscape bookmarks HTML export (Chrome, Brave, Edge,
+   * Firefox, Zen) and imports its http(s) links into the active Space. The
+   * file is read only when the user explicitly chooses it; no browser profile
+   * is ever touched.
+   */
+  async importBookmarksHtmlFromFile(): Promise<BookmarksHtmlImportResult> {
+    const win = this.mainWin && !this.mainWin.isDestroyed() ? this.mainWin : null
+    const options: Electron.OpenDialogOptions = {
+      title: 'Import bookmarks',
+      buttonLabel: 'Import',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Bookmarks HTML', extensions: ['html', 'htm'] },
+        { name: 'All files', extensions: ['*'] }
+      ]
+    }
+    const picked = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    if (picked.canceled || !picked.filePaths[0]) {
+      return {
+        ok: false,
+        added: 0,
+        skipped: 0,
+        folders: 0,
+        message: 'Bookmark import cancelled.'
+      }
+    }
+    return this.importBookmarksHtmlFromPath(picked.filePaths[0])
+  }
+
+  private importBookmarksHtmlFromPath(filePath: string): BookmarksHtmlImportResult {
+    const fail = (message: string): BookmarksHtmlImportResult => ({
+      ok: false,
+      added: 0,
+      skipped: 0,
+      folders: 0,
+      message
+    })
+    try {
+      if (!filePath || !existsSync(filePath)) return fail('That file no longer exists.')
+      const info = statSync(filePath)
+      if (!info.isFile()) return fail('Choose a bookmarks HTML file.')
+      if (info.size > MAX_BOOKMARKS_HTML_BYTES) {
+        return fail('That file is too large to be a bookmarks HTML export.')
+      }
+      const parsed = parseBookmarksHtml(readFileSync(filePath, 'utf-8'))
+      const store = storeManager.get()
+      const existing = new Set(store.bookmarks.map((bookmark) => bookmark.url))
+      const activeSpaceId = store.activeSpaceId
+      const now = Date.now()
+      let added = 0
+      let duplicates = 0
+      for (const item of parsed.bookmarks) {
+        const url = stripTrackingParams(item.url, true).url
+        if (!url || existing.has(url)) {
+          duplicates += 1
+          continue
+        }
+        existing.add(url)
+        store.bookmarks.unshift({
+          id: randomUUID(),
+          title: item.title,
+          url,
+          spaceId: activeSpaceId,
+          createdAt: now + added
+        })
+        added += 1
+      }
+      if (added > 0) {
+        storeManager.scheduleSave()
+        this.broadcastSnapshot()
+      }
+      const skipped = parsed.skipped + duplicates
+      const message = formatBookmarksImportMessage({
+        ok: true,
+        added,
+        skipped,
+        folders: parsed.folders
+      })
+      return {
+        ok: true,
+        added,
+        skipped,
+        folders: parsed.folders,
+        message: parsed.truncated ? message + ' The file was truncated.' : message
+      }
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  /**
+   * Applies the validated first-run choices (or safe defaults when skipped)
+   * and marks setup complete so the wizard never returns on this profile.
+   */
+  completeOnboarding(payload: unknown): OnboardingFinishResult {
+    const plan = resolveOnboardingPlan(payload)
+    let themeApplied = false
+    if (plan.theme) {
+      const store = storeManager.get()
+      const space = store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
+      if (space) {
+        this.updateSpace(space.id, { theme: plan.theme })
+        themeApplied = true
+      }
+    }
+    // Persist the completion flag last so the workspace appears with the
+    // chosen theme and privacy defaults already applied.
+    this.updateSettings(plan.settingsPatch)
+    return { ok: true, skipped: plan.skipped, themeApplied }
+  }
+
+  // ---------------------------------------------------------------------------
   // Downloads
   // ---------------------------------------------------------------------------
   private getDownload(id: string): DownloadEntry | undefined {
@@ -14354,6 +14493,10 @@ export class BrowserEngine {
       // Fingerprinting tier: only the exact string 'extreme' opts in; missing
       // or malformed values fall back to Standard.
       store.settings.shieldsFingerprintMode = normalizeFingerprintMode(patch.shieldsFingerprintMode)
+    }
+    if (patch.firstRunCompleted !== undefined) {
+      // First-run onboarding flag: strict boolean, only explicit true completes.
+      store.settings.firstRunCompleted = patch.firstRunCompleted === true
     }
     if (patch.shortcutPreset !== undefined) {
       store.settings.shortcutPreset = normalizeShortcutPreset(patch.shortcutPreset)

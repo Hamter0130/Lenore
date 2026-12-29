@@ -161,6 +161,8 @@ import { PeekFrame } from './components/PeekFrame'
 import { PrivacyPanel } from './components/PrivacyPanel'
 import { DrmOptInCard } from './components/DrmOptInCard'
 import { SettingsModal } from './components/SettingsModal'
+import { FirstRunWizard } from './components/FirstRunWizard'
+import { shouldShowFirstRun } from '../../shared/onboarding'
 import { ShieldsPopup } from './components/ShieldsPopup'
 import { Sidebar } from './components/Sidebar'
 import { FuturisticSidebar } from './components/FuturisticSidebar'
@@ -425,7 +427,12 @@ const MainBrowserShell: React.FC = () => {
     }
   }, [])
 
+  // Fresh profiles (firstRunCompleted === false) open the setup wizard once.
+  // Replay from Settings resets the flag to false; finishing/skipping stores true.
+  const showFirstRun = shouldShowFirstRun(snapshot?.settings)
+
   const anyModalOpen =
+    showFirstRun ||
     commandBarOpen ||
     themeStudioOpen ||
     boostsOpen ||
@@ -1665,6 +1672,20 @@ const MainBrowserShell: React.FC = () => {
         <PasswordsSheet onClose={() => setPasswordsOpen(false)} onToast={showToast} />
       )}
 
+      {snapshot && showFirstRun && (
+        <FirstRunWizard
+          snapshot={snapshot}
+          onFinished={(skipped) =>
+            showToast(
+              skipped
+                ? 'Setup skipped - safe defaults applied. You can rerun it from Settings > About.'
+                : 'Setup complete. Welcome to Lenore.',
+              'ok'
+            )
+          }
+        />
+      )}
+
       {settingsTab && (
         <SettingsModal
           snapshot={snapshot}
@@ -1674,6 +1695,10 @@ const MainBrowserShell: React.FC = () => {
           onOpenThemeStudio={() => {
             setSettingsTab(null)
             setThemeStudioOpen(true)
+          }}
+          onReplaySetup={() => {
+            setSettingsTab(null)
+            window.lenore.updateSettings({ firstRunCompleted: false })
           }}
         />
       )}

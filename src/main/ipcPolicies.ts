@@ -251,6 +251,11 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'lenore:clear-browsing-data': SHELL,
   'lenore:app-info': SHELL,
 
+  // First-run onboarding (shell bridge only; payloads validated in main)
+  'lenore:onboarding-detect-browsers': SHELL,
+  'lenore:onboarding-import-bookmarks': SHELL,
+  'lenore:onboarding-complete': SHELL,
+
   // Settings & appearance
   // Shared settings channel (temporary exception): the shell, the floating
   // sidebar overlay (collapse/expand, style) and the Shields popup (cookie

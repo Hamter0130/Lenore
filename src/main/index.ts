@@ -1206,6 +1206,13 @@ function registerIpc(eng: BrowserEngine): void {
   )
   handle('lenore:app-info', () => eng.getAppInfo())
 
+  // First-run onboarding: shell-only channels with validated payloads. The
+  // bookmarks importer only reads a file the user explicitly picks and never
+  // touches another browser's profile; finish/skip is validated in main.
+  handle('lenore:onboarding-detect-browsers', () => eng.detectOnboardingBrowsers())
+  handle('lenore:onboarding-import-bookmarks', () => eng.importBookmarksHtmlFromFile())
+  handle('lenore:onboarding-complete', (_e, payload: unknown) => eng.completeOnboarding(payload))
+
   // SEC-01 Phase 2: `update-settings` is scoped per role. The shell keeps full
   // settings writes; overlays (sidebar collapse / auto-hide / tab layout) and
   // popups (Shields third-party cookie toggle) may patch only their own keys.

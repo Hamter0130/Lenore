@@ -39,6 +39,12 @@ import type {
   UblockUpdateResult,
   WebsiteTheme
 } from '../../shared/types'
+import type {
+  BookmarksHtmlImportResult,
+  OnboardingBrowserInfo,
+  OnboardingFinishPayload,
+  OnboardingFinishResult
+} from '../../shared/onboarding'
 import type { VaultAuthMode, VaultOpenAuthResult, VaultStatus } from '../../shared/vaultAuth'
 import type {
   VaultChangedEvent,
@@ -119,6 +125,15 @@ export const shellBridge = {
   deleteSpace: (spaceId: string): void => ipcRenderer.send('lenore:delete-space', spaceId),
   expandPeek: (): Promise<void> => ipcRenderer.invoke('lenore:expand-peek'),
   getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('lenore:app-info'),
+  /** First-run onboarding: safe install-path detection (never profile reads). */
+  detectOnboardingBrowsers: (): Promise<OnboardingBrowserInfo[]> =>
+    ipcRenderer.invoke('lenore:onboarding-detect-browsers'),
+  /** Pick a bookmarks HTML export the user chooses and import its http(s) links. */
+  importBookmarksHtmlFromFile: (): Promise<BookmarksHtmlImportResult> =>
+    ipcRenderer.invoke('lenore:onboarding-import-bookmarks'),
+  /** Validate and persist the wizard choices (or safe defaults when skipped). */
+  completeOnboarding: (payload: OnboardingFinishPayload): Promise<OnboardingFinishResult> =>
+    ipcRenderer.invoke('lenore:onboarding-complete', payload),
   /** Pick an Arc StorableSidebar.json and import its Spaces, folders and tabs. */
   importArcFromFile: (): Promise<ArcImportResult> =>
     // Carried on the shell-only create-space invoke: the IPC role allowlist is

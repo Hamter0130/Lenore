@@ -1,5 +1,5 @@
 import type { GlassStyle, HomeWallpaper, SpaceTheme, ThemeHarmony, WallpaperPalette } from './types'
-import { derivePickerTheme } from './coloredPicker'
+import { derivePickerTheme } from './coloredPicker.ts'
 import {
   clampAccentForContrast,
   isLightUiTheme,
@@ -8,7 +8,7 @@ import {
   paletteFromTheme,
   parseCssColor,
   themeGradientStops
-} from './themeTokens'
+} from './themeTokens.ts'
 
 /** Normalizes any stored/raw value into a valid glass style (default 'acrylic'). */
 export function normalizeGlassStyle(value: unknown): GlassStyle {

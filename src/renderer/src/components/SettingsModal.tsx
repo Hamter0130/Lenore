@@ -145,6 +145,8 @@ interface SettingsModalProps {
   onClose: () => void
   onOpenThemeStudio?: () => void
   onToast?: (text: string, kind?: 'ok' | 'error') => void
+  /** Resets firstRunCompleted so the shell reopens the first-run wizard. */
+  onReplaySetup?: () => void
 }
 
 interface NavItem {
@@ -2873,7 +2875,10 @@ const ArchiveSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) =
 // About
 // ---------------------------------------------------------------------------
 
-const AboutSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) => {
+const AboutSection: React.FC<{
+  snapshot: AppViewSnapshot
+  onReplaySetup?: () => void
+}> = ({ snapshot, onReplaySetup }) => {
   const [info, setInfo] = useState<AppInfo | null>(null)
   useEffect(() => {
     let cancelled = false
@@ -2940,6 +2945,31 @@ const AboutSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) => 
               </div>
             ))
           )}
+        </Card>
+      </section>
+
+      <section className="st-section" data-about-section="setup">
+        <SectionHeading title="Setup" />
+        <Card className="st-list">
+          <div className="st-row st-row--setup">
+            <span className="st-row-label st-row-label--setup">
+              <span className="st-row-title">First-run setup wizard</span>
+              <span className="st-row-hint">
+                Replay the welcome, browser import, Shields/DRM defaults and theme quick-pick. Your
+                bookmarks, Spaces and other settings are kept.
+              </span>
+            </span>
+            <button
+              type="button"
+              className="st-action-btn"
+              data-replay-onboarding
+              disabled={!onReplaySetup}
+              onClick={() => onReplaySetup?.()}
+            >
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              Replay setup wizard
+            </button>
+          </div>
         </Card>
       </section>
 
@@ -3468,7 +3498,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialTab = 'general',
   onClose,
   onOpenThemeStudio,
-  onToast
+  onToast,
+  onReplaySetup
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab)
   const { settings, stats } = snapshot
@@ -3776,7 +3807,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <BookmarksSection snapshot={snapshot} activeTab={activeTab} onClose={onClose} />
             )}
             {tab === 'archive' && <ArchiveSection snapshot={snapshot} />}
-            {tab === 'about' && <AboutSection snapshot={snapshot} />}
+            {tab === 'about' && <AboutSection snapshot={snapshot} onReplaySetup={onReplaySetup} />}
           </div>
         </div>
       </main>
