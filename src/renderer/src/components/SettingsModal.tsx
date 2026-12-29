@@ -2942,6 +2942,15 @@ const AboutSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot }) => 
           )}
         </Card>
       </section>
+
+      <figure className="st-card st-quote" data-about-quote>
+        <blockquote className="st-quote-text">
+          <p>“...the rare and radiant maiden whom the angels name Lenore.”</p>
+        </blockquote>
+        <figcaption className="st-quote-cite">
+          — <cite>Edgar Allan Poe</cite>
+        </figcaption>
+      </figure>
     </div>
   )
 }

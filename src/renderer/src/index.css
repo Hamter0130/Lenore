@@ -6352,6 +6352,107 @@ select.lenore-field option {
   color: #a59ba5;
 }
 
+/* ---------- About: Poe quote card ---------- */
+.st-quote {
+  position: relative;
+  margin: 24px 0 0;
+  padding: 18px clamp(14px, 3vw, 20px) 16px;
+  overflow: hidden;
+}
+
+/* Slim coral-leaning rule on the left edge, echoing the hero wash. */
+.st-quote::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  background: linear-gradient(180deg, rgba(200, 76, 82, 0.6) 0%, rgba(200, 76, 82, 0.05) 100%);
+  opacity: 0.65;
+  transition: opacity 0.5s ease;
+  pointer-events: none;
+}
+
+.st-quote:hover::before {
+  opacity: 1;
+}
+
+.st-quote-text {
+  margin: 0;
+  font-size: 14px;
+  font-style: italic;
+  font-weight: 400;
+  line-height: 1.6;
+  letter-spacing: 0.004em;
+  color: #bdb2c1;
+}
+
+.st-quote-text p {
+  margin: 0;
+}
+
+/* Gradient sweep clipped to the glyphs: a soft warm highlight travels across
+   on hover while the resting window stays on the muted base color. */
+@supports ((-webkit-background-clip: text) or (background-clip: text)) {
+  .st-quote-text {
+    background-image: linear-gradient(
+      100deg,
+      #bdb2c1 0%,
+      #bdb2c1 33%,
+      #efe2e6 44%,
+      #fff7ee 50%,
+      #efe2e6 56%,
+      #bdb2c1 67%,
+      #bdb2c1 100%
+    );
+    background-size: 300% 100%;
+    background-position: 100% 0;
+    background-repeat: no-repeat;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    filter: drop-shadow(0 0 0 rgba(255, 224, 206, 0));
+    transition:
+      background-position 0.55s ease,
+      filter 0.55s ease;
+  }
+
+  .st-quote:hover .st-quote-text {
+    background-position: 0% 0;
+    filter: drop-shadow(0 0 7px rgba(255, 214, 196, 0.32));
+  }
+}
+
+.st-quote-cite {
+  margin-top: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: 0.035em;
+  color: #8f8795;
+  transition: color 0.5s ease;
+}
+
+.st-quote-cite cite {
+  font-style: normal;
+}
+
+.st-quote:hover .st-quote-cite {
+  color: #a79dab;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .st-quote::before,
+  .st-quote-text,
+  .st-quote-cite {
+    transition: none !important;
+  }
+
+  .st-quote:hover .st-quote-text {
+    background-position: 100% 0;
+    filter: none;
+  }
+}
+
 /* ---------- About: VERSION + KEYBOARD SHORTCUTS rows ---------- */
 .st-list {
   overflow: hidden;
