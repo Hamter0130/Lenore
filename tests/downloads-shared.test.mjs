@@ -63,7 +63,7 @@ test('browser DownloadItem progress feeds speedBps and the Downloads popup displ
   assert.match(settings, /metaParts\.push\(`\$\{formatBytes\(d\.speedBps\)\}\/s`\)/)
 })
 
-test('handoff pauses before any Save As prompt or built-in entry and claims never start Lenore', () => {
+test('handoff cancels before any Save As prompt or built-in entry and claims never start Lenore', () => {
   const engine = read('src/main/browserEngine.ts')
   const start = engine.indexOf('private handleWillDownload(')
   const end = engine.indexOf('private recordHandedOffDownload(', start)
@@ -73,28 +73,33 @@ test('handoff pauses before any Save As prompt or built-in entry and claims neve
   assert.doesNotMatch(section, /store\.settings\.askWhereToSave/)
   assert.match(section, /shouldOfferDownloadHandoff\(\{/)
   assert.match(section, /this\.extensionsWithDownloadsPermission\(ses\)/)
-  // The item pauses before Lenore chooses any save target or creates an
-  // entry, so no Save As prompt can open during the claim window.
-  const pauseAt = section.indexOf('item.pause()')
-  const blockEnd = section.indexOf('startLenoreDownload()', pauseAt)
-  assert.ok(pauseAt > 0 && blockEnd > pauseAt, 'handoff block pauses before falling through to Lenore')
-  const handoffBlock = section.slice(pauseAt, section.length)
-  assert.doesNotMatch(handoffBlock, /assignDownloadTarget\(|setSaveDialogOptions\(/)
-  // A claim cancels the paused item and records only the handed-off placeholder:
-  // no Save As prompt and no second (built-in) download is started.
+  // The browser item is cancelled synchronously before the claim window:
+  // Electron opens its default Save As dialog for any item without a save
+  // path, and a buffered tiny download can finish during the claim window.
+  const handoffStart = section.indexOf('const handoffFilename =')
+  const handoffEnd = section.indexOf('startLenoreDownload()', handoffStart)
+  assert.ok(handoffStart > 0 && handoffEnd > handoffStart, 'handoff block exists before Lenore fallback')
+  const handoffBlock = section.slice(handoffStart, handoffEnd)
+  assert.doesNotMatch(handoffBlock, /assignDownloadTarget\(|setSaveDialogOptions\(|setSavePath\(/)
+  assert.doesNotMatch(handoffBlock, /createDownloadStagingDir\(|cleanupHandoffScratch\(|item\.pause\(\)/)
+  const cancelAt = handoffBlock.indexOf('item.cancel()')
+  const beginAt = handoffBlock.indexOf('this.downloadHandoff.begin(')
+  assert.ok(cancelAt > 0 && beginAt > cancelAt, 'handoff cancels the item before starting the claim window')
+  assert.doesNotMatch(handoffBlock.slice(0, cancelAt), /\bawait\b/)
+  // A claim records only the handed-off placeholder: no Save As prompt and
+  // no second (built-in) download is started.
   const claim = section.slice(section.indexOf('onClaim:'), section.indexOf('onResume:'))
-  assert.match(claim, /item\.cancel\(\)/)
   assert.match(claim, /recordHandedOffDownload\(\{/)
   assert.doesNotMatch(claim, /startLenoreDownload\(|assignDownloadTarget\(|setSaveDialogOptions\(/)
   // Unclaimed downloads are re-issued into the normal Lenore path, where Save As
   // (if enabled) opens only after the timeout and the browser speed meter runs.
   const resumeStart = section.indexOf('const resumeInLenore =')
-  const resumeEnd = section.indexOf('try {\n            // Settled while paused', resumeStart)
+  const resumeEnd = section.indexOf('this.downloadHandoff.begin(', resumeStart)
   assert.ok(resumeStart > 0 && resumeEnd > resumeStart, 'resumeInLenore section exists')
   const resume = section.slice(resumeStart, resumeEnd)
-  assert.match(resume, /item\.cancel\(\)/)
+  assert.match(resume, /setExtDownloadFilenameHint\(ses, url, handoffFilename\)/)
   assert.match(resume, /reissueViaDownloadItem\(ses, url\)/)
-  assert.doesNotMatch(resume, /assignDownloadTarget\(|setSaveDialogOptions\(/)
+  assert.doesNotMatch(resume, /assignDownloadTarget\(|setSaveDialogOptions\(|item\.cancel\(\)/)
 })
 
 test('capDownloadsKeepingHandedOff never drops handed-off placeholders', () => {

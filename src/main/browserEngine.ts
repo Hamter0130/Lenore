@@ -1922,9 +1922,6 @@ export class BrowserEngine {
         )
       })
 
-      // A download paused for extension handoff resumes only now: the save
-      // path is assigned and the item listeners above are attached, so even a
-      // tiny loopback transfer cannot finish before Lenore sees it.
       // The item may already have settled while the accelerator probe was
       // running (small/fast files): 'done' will not fire again for us.
       try {
@@ -1961,15 +1958,16 @@ export class BrowserEngine {
     }
 
     // External download manager handoff: any loaded extension with the
-    // "downloads" permission may claim a paused plain http(s) download. If no
-    // extension claims it, the download resumes in Lenore automatically.
+    // "downloads" permission may claim a plain http(s) browser download. If no
+    // extension claims it, the download is re-issued in Lenore automatically.
     const extInitiated = this.consumeExtInitiatedDownload(ses, url)
     // Consumed once here so both accelerator triage and handoff skip a
     // re-issued download, whichever finishes first.
     const reissuedDownload = this.consumeReissueMarker(ses, url)
     // The handoff decision is independent of askWhereToSave: when a downloads
-    // extension is enabled the item pauses before any save target is chosen,
-    // so the Save As dialog can only open once the claim window ends unclaimed.
+    // extension is enabled the browser item is cancelled before any save
+    // target is chosen, so the Save As dialog can only open once the claim
+    // window ends unclaimed.
     const handoffCandidates =
       !forceDialog && !extInitiated && !reissuedDownload && isHandoffEligibleUrl(url)
         ? this.extensionsWithDownloadsPermission(ses)
@@ -1987,17 +1985,29 @@ export class BrowserEngine {
       if (targets.length > 0) {
         const handoffFilename = (filenameHint || item.getFilename() || '').trim() || 'download'
         const handoffSpaceId = this.spaceIdForSession(ses)
-        // Pause first so the item cannot finish while Lenore checks whether the
-        // download can be handed off safely.
-        let paused = false
+        const handoffStartedAt = Date.now()
+        let handoffMime = ''
+        let handoffTotal = 0
         try {
-          item.pause()
-          paused = true
-        } catch (err) {
-          console.warn('[Downloads] Could not pause download for handoff:', err)
+          handoffMime = item.getMimeType() || ''
+          handoffTotal = Math.max(0, item.getTotalBytes())
+        } catch {
+          // item metadata is best-effort
         }
-        if (paused) {
-          let detached = false
+        // Cancel the browser item immediately instead of pausing: Electron
+        // opens its default native Save As dialog for any will-download item
+        // without a save path once this handler returns, and a buffered tiny
+        // download can finish during the claim window. Extensions still
+        // receive synthetic download events; if none claims it, resumeInLenore
+        // re-issues the URL through the normal Lenore download path.
+        let cancelledForHandoff = false
+        try {
+          item.cancel()
+          cancelledForHandoff = true
+        } catch (err) {
+          console.warn('[Downloads] Could not cancel download for handoff:', err)
+        }
+        if (cancelledForHandoff) {
           let pendingClaimId: string | null = null
           const cancelPending = (): void => {
             if (!pendingClaimId) return
@@ -2005,18 +2015,13 @@ export class BrowserEngine {
             pendingClaimId = null
           }
           const resumeInLenore = (): void => {
-            if (detached) return
-            detached = true
             cancelPending()
-            // Electron's paused DownloadItem does not emit 'done' after
-            // resume() once it has buffered the body, so cancel it and let
-            // Lenore fetch the URL again as a normal download. The reissue
-            // marker keeps it out of handoff/accelerator triage.
-            try {
-              item.cancel()
-            } catch {
-              // item already gone
-            }
+            // Cookie-bearing URLs still enter the handoff window: download
+            // manager extensions commonly trigger their own fetch from the
+            // same response (often using the cookies permission), so
+            // re-issuing in Lenore early would duplicate that download. An
+            // extension must claim the handoff; if it does not, the timeout
+            // re-issues the URL in Lenore with the browser's cookies intact.
             try {
               this.setExtDownloadFilenameHint(ses, url, handoffFilename)
             } catch {
@@ -2031,45 +2036,15 @@ export class BrowserEngine {
             }
           }
           try {
-            // Settled while paused (e.g. session went away): stop waiting and
-            // never resume a dead item or start a duplicate Lenore download.
-            item.once('done', () => {
-              detached = true
-              cancelPending()
-            })
-          } catch {
-            // ignore items without an event emitter
-          }
-          void (async () => {
-            // Cookie-bearing URLs still enter the handoff window: download
-            // manager extensions commonly trigger their own fetch from the
-            // same response (often using the cookies permission), so resuming
-            // in Lenore early would duplicate that download. An extension must
-            // claim the paused item; if it does not, the timeout resumes it in
-            // Lenore with the browser's cookies intact.
-            let handoffMime = ''
-            let handoffTotal = 0
-            try {
-              handoffMime = item.getMimeType() || ''
-              handoffTotal = Math.max(0, item.getTotalBytes())
-            } catch {
-              // item metadata is best-effort
-            }
-            const handoffStartedAt = Date.now()
             const claim = this.downloadHandoff.begin({
               sessionId: this.downloadSessionKey(ses),
               url,
               filename: handoffFilename,
               onClaim: (claimed) => {
-                // An extension claimed this exact paused download: cancel the
-                // Lenore item and keep a persistent handed-off entry.
+                // An extension claimed this exact download: record only the
+                // handed-off placeholder; the browser item was already
+                // cancelled, so nothing else can save or duplicate it.
                 pendingClaimId = null
-                detached = true
-                try {
-                  item.cancel()
-                } catch {
-                  // item already gone
-                }
                 this.recordHandedOffDownload({
                   filename: claimed.filename || handoffFilename,
                   url: claimed.url,
@@ -2081,27 +2056,28 @@ export class BrowserEngine {
                 })
               },
               onResume: () => {
-                // Nobody claimed it in time: resume and keep Lenore's own path.
+                // Nobody claimed it in time: re-issue into Lenore's own path.
                 pendingClaimId = null
                 resumeInLenore()
               }
             })
             if (!claim) {
               resumeInLenore()
-              return
+            } else {
+              pendingClaimId = claim.claimId
+              this.emitExtensionDownloadEvent(ses, targets, claim, item, {
+                mimeType: handoffMime,
+                totalBytes: handoffTotal
+              })
             }
-            pendingClaimId = claim.claimId
-            if (detached) {
-              cancelPending()
-              return
-            }
-            this.emitExtensionDownloadEvent(ses, targets, claim, item)
-          })().catch((err) => {
-            console.warn('[Downloads] Download handoff failed; keeping the download in Lenore:', err)
-            if (detached) return
+          } catch (err) {
+            console.warn(
+              '[Downloads] Download handoff failed; keeping the download in Lenore:',
+              err
+            )
             cancelPending()
             resumeInLenore()
-          })
+          }
           return
         }
       }
@@ -10746,26 +10722,30 @@ export class BrowserEngine {
   }
 
   /**
-   * Sends chrome.downloads.onCreated then onDeterminingFilename for a paused
-   * download to every loaded extension with the "downloads" permission in
-   * this session. Electron 45 has no native chrome.downloads events for
-   * browser downloads (verified by spike), so the host dispatches them over
-   * the service-worker channel the shim listens on. Best-effort, never throws.
+   * Sends chrome.downloads.onCreated then onDeterminingFilename for a
+   * handoff download to every loaded extension with the "downloads"
+   * permission in this session. Electron 45 has no native chrome.downloads
+   * events for browser downloads (verified by spike), so the host dispatches
+   * them over the service-worker channel the shim listens on. Best-effort,
+   * never throws.
    */
   private emitExtensionDownloadEvent(
     ses: Session,
     extensionIds: string[],
     claim: PendingDownloadClaim,
-    item: Electron.DownloadItem
+    item: Electron.DownloadItem,
+    metadata?: { mimeType: string; totalBytes: number }
   ): void {
     const downloadId = claim.downloadId
-    let mime = ''
-    let totalBytes = 0
-    try {
-      mime = item.getMimeType() || ''
-      totalBytes = Math.max(0, item.getTotalBytes())
-    } catch {
-      // item already destroyed
+    let mime = metadata?.mimeType || ''
+    let totalBytes = Math.max(0, metadata?.totalBytes || 0)
+    if (!metadata) {
+      try {
+        mime = item.getMimeType() || ''
+        totalBytes = Math.max(0, item.getTotalBytes())
+      } catch {
+        // item already destroyed
+      }
     }
     const downloadItem = {
       id: downloadId,
@@ -11258,9 +11238,9 @@ export class BrowserEngine {
           const filename = filenameDecision.filename ?? undefined
           const url = urlDecision.url
           const ses = caller.session
-          // If this matches a browser download paused by the generic
-          // extension handoff, the claim cancels the paused Lenore item so the
-          // extension's own download is the only copy.
+          // If this matches a browser download offered to the generic
+          // extension handoff, the claim records the handed-off placeholder
+          // so the extension's own download is the only copy.
           this.downloadHandoff.claimMatchingDownload({
             sessionId: this.downloadSessionKey(ses),
             url,
@@ -11312,7 +11292,7 @@ export class BrowserEngine {
         }
         case 'downloads.cancel': {
           authorize(null)
-          // A download manager extension claims its paused download by calling
+          // A download manager extension claims its handoff download by calling
           // cancel on the exact synthetic id it was given. Accepted only after
           // the "downloads" permission check above, for this caller's session
           // and a matching pending handoff id.
@@ -11346,7 +11326,7 @@ export class BrowserEngine {
           }
           const query = queryDecision.query
           // erase({id}) is the second half of the same claim sequence; accept
-          // it only for the exact paused download in the caller's session.
+          // it only for the exact handoff download in the caller's session.
           if (
             query.id !== undefined &&
             this.downloadHandoff.claimByDownloadId(
@@ -11381,7 +11361,7 @@ export class BrowserEngine {
         }
         case 'downloads.suggest': {
           authorize(null)
-          // A worker may only claim a handoff paused in its own session;
+          // A worker may only claim a pending handoff in its own session;
           // claimId is the random token delivered with the download event.
           this.downloadHandoff.claimById(
             payload.claimId,

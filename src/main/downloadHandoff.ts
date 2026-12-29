@@ -1,16 +1,16 @@
 /**
- * Pause-claim-resume handoff for extension download managers.
+ * Claim-resume handoff for extension download managers.
  *
  * Pure and Electron-free so the state machine can be unit-tested directly.
- * The host pauses each eligible browser download, asks loaded extensions with
+ * The host cancels each eligible browser item, asks loaded extensions with
  * the "downloads" permission whether one of them claims it, and guarantees
  * exactly one outcome per download:
  *
  *  - claimed (via chrome.downloads.onDeterminingFilename suggest() or a
- *    matching chrome.downloads.download call): onClaim cancels the paused
- *    Lenore item and no Lenore download entry is created;
- *  - unclaimed within the timeout: onResume resumes the paused item and the
- *    normal Lenore pipeline continues, so a download is never lost.
+ *    matching chrome.downloads.download call): onClaim records the handed-off
+ *    placeholder and no Lenore download entry is created;
+ *  - unclaimed within the timeout: onResume re-issues the URL for the normal
+ *    Lenore pipeline, so a download is never lost.
  *
  * Pending claims are keyed by session + URL + filename so two simultaneous
  * downloads of the same URL cannot claim each other's item.
@@ -27,7 +27,7 @@ export function isHandoffEligibleUrl(url: unknown): boolean {
 }
 
 /**
- * Whether a will-download item must pause for the extension handoff window
+ * Whether a will-download item must wait for the extension handoff window
  * before Lenore chooses a save target or creates a built-in download entry.
  *
  * Deliberately independent of the askWhereToSave setting: when a downloads
@@ -53,7 +53,7 @@ export function handoffKey(sessionId: string, url: string, filename: string): st
 }
 
 /**
- * Stable numeric id exposed to extensions as the paused download's
+ * Stable numeric id exposed to extensions as the handoff download's
  * chrome.downloads id (same djb2 convention as Lenore's other synthetic ids).
  */
 export function handoffDownloadId(claimId: string): number {
@@ -67,7 +67,7 @@ export function handoffDownloadId(claimId: string): number {
 export interface PendingDownloadClaim {
   /** Random token shared with the extension worker that may claim it. */
   claimId: string
-  /** Numeric id shown to the extension as the paused download's id. */
+  /** Numeric id shown to the extension as the handoff download's id. */
   downloadId: number
   /** Display name of the extension that claimed the handoff, when known. */
   claimedBy?: string
@@ -82,14 +82,14 @@ export interface BeginHandoffInput {
   sessionId: string
   url: string
   filename: string
-  /** Called once when a claim is accepted: cancel the paused item. */
+  /** Called once when a claim is accepted. */
   onClaim: (claim: PendingDownloadClaim) => void
-  /** Called once when the timeout expires unclaimed: resume the item. */
+  /** Called once when the timeout expires unclaimed. */
   onResume: (claim: PendingDownloadClaim) => void
 }
 
 export interface DownloadHandoffOptions {
-  /** How long to wait for an extension to claim a paused download. */
+  /** How long to wait for an extension to claim a browser download. */
   timeoutMs?: number
   schedule?: (fn: () => void, ms: number) => unknown
   cancelSchedule?: (handle: unknown) => void
@@ -152,7 +152,7 @@ export class DownloadHandoff {
   }
 
   /**
-   * Starts waiting for an extension to claim a paused download. Returns null
+   * Starts waiting for an extension to claim a browser download. Returns null
    * when the URL is not handoff-eligible (blob:, data:, file:, …) or when an
    * identical session+URL+filename handoff is already pending; the caller
    * then keeps the download on the normal Lenore path.
@@ -189,7 +189,7 @@ export class DownloadHandoff {
 
   /**
    * Claims a pending handoff by its unguessable claimId (sent only to the
-   * workers of the session that owns the paused item). When sessionId is
+   * workers of the session that owns the browser download). When sessionId is
    * provided it must match the claiming worker's session. Returns the claimed
    * entry, or null when the claim is unknown, already settled or wrong session
    * (the pending entry then stays waiting for its real owner/timeout).
@@ -207,7 +207,7 @@ export class DownloadHandoff {
   /**
    * Claims a pending handoff by the numeric chrome.downloads id delivered to
    * the extension (used when an extension calls downloads.cancel/erase on the
-   * paused download). Matches the exact id in the owning session and refuses
+   * handoff download). Matches the exact id in the owning session and refuses
    * when the id is ambiguous or belongs to another session.
    */
   claimByDownloadId(
@@ -264,8 +264,8 @@ export class DownloadHandoff {
   }
 
   /**
-   * Drops a pending handoff without invoking either callback (e.g. the paused
-   * item already settled or was destroyed). Returns true when it was pending.
+   * Drops a pending handoff without invoking either callback. Returns true
+   * when it was pending.
    */
   cancel(claimId: unknown): boolean {
     if (typeof claimId !== 'string' || !claimId) return false
