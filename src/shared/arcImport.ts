@@ -79,16 +79,28 @@ function pairs(list: unknown): Array<[unknown, unknown]> {
   return out
 }
 
+const TITLE_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g
+const MAX_ARC_TITLE_LENGTH = 200
+const MAX_ARC_URL_LENGTH = 4096
+
 function cleanTitle(value: unknown): string {
   if (typeof value !== 'string') return ''
-  return value.replace(/\s+/g, ' ').trim().slice(0, 200)
+  return value
+    .replace(TITLE_CONTROL_CHARS, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_ARC_TITLE_LENGTH)
+    .trim()
 }
 
 /** Only web/file URLs are importable as tabs (no arc://, javascript:, etc.). */
 export function normalizeArcUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const trimmed = raw.trim()
-  if (!trimmed) return null
+  if (!trimmed || trimmed.length > MAX_ARC_URL_LENGTH) return null
+  // Reject raw control characters (tabs/newlines/NUL) instead of letting the
+  // URL parser silently strip or reinterpret them.
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(trimmed)) return null
   try {
     const parsed = new URL(trimmed)
     if (!/^(https?|file):$/.test(parsed.protocol)) return null
@@ -104,7 +116,10 @@ function iconEmoji(customInfo: unknown): string | undefined {
   if (!iconType) return undefined
   for (const key of ['emoji', 'emoji_v2']) {
     const value = iconType[key]
-    if (typeof value === 'string' && value.trim()) return value.trim().slice(0, 8)
+    if (typeof value === 'string') {
+      const cleaned = cleanTitle(value).slice(0, 8).trim()
+      if (cleaned) return cleaned
+    }
   }
   return undefined
 }

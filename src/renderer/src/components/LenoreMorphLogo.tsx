@@ -54,7 +54,19 @@ export interface LenoreMorphLogoProps {
   grainOpacity: number
   /** HomePage root `background` CSS string (sheen, glows, tint wash). */
   homeBackgroundCss: string
+  /**
+   * Externally controlled morph target (0 = flame, 1 = LENORE word). When set,
+   * pointer / focus interaction is ignored and the parent drives the
+   * animation (the first-run hero autoplays flame -> LENORE). Null/undefined
+   * keeps the homepage hover / tap / focus behaviour.
+   */
+  controlledGoal?: number | null
   style?: React.CSSProperties
+}
+
+function clampGoal(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  return Math.max(0, Math.min(1, value))
 }
 
 const INK_DEBOUNCE_MS = 120
@@ -71,9 +83,14 @@ export const LenoreMorphLogo: React.FC<LenoreMorphLogoProps> = ({
   transparency,
   grainOpacity,
   homeBackgroundCss,
+  controlledGoal = null,
   style
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  // Latest externally controlled goal (null = homepage hover / tap behaviour).
+  const controlledGoalRef = useRef<number | null>(clampGoal(controlledGoal))
+  // Set by the animation effect so prop changes can retarget the spring.
+  const applyControlledRef = useRef<((next: number | null) => void) | null>(null)
   // Latest resolved ink; read by render() on every frame / idle redraw.
   const lookRef = useRef<LogoInkResolution>(pendingInkResolution(uiInkFor(isLightBg)))
   // Set by the animation effect: repaints the canvas when the loop is idle.
@@ -116,7 +133,7 @@ export const LenoreMorphLogo: React.FC<LenoreMorphLogoProps> = ({
 
     let p = 0
     let v = 0
-    let goal = 0
+    let goal = controlledGoalRef.current ?? 0
     let last = 0
     let pin = false
     let raf = 0
@@ -211,6 +228,13 @@ export const LenoreMorphLogo: React.FC<LenoreMorphLogoProps> = ({
       kick()
     }
 
+    // Controlled mode (first-run hero): the parent retargets the spring; when
+    // control is released the mark settles back to the flame at rest.
+    const applyControlled = (next: number | null): void => {
+      setGoal(next === null ? 0 : next)
+    }
+    applyControlledRef.current = applyControlled
+
     // ---- demo hit-testing and pointer / focus rules, with setGoal() --------
     const hit = (e: PointerEvent): boolean => {
       const r = cv.getBoundingClientRect()
@@ -225,21 +249,26 @@ export const LenoreMorphLogo: React.FC<LenoreMorphLogoProps> = ({
     }
     const onPointerMove = (e: PointerEvent): void => {
       refreshDpr()
+      if (controlledGoalRef.current !== null) return
       if (e.pointerType === 'mouse' && !pin) setGoal(hit(e) ? 1 : 0)
     }
     const onPointerLeave = (e: PointerEvent): void => {
+      if (controlledGoalRef.current !== null) return
       if (e.pointerType === 'mouse' && !pin) setGoal(0)
     }
     const onClick = (e: MouseEvent): void => {
+      if (controlledGoalRef.current !== null) return
       if ((e as PointerEvent).pointerType === 'mouse') return
       pin = !pin
       setGoal(pin ? 1 : 0)
     }
     const onFocus = (): void => {
       refreshDpr()
+      if (controlledGoalRef.current !== null) return
       if (cv.matches(':focus-visible')) setGoal(1)
     }
     const onBlur = (): void => {
+      if (controlledGoalRef.current !== null) return
       setGoal(0)
       pin = false
     }
@@ -280,14 +309,17 @@ export const LenoreMorphLogo: React.FC<LenoreMorphLogoProps> = ({
     }
     redrawRef.current = redraw
 
-    // The demo starts from goal = 0 / p = 0; draw that rest frame once and
-    // stay idle until something changes.
+    // Draw the initial frame once. Normally goal = 0 / p = 0 (idle at rest);
+    // a controlled mount at goal 1 (reduced motion) or a later prop change
+    // kicks the spring from here.
     syncDpr()
     render()
+    if (goal !== p) kick()
 
     return () => {
       disposed = true
       if (redrawRef.current === redraw) redrawRef.current = null
+      if (applyControlledRef.current === applyControlled) applyControlledRef.current = null
       cv.removeEventListener('pointermove', onPointerMove)
       cv.removeEventListener('pointerleave', onPointerLeave)
       cv.removeEventListener('click', onClick)
@@ -305,6 +337,13 @@ export const LenoreMorphLogo: React.FC<LenoreMorphLogoProps> = ({
       }
     }
   }, [])
+
+  // ---- external goal changes (first-run hero autoplay) ------------------
+  useEffect(() => {
+    const next = clampGoal(controlledGoal)
+    controlledGoalRef.current = next
+    applyControlledRef.current?.(next)
+  }, [controlledGoal])
 
   // ---- ink changes: keep the ref current and repaint an idle canvas -------
   useEffect(() => {
@@ -460,7 +499,7 @@ export const LenoreMorphLogo: React.FC<LenoreMorphLogoProps> = ({
       data-logo-ink-reason={inkState.reason}
       width={900}
       height={700}
-      tabIndex={0}
+      tabIndex={clampGoal(controlledGoal) === null ? 0 : -1}
       role="img"
       aria-label="Lenore logo"
       className="home-morph-logo"

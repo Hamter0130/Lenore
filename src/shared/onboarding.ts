@@ -1,4 +1,9 @@
 import { THEME_PRESETS, buildThemeGradient, normalizeGlassStyle } from './themes.ts'
+import {
+  DEFAULT_PLATFORM_STYLE,
+  normalizePlatformStyle,
+  type PlatformStyleId
+} from './platformStyle.ts'
 import type {
   BrowserSettings,
   FingerprintProtectionMode,
@@ -12,9 +17,12 @@ import type {
  * Electron/Node imports so it runs in the renderer, main process and unit tests.
  */
 
+// The welcome hero (animated logo -> LENORE -> "Surf in Style.") plays before
+// these steps; the step pills, step numbers and footer count cover the setup
+// shell only.
 export const ONBOARDING_STEPS = [
-  { id: 'welcome', label: 'Welcome' },
   { id: 'import', label: 'Import' },
+  { id: 'os', label: 'System' },
   { id: 'privacy', label: 'Privacy' },
   { id: 'look', label: 'Look' }
 ] as const
@@ -56,16 +64,16 @@ export interface OnboardingBrowserInfo extends OnboardingBrowser {
   detected: boolean
 }
 
-export type OnboardingImportKind = 'bookmarks' | 'history' | 'passwords'
+// Only real, file-picked importers exist here: no profile scraping and no
+// placeholder History / Passwords entries.
+export type OnboardingImportKind = 'bookmarks' | 'arc'
 
 export const ONBOARDING_IMPORT_KINDS: readonly {
   id: OnboardingImportKind
   label: string
-  prototype: boolean
 }[] = [
-  { id: 'bookmarks', label: 'Bookmarks', prototype: false },
-  { id: 'history', label: 'History', prototype: true },
-  { id: 'passwords', label: 'Passwords', prototype: true }
+  { id: 'bookmarks', label: 'Bookmarks HTML' },
+  { id: 'arc', label: 'Arc sidebar export' }
 ]
 
 /** Standard install locations for the browser executable (never profile dirs). */
@@ -173,12 +181,14 @@ export interface OnboardingFinishPayload {
   drmPlayback?: boolean
   themePresetId?: string
   glassStyle?: GlassStyle
+  platformStyle?: PlatformStyleId
 }
 
 export interface OnboardingPlan {
   skipped: boolean
   fingerprintMode: FingerprintProtectionMode
   drmPlayback: boolean
+  platformStyle: PlatformStyleId
   /** Settings keys persisted on finish/skip. `firstRunCompleted` is always true. */
   settingsPatch: Partial<BrowserSettings>
   /** Theme to apply to the active Space, or null to leave it untouched. */
@@ -209,11 +219,17 @@ export function resolveOnboardingPlan(raw: unknown): OnboardingPlan {
     ? 'standard'
     : normalizeOnboardingFingerprintMode(input.fingerprintMode)
   const drmPlayback = skipped ? false : input.drmPlayback === true
+  const platformStyle: PlatformStyleId = skipped
+    ? DEFAULT_PLATFORM_STYLE
+    : normalizePlatformStyle(input.platformStyle)
   const settingsPatch: Partial<BrowserSettings> = {
     firstRunCompleted: true,
     shieldsFingerprintMode: fingerprintMode,
     drmPlayback
   }
+  // Skipping leaves the host-derived OS style already stored on the profile
+  // untouched; finishing persists the explicit (validated) choice.
+  if (!skipped) settingsPatch.platformStyle = platformStyle
   let theme: SpaceTheme | null = null
   if (!skipped && typeof input.themePresetId === 'string') {
     const preset = THEME_PRESETS.find(
@@ -226,7 +242,7 @@ export function resolveOnboardingPlan(raw: unknown): OnboardingPlan {
       }
     }
   }
-  return { skipped, fingerprintMode, drmPlayback, settingsPatch, theme }
+  return { skipped, fingerprintMode, drmPlayback, platformStyle, settingsPatch, theme }
 }
 
 export interface OnboardingFinishResult {

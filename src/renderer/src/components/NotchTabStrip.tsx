@@ -23,6 +23,8 @@ import { notchShelfTheme } from '../notchShelfTheme'
 import { NotchHover } from './NotchHover'
 import { SpaceEditPopover, anchorFromRect, type SpaceEditorAnchor } from './SpaceEditPopover'
 import { groupMenuAnchor } from './TabGroupMenu'
+import { formatShortcutForPlatform } from '../../../shared/platformStyle'
+import { usePlatformStyle } from '../platformStyleContext'
 
 interface NotchTabStripProps {
   snapshot: AppSnapshot
@@ -79,6 +81,7 @@ export const NotchTabStrip: React.FC<NotchTabStripProps> = ({
   onCreateSpace,
   onSwitchToSidebar
 }) => {
+  const platformStyle = usePlatformStyle()
   // A Space theme with `contrast: 'dark'` wants dark ink on a light background;
   // its strip uses the light tint of `--surface-tabstrip`.
   const isLightBg = activeSpace.theme.contrast === 'dark'
@@ -797,7 +800,7 @@ export const NotchTabStrip: React.FC<NotchTabStripProps> = ({
           type="button"
           onClick={onSwitchToSidebar}
           className={`${clusterBtn} ${iconHover} opacity-70 hover:opacity-100`}
-          title="Switch to Vertical Sidebar (Ctrl+Shift+S)"
+          title={`Switch to Vertical Sidebar (${formatShortcutForPlatform('Ctrl+Shift+S', platformStyle)})`}
         >
           <PanelLeft className="h-3.5 w-3.5" />
         </button>

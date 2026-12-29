@@ -137,6 +137,7 @@ import { attachPageContextMenu } from './contextMenu'
 import { applyDnsSettings, flushDnsAfterChange, getAppliedDns } from './dns'
 import { normalizeDnsMode, normalizeDnsProvider, normalizeDohServer } from '../shared/dns'
 import { normalizeFingerprintMode } from '../shared/fingerprintMode'
+import { normalizePlatformStyle, platformStyleFromHost } from '../shared/platformStyle'
 import {
   normalizeWebsiteTheme,
   prepaintWebsiteViewBackground,
@@ -14497,6 +14498,13 @@ export class BrowserEngine {
     if (patch.firstRunCompleted !== undefined) {
       // First-run onboarding flag: strict boolean, only explicit true completes.
       store.settings.firstRunCompleted = patch.firstRunCompleted === true
+    }
+    if (patch.platformStyle !== undefined) {
+      // OS style: strict id, invalid values fall back to the host default.
+      store.settings.platformStyle = normalizePlatformStyle(
+        patch.platformStyle,
+        platformStyleFromHost(process.platform)
+      )
     }
     if (patch.shortcutPreset !== undefined) {
       store.settings.shortcutPreset = normalizeShortcutPreset(patch.shortcutPreset)

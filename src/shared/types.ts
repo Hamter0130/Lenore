@@ -3,6 +3,7 @@ import type {
   ShortcutOverrides,
   ShortcutPresetId
 } from './shortcutRegistry'
+import type { PlatformStyleId } from './platformStyle'
 
 /**
  * Tab lifetime inside the Space model (Arc parity):
@@ -986,6 +987,13 @@ export interface BrowserSettings {
   linkPeekModifier: LinkClickModifier
   /** Left-click modifier that opens a link in Split View. */
   linkSplitModifier: LinkClickModifier
+  /**
+   * Operating-system style chosen during setup (defaults from the host).
+   * Today it formats keyboard-shortcut hint labels (⌘/⌥/⇧ on macOS) and sets
+   * data-os-style on the shell root. Shortcut keys themselves stay canonical
+   * Ctrl-based bindings and window controls stay Lenore's custom buttons.
+   */
+  platformStyle?: PlatformStyleId
   /** What Lenore opens on launch: restore tabs, New Tab page, or specific pages */
   startupBehavior: 'continue' | 'newtab' | 'urls'
   /** Pages opened on launch when startupBehavior is 'urls' */

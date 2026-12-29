@@ -21,6 +21,8 @@ import { buildHorizontalStrip } from '../../../shared/tabGroups'
 import homeLogoUrl from '../assets/lenore-flame.png'
 import { SpaceEditPopover, anchorFromRect, type SpaceEditorAnchor } from './SpaceEditPopover'
 import { groupMenuAnchor } from './TabGroupMenu'
+import { formatShortcutForPlatform } from '../../../shared/platformStyle'
+import { usePlatformStyle } from '../platformStyleContext'
 
 interface TopBarTabsProps {
   snapshot: AppSnapshot
@@ -47,6 +49,7 @@ export const TopBarTabs: React.FC<TopBarTabsProps> = ({
   onCreateSpace,
   onSwitchToSidebar
 }) => {
+  const platformStyle = usePlatformStyle()
   const [dragTabId, setDragTabId] = useState<string | null>(null)
   const [groupDrop, setGroupDrop] = useState<string | null>(null)
   // Right-click profile editor (name + icon) anchored to the Space chip clicked.
@@ -519,7 +522,7 @@ export const TopBarTabs: React.FC<TopBarTabsProps> = ({
             type="button"
             onClick={onSwitchToSidebar}
             className="lnr-strip-btn h-[26px] w-[26px] rounded-lg flex items-center justify-center transition"
-            title="Switch to Vertical Sidebar (Ctrl+Shift+S)"
+            title={`Switch to Vertical Sidebar (${formatShortcutForPlatform('Ctrl+Shift+S', platformStyle)})`}
           >
             <PanelLeft className="w-3.5 h-3.5" />
           </button>

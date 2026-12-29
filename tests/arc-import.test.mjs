@@ -247,10 +247,84 @@ test('normalizeArcUrl only accepts http(s) and file URLs', () => {
   assert.equal(normalizeArcUrl(' https://Example.com/a '), 'https://example.com/a')
   assert.equal(normalizeArcUrl('http://x.test/'), 'http://x.test/')
   assert.equal(normalizeArcUrl('file:///C:/a.html'), 'file:///C:/a.html')
+  assert.equal(normalizeArcUrl('file:///C:/a b.html'), 'file:///C:/a%20b.html')
   assert.equal(normalizeArcUrl('javascript:alert(1)'), null)
   assert.equal(normalizeArcUrl('arc://space'), null)
   assert.equal(normalizeArcUrl('chrome-extension://abc/popup.html'), null)
   assert.equal(normalizeArcUrl(''), null)
   assert.equal(normalizeArcUrl('not a url'), null)
   assert.equal(normalizeArcUrl(42), null)
+  // Raw control characters and oversized URLs are rejected, not silently cleaned.
+  assert.equal(normalizeArcUrl('https://example.com/\u0000x'), null)
+  assert.equal(normalizeArcUrl('https://example.com/\nnewline'), null)
+  assert.equal(normalizeArcUrl('https://example.com/\tx'), null)
+  assert.equal(normalizeArcUrl('https://example.com/' + 'a'.repeat(4100)), null)
+})
+
+test('sanitizes imported titles and emoji, and skips tabs with unsafe URLs', () => {
+  const dirty = {
+    sidebar: {
+      containers: [
+        { global: {} },
+        {
+          spaces: [
+            's',
+            {
+              id: 's',
+              title: ' \u0000Work\u202e  Space  ',
+              containerIDs: ['pinned', 'rp'],
+              customInfo: { iconType: { emoji: '\u0000🔒' } }
+            }
+          ],
+          items: [
+            {
+              id: 'rp',
+              data: { itemContainer: { pinned: {} } },
+              childrenIds: ['f', 't-bad-url', 't-long', 'f-emoji']
+            },
+            folder('f', 'rp', 'A\u200bB\t\tC', ['t1']),
+            tab(
+              't1',
+              'f',
+              'https://one.example/',
+              'Title\u0007 with\nnewline ' + 'x'.repeat(400)
+            ),
+            tab('t-bad-url', 'rp', 'https://bad.example/\u0000', 'Bad URL'),
+            tab('t-long', 'rp', 'https://long.example/' + 'a'.repeat(4100), 'Long URL'),
+            {
+              id: 'f-emoji',
+              parentID: 'rp',
+              title: 'Emoji',
+              childrenIds: ['t-emoji'],
+              data: { list: {} },
+              customInfo: { iconType: { emoji: 'icon-name-too-long' } }
+            },
+            tab('t-emoji', 'f-emoji', 'https://emoji.example/', 'Emoji Tab')
+          ],
+          topAppsContainerIDs: []
+        }
+      ]
+    }
+  }
+  const plan = parseArcSidebar(dirty)
+  assert.equal(plan.spaces[0].title, 'Work Space')
+  assert.equal(plan.spaces[0].emoji, '🔒')
+
+  const folderNode = plan.spaces[0].pinned.find((x) => x.type === 'folder')
+  assert.equal(folderNode.title, 'A B C')
+  const tabNode = folderNode.items[0]
+  assert.equal(tabNode.title, ('Title with newline ' + 'x'.repeat(400)).slice(0, 200))
+  assert.equal(tabNode.title.length, 200)
+  const forbidden = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/
+  assert.doesNotMatch(tabNode.title, forbidden)
+  assert.doesNotMatch(plan.spaces[0].title, forbidden)
+
+  // Unsafe / oversized URLs are dropped entirely; only the nested tabs remain.
+  assert.equal(plan.spaces[0].pinned.some((x) => x.type === 'tab'), false)
+  assert.equal(plan.stats.pinnedTabs, 2)
+
+  const emojiFolder = plan.spaces[0].pinned.find((x) => x.type === 'folder' && x.title === 'Emoji')
+  assert.equal(emojiFolder.emoji, 'icon-nam')
+  assert.equal(plan.stats.folders, 2)
+  assert.equal(plan.stats.spaces, 1)
 })

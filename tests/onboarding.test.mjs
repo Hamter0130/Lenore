@@ -8,7 +8,9 @@ import { fileURLToPath } from 'node:url'
 import {
   ONBOARDING_BROWSERS,
   ONBOARDING_GLASS_STYLES,
+  ONBOARDING_IMPORT_KINDS,
   ONBOARDING_LOOK_PRESETS,
+  ONBOARDING_STEPS,
   browserInstallCandidates,
   decodeHtmlEntities,
   detectBrowsers,
@@ -19,6 +21,14 @@ import {
   resolveOnboardingPlan,
   shouldShowFirstRun
 } from '../src/shared/onboarding.ts'
+import {
+  DEFAULT_PLATFORM_STYLE,
+  PLATFORM_STYLES,
+  formatShortcutForPlatform,
+  normalizePlatformStyle,
+  platformStyleFromHost,
+  platformStyleLabel
+} from '../src/shared/platformStyle.ts'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (rel) => readFileSync(join(root, rel), 'utf8')
@@ -39,13 +49,26 @@ test('firstRunCompleted gating: only an explicit false shows the wizard', () => 
 
 test('store defaults and migration: fresh profiles start false, legacy stores become true', () => {
   const store = read('src/main/store.ts')
-  // Fresh store defaults.
-  assert.match(store, /savedWallpapers: \[\],[\s\S]{0,120}firstRunCompleted: false,[\s\S]{0,80}vaultNeverSaveOrigins: \[\]/)
+  // Fresh store defaults: host-derived OS style and onboarding armed.
+  assert.match(
+    store,
+    /savedWallpapers: \[\],[\s\S]{0,140}platformStyle: platformStyleFromHost\(process\.platform\),[\s\S]{0,80}firstRunCompleted: false,[\s\S]{0,80}vaultNeverSaveOrigins: \[\]/
+  )
   // Load normalization: only an explicit stored false keeps the wizard armed.
   assert.match(store, /firstRunCompleted: rawSettings\.firstRunCompleted !== false/)
-  // Engine sanitizes the flag to a strict boolean.
+  // OS style is validated on load and falls back to the host default.
+  assert.match(
+    store,
+    /platformStyle: normalizePlatformStyle\(\s*rawSettings\.platformStyle,\s*platformStyleFromHost\(process\.platform\)/
+  )
+  // Engine sanitizes the flag to a strict boolean and OS style to a known id.
   const engine = read('src/main/browserEngine.ts')
   assert.match(engine, /patch\.firstRunCompleted === true/)
+  assert.match(engine, /patch\.platformStyle !== undefined/)
+  assert.match(
+    engine,
+    /normalizePlatformStyle\(\s*patch\.platformStyle,\s*platformStyleFromHost\(process\.platform\)/
+  )
 })
 
 // ---------------------------------------------------------------------------
@@ -64,6 +87,9 @@ test('skip forces safe defaults even when a hostile payload supplies other choic
   assert.equal(plan.fingerprintMode, 'standard')
   assert.equal(plan.drmPlayback, false)
   assert.equal(plan.theme, null)
+  assert.equal(plan.platformStyle, DEFAULT_PLATFORM_STYLE)
+  // Skipping leaves the host-derived OS style already stored on the profile.
+  assert.equal('platformStyle' in plan.settingsPatch, false)
   assert.deepEqual(plan.settingsPatch, {
     firstRunCompleted: true,
     shieldsFingerprintMode: 'standard',
@@ -71,21 +97,24 @@ test('skip forces safe defaults even when a hostile payload supplies other choic
   })
 })
 
-test('finish applies validated privacy choices and theme preset', () => {
+test('finish applies validated privacy choices, OS style and theme preset', () => {
   const plan = resolveOnboardingPlan({
     skipped: false,
     fingerprintMode: 'extreme',
     drmPlayback: true,
     themePresetId: 'lenore-twilight',
-    glassStyle: 'frosted'
+    glassStyle: 'frosted',
+    platformStyle: 'macos'
   })
   assert.equal(plan.skipped, false)
   assert.equal(plan.fingerprintMode, 'extreme')
   assert.equal(plan.drmPlayback, true)
+  assert.equal(plan.platformStyle, 'macos')
   assert.deepEqual(plan.settingsPatch, {
     firstRunCompleted: true,
     shieldsFingerprintMode: 'extreme',
-    drmPlayback: true
+    drmPlayback: true,
+    platformStyle: 'macos'
   })
   assert.ok(plan.theme)
   assert.equal(plan.theme.id, 'lenore-twilight')
@@ -105,7 +134,81 @@ test('finish without explicit choices falls back to Standard, DRM off and no the
     assert.equal(plan.settingsPatch.firstRunCompleted, true)
     assert.equal(plan.settingsPatch.shieldsFingerprintMode, 'standard')
     assert.equal(plan.settingsPatch.drmPlayback, false)
+    assert.equal(plan.platformStyle, 'windows')
+    assert.equal(plan.settingsPatch.platformStyle, 'windows')
   }
+})
+
+test('OS style choice: valid ids persist, junk falls back to Windows, skip leaves it untouched', () => {
+  for (const id of ['windows', 'macos', 'linux']) {
+    const plan = resolveOnboardingPlan({ skipped: false, platformStyle: id })
+    assert.equal(plan.platformStyle, id)
+    assert.equal(plan.settingsPatch.platformStyle, id)
+  }
+  for (const junk of ['mac', 'darwin', 'MACOS', 'Linux', 42, null, undefined, {}]) {
+    const plan = resolveOnboardingPlan({ skipped: false, platformStyle: junk })
+    assert.equal(plan.platformStyle, 'windows')
+    assert.equal(plan.settingsPatch.platformStyle, 'windows')
+  }
+  const skipped = resolveOnboardingPlan({ skipped: true, platformStyle: 'macos' })
+  assert.equal(skipped.platformStyle, DEFAULT_PLATFORM_STYLE)
+  assert.equal('platformStyle' in skipped.settingsPatch, false)
+})
+
+test('platform style defaults, normalization and shortcut hint formatting', () => {
+  assert.equal(DEFAULT_PLATFORM_STYLE, 'windows')
+  assert.deepEqual(
+    PLATFORM_STYLES.map((s) => s.id),
+    ['windows', 'macos', 'linux']
+  )
+  for (const option of PLATFORM_STYLES) {
+    assert.ok(option.label)
+    assert.ok(option.description)
+  }
+  assert.equal(platformStyleFromHost('darwin'), 'macos')
+  assert.equal(platformStyleFromHost('linux'), 'linux')
+  assert.equal(platformStyleFromHost('win32'), 'windows')
+  assert.equal(platformStyleFromHost('freebsd'), 'windows')
+  assert.equal(platformStyleFromHost(undefined), 'windows')
+  assert.equal(normalizePlatformStyle('macos'), 'macos')
+  assert.equal(normalizePlatformStyle('nope'), 'windows')
+  assert.equal(normalizePlatformStyle('nope', 'linux'), 'linux')
+  assert.equal(normalizePlatformStyle(undefined, 'macos'), 'macos')
+  assert.equal(platformStyleLabel('macos'), 'macOS')
+  assert.equal(platformStyleLabel('junk'), 'Windows')
+
+  // macOS hints use Apple symbols in Apple modifier order.
+  assert.equal(formatShortcutForPlatform('Ctrl+T', 'macos'), '⌘T')
+  assert.equal(formatShortcutForPlatform('Ctrl+Shift+T', 'macos'), '⇧⌘T')
+  assert.equal(formatShortcutForPlatform('Alt+Ctrl+N', 'macos'), '⌥⌘N')
+  assert.equal(formatShortcutForPlatform('Ctrl+Left', 'macos'), '⌘←')
+  assert.equal(formatShortcutForPlatform('Ctrl+Shift+\\', 'macos'), '⇧⌘\\')
+  // Windows and Linux keep canonical Ctrl+... labels.
+  assert.equal(formatShortcutForPlatform('Ctrl+Shift+T', 'windows'), 'Ctrl+Shift+T')
+  assert.equal(formatShortcutForPlatform('Alt+Ctrl+N', 'linux'), 'Ctrl+Alt+N')
+  // Invalid combos are returned untouched so labels never vanish.
+  assert.equal(formatShortcutForPlatform('', 'macos'), '')
+  assert.equal(formatShortcutForPlatform('Ctrl+', 'macos'), 'Ctrl+')
+  assert.equal(formatShortcutForPlatform('Hyper+Q', 'macos'), 'Hyper+Q')
+})
+
+test('onboarding steps and import kinds exclude History / Passwords stubs', () => {
+  assert.deepEqual(
+    ONBOARDING_STEPS.map((s) => s.id),
+    ['import', 'os', 'privacy', 'look']
+  )
+  for (const step of ONBOARDING_STEPS) assert.ok(step.label)
+  assert.deepEqual(
+    ONBOARDING_IMPORT_KINDS.map((k) => k.id),
+    ['bookmarks', 'arc']
+  )
+  for (const kind of ONBOARDING_IMPORT_KINDS) {
+    assert.ok(kind.label)
+    assert.equal('prototype' in kind, false)
+  }
+  const onboarding = read('src/shared/onboarding.ts')
+  assert.doesNotMatch(onboarding, /prototype: true/)
+  assert.doesNotMatch(onboarding, /'history'|'passwords'/)
 })
 
 test('finish rejects non-preset, wallpaper and malformed theme/glass values', () => {
@@ -418,6 +521,11 @@ test('engine validates finish payloads and imports only user-picked HTML files',
   assert.match(engine, /async importBookmarksHtmlFromFile\(\)/)
   assert.match(engine, /parseBookmarksHtml\(readFileSync\(filePath, 'utf-8'\)\)/)
   assert.match(engine, /title: 'Import bookmarks'/)
+  // Arc import is a user-picked JSON file only (StorableSidebar.json).
+  assert.match(engine, /async importArcFromFile\(\): Promise<ArcImportResult>/)
+  assert.match(engine, /Arc sidebar export \(StorableSidebar\.json\)/)
+  assert.match(engine, /parseArcSidebar\(/)
+  assert.match(engine, /applyArcImport\(/)
   // The wizard never touches browser profile directories or databases.
   assert.doesNotMatch(engine, /User Data|Login Data|logins\.json|places\.sqlite/i)
 })
@@ -446,5 +554,66 @@ test('shell shows the wizard from firstRunCompleted, blocks page views, and reop
   // DRM defaults off in the wizard's initial state.
   assert.match(wizard, /useState\(settings\.drmPlayback === true\)/)
   assert.match(wizard, /data-onboarding-extreme-warning/)
-  assert.match(wizard, /Prototype importer stub/)
+  // No History / Passwords prototype stubs remain.
+  assert.doesNotMatch(wizard, /Prototype importer stub|Prototype|ONBOARDING_IMPORT_KINDS/)
+  assert.doesNotMatch(wizard, /HistoryIcon|KeyRound|LucideHistory/)
+  assert.doesNotMatch(wizard, /\bHistory\b/)
+  assert.doesNotMatch(wizard, /\bPasswords\b/)
+  // Real file-picked importers: bookmarks HTML + Arc sidebar JSON.
+  assert.match(wizard, /importArcFromFile/)
+  assert.match(wizard, /data-onboarding-import-arc/)
+  assert.match(wizard, /data-onboarding-import-bookmarks/)
+  assert.match(wizard, /StorableSidebar\.json/)
+  // Opening hero reuses the homepage morph logo and respects reduced motion.
+  assert.match(wizard, /LenoreMorphLogo/)
+  assert.match(wizard, /controlledGoal=\{heroStage === 'flame' \? 0 : 1\}/)
+  assert.match(wizard, /prefers-reduced-motion: reduce/)
+  assert.match(wizard, /Surf in Style\./)
+  assert.match(wizard, /data-hero-stage=/)
+  // OS choice step with honest copy about what it controls.
+  assert.match(wizard, /data-onboarding-os=/)
+  assert.match(wizard, /PLATFORM_STYLES\.map/)
+  assert.match(wizard, /data-onboarding-os-note/)
+  assert.match(wizard, /shortcut hints/i)
+  assert.match(wizard, /custom buttons on the right/i)
+  assert.match(wizard, /platformStyle/)
+})
+
+test('first-run takeover hides shell chrome and OS style wires shortcut hints', () => {
+  const app = read('src/renderer/src/App.tsx')
+  assert.match(app, /data-first-run=\{showFirstRun \? 'true' : undefined\}/)
+  assert.match(app, /data-os-style=\{platformStyle\}/)
+  assert.match(app, /PlatformStyleContext\.Provider value=\{platformStyle\}/)
+  assert.match(app, /formatShortcutForPlatform\('Ctrl\+T', platformStyle\)/)
+  assert.match(app, /formatShortcutForPlatform\('Ctrl\+S', platformStyle\)/)
+
+  const css = read('src/renderer/src/index.css')
+  assert.match(
+    css,
+    /\[data-lenore-shell\]\[data-first-run='true'\] > \*:not\(\.fr-overlay\)\s*\{\s*display: none !important;/
+  )
+  assert.match(css, /\.fr-overlay\s*\{[\s\S]{0,900}isolation: isolate/)
+  assert.match(css, /\.fr-shell\s*\{[\s\S]{0,900}backdrop-filter: blur\(22px\)/)
+  assert.match(css, /\.fr-grain\s*\{/)
+  assert.match(css, /\.fr-hero-mark \.home-morph-logo\s*\{/)
+  assert.match(
+    css,
+    /@media \(prefers-reduced-transparency: reduce\)\s*\{\s*\.fr-grain\s*\{\s*display: none;/
+  )
+
+  const settings = read('src/renderer/src/components/SettingsModal.tsx')
+  assert.match(settings, /formatShortcutForPlatform\(combo, platformStyle\)/)
+  assert.match(settings, /usePlatformStyle\(\)/)
+  const sidebar = read('src/renderer/src/components/Sidebar.tsx')
+  assert.match(sidebar, /formatShortcutForPlatform\('Ctrl\+T', platformStyle\)/)
+  assert.match(sidebar, /formatShortcutForPlatform\('Ctrl\+Shift\+S', platformStyle\)/)
+  const futuristic = read('src/renderer/src/components/FuturisticSidebar.tsx')
+  assert.match(futuristic, /formatShortcutForPlatform\('Ctrl\+T', platformStyle\)/)
+  assert.match(futuristic, /formatShortcutForPlatform\('Ctrl\+S', platformStyle\)/)
+  const popover = read('src/renderer/src/components/FtSpacePopover.tsx')
+  assert.match(popover, /formatShortcutForPlatform\('Ctrl\+T', platformStyle\)/)
+  const topTabs = read('src/renderer/src/components/TopBarTabs.tsx')
+  assert.match(topTabs, /formatShortcutForPlatform\('Ctrl\+Shift\+S', platformStyle\)/)
+  const notch = read('src/renderer/src/components/NotchTabStrip.tsx')
+  assert.match(notch, /formatShortcutForPlatform\('Ctrl\+Shift\+S', platformStyle\)/)
 })

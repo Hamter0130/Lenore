@@ -162,6 +162,11 @@ import { PrivacyPanel } from './components/PrivacyPanel'
 import { DrmOptInCard } from './components/DrmOptInCard'
 import { SettingsModal } from './components/SettingsModal'
 import { FirstRunWizard } from './components/FirstRunWizard'
+import {
+  formatShortcutForPlatform,
+  normalizePlatformStyle
+} from '../../shared/platformStyle'
+import { PlatformStyleContext } from './platformStyleContext'
 import { shouldShowFirstRun } from '../../shared/onboarding'
 import { ShieldsPopup } from './components/ShieldsPopup'
 import { Sidebar } from './components/Sidebar'
@@ -430,6 +435,8 @@ const MainBrowserShell: React.FC = () => {
   // Fresh profiles (firstRunCompleted === false) open the setup wizard once.
   // Replay from Settings resets the flag to false; finishing/skipping stores true.
   const showFirstRun = shouldShowFirstRun(snapshot?.settings)
+  // OS style chosen in setup / Settings; drives shortcut hint labels only.
+  const platformStyle = normalizePlatformStyle(snapshot?.settings.platformStyle)
 
   const anyModalOpen =
     showFirstRun ||
@@ -966,26 +973,29 @@ const MainBrowserShell: React.FC = () => {
   }
 
   return (
-    <div
-      data-lenore-shell
-      data-mode={isLightBg ? 'light' : 'dark'}
-      data-appearance={isLightBg ? 'light' : 'dark'}
-      data-oled={isOled ? 'true' : undefined}
-      data-sidebar-mode={floatingSidebar ? 'floating' : 'docked'}
-      data-edge-to-edge={edgeEnabled ? edgeToEdgeMode : undefined}
-      data-grain-intensity={grainIntensitySetting}
-      data-transparency={transparencySetting}
-      className={`relative w-full h-full flex overflow-hidden ${
-        edgeEnabled ? 'p-0 gap-0' : 'p-1.5 gap-1.5'
-      }`}
-      style={
-        {
-          background: themeBackground,
-          '--lenore-grain-opacity': String(grainOpacity),
-          '--lenore-transparency': String(transparencySetting / 100)
-        } as React.CSSProperties
-      }
-    >
+    <PlatformStyleContext.Provider value={platformStyle}>
+      <div
+        data-lenore-shell
+        data-first-run={showFirstRun ? 'true' : undefined}
+        data-os-style={platformStyle}
+        data-mode={isLightBg ? 'light' : 'dark'}
+        data-appearance={isLightBg ? 'light' : 'dark'}
+        data-oled={isOled ? 'true' : undefined}
+        data-sidebar-mode={floatingSidebar ? 'floating' : 'docked'}
+        data-edge-to-edge={edgeEnabled ? edgeToEdgeMode : undefined}
+        data-grain-intensity={grainIntensitySetting}
+        data-transparency={transparencySetting}
+        className={`relative w-full h-full flex overflow-hidden ${
+          edgeEnabled ? 'p-0 gap-0' : 'p-1.5 gap-1.5'
+        }`}
+        style={
+          {
+            background: themeBackground,
+            '--lenore-grain-opacity': String(grainOpacity),
+            '--lenore-transparency': String(transparencySetting / 100)
+          } as React.CSSProperties
+        }
+      >
       {/* Left Three-Tier Sidebar (slides out from the left edge) */}
       {!isTopBar && !floatingSidebar && (
         <div
@@ -1207,7 +1217,7 @@ const MainBrowserShell: React.FC = () => {
                   })
                 }
                 className="lnr-chrome-btn p-1.5 rounded-lg transition"
-                title="Toggle Sidebar (Ctrl+S)"
+                title={`Toggle Sidebar (${formatShortcutForPlatform('Ctrl+S', platformStyle)})`}
               >
                 <PanelLeft className="w-4 h-4" />
               </button>
@@ -1286,7 +1296,7 @@ const MainBrowserShell: React.FC = () => {
                   }}
                   onBlur={() => setUrlFocused(false)}
                   onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="Enter URL or press Ctrl+T for Command Bar..."
+                  placeholder={`Enter URL or press ${formatShortcutForPlatform('Ctrl+T', platformStyle)} for Command Bar...`}
                   className="flex-1 min-w-0 bg-transparent border-0 outline-none py-1 pr-3 pl-1 text-xs"
                 />
               </div>
@@ -1365,8 +1375,8 @@ const MainBrowserShell: React.FC = () => {
               }`}
               title={
                 inSplit
-                  ? 'Close split view (Ctrl+Shift+\\)'
-                  : 'Split view — two tabs side by side (Ctrl+Shift+\\)'
+                  ? `Close split view (${formatShortcutForPlatform('Ctrl+Shift+\\', platformStyle)})`
+                  : `Split view — two tabs side by side (${formatShortcutForPlatform('Ctrl+Shift+\\', platformStyle)})`
               }
             >
               <Columns2 className="w-3.5 h-3.5" />
@@ -1377,7 +1387,7 @@ const MainBrowserShell: React.FC = () => {
                 void window.lenore.openLenoreMini(activeTab?.url || undefined, activeSpace.id)
               }
               className="lnr-chrome-btn p-1.5 rounded-lg shrink-0 transition"
-              title="Lenore Mini Window (Alt+Ctrl+N)"
+              title={`Lenore Mini Window (${formatShortcutForPlatform('Alt+Ctrl+N', platformStyle)})`}
             >
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
@@ -1839,7 +1849,8 @@ const MainBrowserShell: React.FC = () => {
           </svg>
         </span>
       </div>
-    </div>
+      </div>
+    </PlatformStyleContext.Provider>
   )
 }
 

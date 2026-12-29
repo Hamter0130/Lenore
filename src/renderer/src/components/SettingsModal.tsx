@@ -116,6 +116,8 @@ import {
   type ShortcutPresetId
 } from '../../../shared/shortcutRegistry'
 import { ExtensionsPanel } from './ExtensionsPanel'
+import { formatShortcutForPlatform } from '../../../shared/platformStyle'
+import { usePlatformStyle } from '../platformStyleContext'
 import watermarkUrl from '../assets/lenore-watermark.png'
 
 /** Strict value for the journal sticker picker (unknown -> 'auto'). */
@@ -2990,6 +2992,7 @@ const AboutSection: React.FC<{
 // ---------------------------------------------------------------------------
 
 const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ settings }) => {
+  const platformStyle = usePlatformStyle()
   const preset = normalizeShortcutPreset(settings.shortcutPreset)
   const overrides = useMemo(
     () => normalizeShortcutOverrides(settings.shortcutOverrides),
@@ -3255,7 +3258,7 @@ const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ set
                   altGrWarnings.length === 1 ? '' : 's'
                 } (${altGrWarnings
                   .slice(0, 3)
-                  .map((warning) => warning.combo)
+                  .map((warning) => formatShortcutForPlatform(warning.combo, platformStyle))
                   .join(', ')}${altGrWarnings.length > 3 ? ', …' : ''}). Remap or clear them below if that happens on your layout.`
               : 'None of your active shortcuts currently use Ctrl+Alt+<letter>.'}
           </div>
@@ -3268,7 +3271,10 @@ const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ set
             <TriangleAlert className="st-shortcut-alert-icon" aria-hidden="true" />
             <div>
               <div className="st-shortcut-alert-title">
-                <kbd className="st-kbd">{pendingConflict.combo}</kbd> is already used by{' '}
+                <kbd className="st-kbd">
+                  {formatShortcutForPlatform(pendingConflict.combo, platformStyle)}
+                </kbd>{' '}
+                is already used by{' '}
                 {pendingConflict.conflict.label}
               </div>
               <div className="st-shortcut-alert-text">
@@ -3306,7 +3312,9 @@ const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ set
               <div className="st-shortcut-alert-text">
                 {conflicts.map((conflict) => (
                   <div key={conflict.combo}>
-                    <kbd className="st-kbd">{conflict.combo}</kbd>{' '}
+                    <kbd className="st-kbd">
+                      {formatShortcutForPlatform(conflict.combo, platformStyle)}
+                    </kbd>{' '}
                     {conflict.actionIds.map((id) => SHORTCUT_LABELS.get(id) || id).join(' · ')}
                   </div>
                 ))}
@@ -3391,7 +3399,7 @@ const KeyboardShortcutsSection: React.FC<{ settings: BrowserSettings }> = ({ set
                       ) : combos.length > 0 ? (
                         combos.map((combo) => (
                           <kbd key={combo} className="st-kbd">
-                            {combo}
+                            {formatShortcutForPlatform(combo, platformStyle)}
                           </kbd>
                         ))
                       ) : (
