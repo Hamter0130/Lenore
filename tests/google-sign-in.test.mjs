@@ -243,6 +243,72 @@ test('MAIN-world compat exposes Google Chrome in navigator.userAgentData and hig
   )
 })
 
+test('MAIN-world compat fills the real-Chrome window.chrome surface like native bindings', () => {
+  const { win, nav } = setupFakePage()
+  const install = new Function(
+    'window',
+    'navigator',
+    '"use strict"; return (' + COMPAT_SOURCE + ')'
+  )(win, nav)
+  install({ major: '156', fullVersion: VERSION })
+
+  const chrome = win.chrome
+  assert.equal(typeof chrome, 'object')
+  assert.deepEqual(Object.keys(chrome), ['loadTimes', 'csi', 'app'])
+  for (const key of ['loadTimes', 'csi']) {
+    assert.equal(typeof chrome[key], 'function')
+    assert.equal(chrome[key].name, '')
+    assert.equal(Function.prototype.toString.call(chrome[key]), 'function () { [native code] }')
+  }
+  const times = chrome.loadTimes()
+  assert.equal(typeof times.requestTime, 'number')
+  assert.equal(typeof times.finishDocumentLoadTime, 'number')
+  assert.equal(typeof times.navigationType, 'string')
+  assert.equal(times.wasFetchedViaSpdy, false)
+  assert.equal(times.connectionInfo, 'unknown')
+  const csi = chrome.csi()
+  assert.equal(typeof csi.startE, 'number')
+  assert.equal(typeof csi.pageT, 'number')
+  assert.equal(csi.tran, 15)
+
+  assert.equal(chrome.app.isInstalled, false)
+  assert.equal(chrome.app.getDetails(), null)
+  assert.equal(chrome.app.getIsInstalled(), false)
+  assert.equal(chrome.app.installState(), undefined)
+  assert.equal(chrome.app.runningState(), 'cannot_run')
+  assert.deepEqual(chrome.app.InstallState, {
+    DISABLED: 'disabled',
+    INSTALLED: 'installed',
+    NOT_INSTALLED: 'not_installed'
+  })
+  assert.deepEqual(chrome.app.RunningState, {
+    CANNOT_RUN: 'cannot_run',
+    READY_TO_RUN: 'ready_to_run',
+    RUNNING: 'running'
+  })
+  for (const key of ['getDetails', 'getIsInstalled', 'installState', 'runningState']) {
+    assert.equal(chrome.app[key].name, key)
+    assert.equal(Function.prototype.toString.call(chrome.app[key]), 'function () { [native code] }')
+  }
+})
+
+test('MAIN-world compat keeps an existing non-empty window.chrome member untouched', () => {
+  const { win, nav } = setupFakePage()
+  const sentinelApp = { isInstalled: true }
+  win.chrome = { app: sentinelApp }
+  const install = new Function(
+    'window',
+    'navigator',
+    '"use strict"; return (' + COMPAT_SOURCE + ')'
+  )(win, nav)
+  install({ major: '156', fullVersion: VERSION })
+
+  assert.equal(win.chrome.app, sentinelApp)
+  assert.equal(typeof win.chrome.loadTimes, 'function')
+  assert.equal(typeof win.chrome.csi, 'function')
+  assert.ok(Object.keys(win.chrome).includes('app'))
+})
+
 test('wiring: sign-in carve-out is host-scoped in both header paths, preload and Shields', () => {
   const adblocker = read('../src/main/adblocker.ts')
   assert.ok(adblocker.includes("from './googleSignIn'"))

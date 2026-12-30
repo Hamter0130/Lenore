@@ -14,6 +14,179 @@ export function installGoogleSignInCompat(config: { major?: string; fullVersion?
   const w = window as unknown as Record<string, unknown>
   if (w.__lenoreGoogleSignInCompat) return
   w.__lenoreGoogleSignInCompat = true
+
+  // Real Chrome exposes three members on `window.chrome` (`loadTimes`, `csi`
+  // and `app`); Electron leaves `window.chrome` an empty object, and Google's
+  // sign-in check reads that surface as an embedded-browser signal. Fill in
+  // only the missing members so a real Chrome surface is never replaced.
+  try {
+    const existing = (w as { chrome?: unknown }).chrome
+    const chromeObj: Record<string, unknown> =
+      existing && typeof existing === 'object' ? (existing as Record<string, unknown>) : {}
+    if (chromeObj !== existing) {
+      Object.defineProperty(window, 'chrome', {
+        value: chromeObj,
+        writable: true,
+        enumerable: true,
+        configurable: true
+      })
+    }
+    const nativeLike = (
+      name: string,
+      impl: (...args: unknown[]) => unknown
+    ): ((...args: unknown[]) => unknown) => {
+      const target = function (): undefined {
+        return undefined
+      }
+      try {
+        Object.defineProperty(target, 'name', { value: name, configurable: true })
+      } catch {
+        // ignore
+      }
+      // A Proxy around a function reports "[native code]" through
+      // Function.prototype.toString, like Chrome's own bindings.
+      return new Proxy(target, {
+        apply(_target, thisArg, args) {
+          return impl.apply(thisArg, args)
+        }
+      }) as unknown as (...args: unknown[]) => unknown
+    }
+    const defineMember = (key: string, value: unknown): void => {
+      if (key in chromeObj) return
+      try {
+        Object.defineProperty(chromeObj, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true
+        })
+      } catch {
+        // ignore
+      }
+    }
+    const perf =
+      typeof performance !== 'undefined' && performance && typeof performance.now === 'function'
+        ? performance
+        : null
+    const navEntry = (() => {
+      try {
+        const entries =
+          perf && typeof perf.getEntriesByType === 'function'
+            ? perf.getEntriesByType('navigation')
+            : []
+        const first =
+          entries && entries.length > 0 ? (entries[0] as unknown as Record<string, unknown>) : null
+        return first
+      } catch {
+        return null
+      }
+    })()
+    const legacyTiming = (() => {
+      try {
+        const t = perf ? (perf as unknown as { timing?: Record<string, number> }).timing : null
+        return t && typeof t === 'object' ? t : null
+      } catch {
+        return null
+      }
+    })()
+    const originMs = (() => {
+      try {
+        const value = perf && typeof perf.timeOrigin === 'number' ? perf.timeOrigin : 0
+        if (value > 0) return value
+        if (legacyTiming && typeof legacyTiming.navigationStart === 'number') {
+          return legacyTiming.navigationStart
+        }
+      } catch {
+        // ignore
+      }
+      return 0
+    })()
+    const navValue = (key: string): number => {
+      const value = navEntry ? navEntry[key] : undefined
+      return typeof value === 'number' && isFinite(value) && value > 0 ? value : 0
+    }
+    const legacyValue = (key: string): number => {
+      const value = legacyTiming ? legacyTiming[key] : undefined
+      return typeof value === 'number' && isFinite(value) && value > 0 ? value : 0
+    }
+    const secondsFromOrigin = (offsetMs: number): number =>
+      offsetMs > 0 && originMs > 0 ? (originMs + offsetMs) / 1000 : 0
+    const firstPaintMs = (() => {
+      try {
+        const entries =
+          perf && typeof perf.getEntriesByType === 'function' ? perf.getEntriesByType('paint') : []
+        for (const entry of entries as unknown as Array<Record<string, unknown>>) {
+          if (entry && entry.name === 'first-paint' && typeof entry.startTime === 'number') {
+            return entry.startTime
+          }
+        }
+      } catch {
+        // ignore
+      }
+      return 0
+    })()
+    const domContentLoadedMs = (() => {
+      const fromEntry = navValue('domContentLoadedEventEnd')
+      return fromEntry > 0 ? fromEntry : legacyValue('domContentLoadedEventEnd')
+    })()
+    const loadEndMs = (() => {
+      const fromEntry = navValue('loadEventEnd')
+      return fromEntry > 0 ? fromEntry : legacyValue('loadEventEnd')
+    })()
+    defineMember(
+      'loadTimes',
+      nativeLike('', () => ({
+        requestTime: originMs > 0 ? originMs / 1000 : 0,
+        startLoadTime: secondsFromOrigin(navValue('fetchStart')),
+        commitLoadTime: secondsFromOrigin(navValue('responseStart')),
+        finishDocumentLoadTime: secondsFromOrigin(domContentLoadedMs),
+        finishLoadTime: secondsFromOrigin(loadEndMs),
+        firstPaintTime: secondsFromOrigin(firstPaintMs),
+        firstPaintAfterLoadTime: 0,
+        navigationType: (() => {
+          const type = navEntry && typeof navEntry.type === 'string' ? navEntry.type : ''
+          if (type === 'reload') return 'Reload'
+          if (type === 'back_forward') return 'BackForward'
+          return 'Other'
+        })(),
+        wasFetchedViaSpdy: false,
+        wasNpnNegotiated: false,
+        npnNegotiatedProtocol: '',
+        wasAlternateProtocolAvailable: false,
+        connectionInfo: 'unknown'
+      }))
+    )
+    defineMember(
+      'csi',
+      nativeLike('', () => ({
+        startE: originMs > 0 ? Math.round(originMs) : 0,
+        onloadT:
+          domContentLoadedMs > 0 && originMs > 0 ? Math.round(originMs + domContentLoadedMs) : 0,
+        pageT: perf ? perf.now() : 0,
+        tran: 15
+      }))
+    )
+    defineMember('app', {
+      isInstalled: false,
+      getDetails: nativeLike('getDetails', () => null),
+      getIsInstalled: nativeLike('getIsInstalled', () => false),
+      installState: nativeLike('installState', () => undefined),
+      runningState: nativeLike('runningState', () => 'cannot_run'),
+      InstallState: {
+        DISABLED: 'disabled',
+        INSTALLED: 'installed',
+        NOT_INSTALLED: 'not_installed'
+      },
+      RunningState: {
+        CANNOT_RUN: 'cannot_run',
+        READY_TO_RUN: 'ready_to_run',
+        RUNNING: 'running'
+      }
+    })
+  } catch {
+    // ignore
+  }
+
   const major = String(config && config.major ? config.major : '').trim()
   if (!major) return
   const fullVersion =
