@@ -360,6 +360,9 @@ test('electron-builder.yml has GitHub publish target and keeps nsis + portable t
   // Unsigned builds skip publisher-name signature verification; latest.yml
   // SHA-512 verification remains electron-updater's integrity check.
   assert.match(yml, /verifyUpdateCodeSignature:\s*false/)
+  // One-click NSIS so in-app updates (/S + --force-run) install silently and
+  // relaunch without any setup wizard UI.
+  assert.match(yml, /oneClick:\s*true/)
   assert.match(yml, /latest\.yml/)
   assert.match(yml, /blockmap/)
   // Existing signing/fuse hooks remain wired.
@@ -390,7 +393,9 @@ test('updater service uses electron-updater explicit check/download/install flow
   assert.match(updater, /\.autoInstallOnAppQuit = false/)
   assert.match(updater, /await updater\.checkForUpdates\(\)/)
   assert.match(updater, /await updater\.downloadUpdate\(\)/)
-  assert.match(updater, /updater\.quitAndInstall\(\)/)
+  // Silent install (isSilent = true) + automatic relaunch (isForceRunAfter = true).
+  assert.match(updater, /updater\.quitAndInstall\(true, true\)/)
+  assert.doesNotMatch(updater, /quitAndInstall\(\s*\)/)
   // Event-driven status updates for every phase, including real errors.
   for (const eventName of [
     'checking-for-update',

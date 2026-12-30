@@ -56,8 +56,10 @@ win:
 nsis:
   # Keep the installer filename in sync with latest.yml and GitHub release assets.
   artifactName: Lenore-Setup-${version}.${ext}
-  oneClick: false
-  allowToChangeInstallationDirectory: true
+  # One-click installer: no setup wizard pages. In-app updates call
+  # quitAndInstall(true, true), which runs NSIS silently (/S) and relaunches
+  # the updated app (--force-run) without showing a progress window.
+  oneClick: true
   installerIcon: resources/icon.ico
   uninstallerIcon: resources/icon.ico
 portable:

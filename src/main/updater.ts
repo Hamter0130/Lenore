@@ -358,7 +358,9 @@ export function createUpdateService(options: UpdateServiceOptions): UpdateServic
     // Fail closed until the download finished and electron-updater staged it.
     if (status.state !== 'ready') return status
     try {
-      updater.quitAndInstall()
+      // isSilent = true passes NSIS /S (no setup UI), isForceRunAfter = true
+      // passes --force-run so the updated Lenore relaunches automatically.
+      updater.quitAndInstall(true, true)
     } catch (error) {
       return setStatus(errorUpdateStatus(options.currentVersion, error, Date.now()))
     }
