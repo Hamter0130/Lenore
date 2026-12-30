@@ -57,6 +57,7 @@ export function normalizeMaxAwakeTabs(value: unknown): number {
 export interface SleepGuardTab {
   id: string
   tier?: TabTier
+  spaceId?: string
   isAudioPlaying?: boolean
   easelId?: string | null
   url?: string
@@ -66,12 +67,18 @@ export interface SleepGuardTab {
 export interface TabSleepGuard {
   activeTabId: string | null
   splitTabs?: readonly string[] | null
+  /**
+   * Spaces with at least one progressing download. Tabs in those Spaces stay
+   * awake so sleeping never interrupts an active transfer.
+   */
+  activeDownloadSpaceIds?: ReadonlySet<string>
 }
 
 /**
  * Tabs that must never be slept automatically: the active tab, both Split View
- * panes, pinned tabs, tabs playing audio, and shell-rendered tabs (homepage /
- * easels, which have no page view to discard).
+ * panes, pinned tabs, tabs playing audio, tabs in a Space with an active
+ * download, and shell-rendered tabs (homepage / easels, which have no page view
+ * to discard).
  */
 export function isSleepProtected(tab: SleepGuardTab, guard: TabSleepGuard): boolean {
   if (tab.id === guard.activeTabId) return true
@@ -79,6 +86,7 @@ export function isSleepProtected(tab: SleepGuardTab, guard: TabSleepGuard): bool
   if (tab.tier === 'pinned') return true
   if (tab.isAudioPlaying === true) return true
   if (tab.easelId || isHomeUrl(tab.url)) return true
+  if (tab.spaceId && guard.activeDownloadSpaceIds?.has(tab.spaceId)) return true
   return false
 }
 

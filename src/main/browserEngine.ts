@@ -100,7 +100,8 @@ import {
   canSleepTab,
   isSleepProtected,
   normalizeMaxAwakeTabs,
-  normalizeTabSleepSeconds
+  normalizeTabSleepSeconds,
+  type TabSleepGuard
 } from '../shared/tabSleep'
 import {
   DEFAULT_TAB_GROUP_EMOJI,
@@ -579,6 +580,10 @@ export class BrowserEngine {
   private views = new Map<string, LiveViewEntry>()
   /** In-flight beforeunload checks for closeTab, one per tab being closed. */
   private unloadChecks = new Map<string, Promise<boolean>>()
+  /** In-flight silent unsaved-form probes used by automatic sleep paths. */
+  private silentUnloadChecks = new Map<string, Promise<boolean>>()
+  /** Guards the 15-second maintenance pass against overlapping slow probes. */
+  private maintenanceInFlight = false
   private peekView: WebContentsView | null = null
   private peekState: PeekState = {
     isOpen: false,
@@ -4481,7 +4486,7 @@ export class BrowserEngine {
         store.activeTabId = tabId
         tab.lastActiveAt = Date.now()
         await this.wakeTab(tabId)
-        this.enforceMaxAwakeTabs(tabId)
+        await this.enforceMaxAwakeTabs(tabId)
         this.syncVisibleViews()
         this.focusActiveSplitView(tabId)
         storeManager.scheduleSave()
@@ -4498,7 +4503,7 @@ export class BrowserEngine {
       this.leaveHtmlFullscreenIfOther(store.activeTabId)
       await this.wakeTab(store.activeTabId || '')
       await this.wakeTab(tabId)
-      this.enforceMaxAwakeTabs(store.activeTabId || tabId)
+      await this.enforceMaxAwakeTabs(store.activeTabId || tabId)
       this.syncVisibleViews()
       this.focusActiveSplitView(store.activeTabId)
       storeManager.scheduleSave()
@@ -4514,7 +4519,7 @@ export class BrowserEngine {
     this.leaveHtmlFullscreenIfOther(focused.id)
     await this.wakeTab(focused.id)
     await this.wakeTab(tabId)
-    this.enforceMaxAwakeTabs(focused.id)
+    await this.enforceMaxAwakeTabs(focused.id)
     this.syncVisibleViews()
     this.focusActiveSplitView(focused.id)
     storeManager.scheduleSave()
@@ -4582,7 +4587,7 @@ export class BrowserEngine {
     this.leaveHtmlFullscreenIfOther(tabId)
     await this.wakeTab(pair[0])
     await this.wakeTab(pair[1])
-    this.enforceMaxAwakeTabs(tabId)
+    await this.enforceMaxAwakeTabs(tabId)
     this.syncVisibleViews()
     this.focusActiveSplitView(tabId)
     storeManager.scheduleSave()
@@ -4969,7 +4974,13 @@ export class BrowserEngine {
           if (tabId === this.htmlFullscreenTabId) {
             entry.view.setBounds(fullBounds)
             entry.view.setVisible(true)
+            if (!this.mainWin.contentView.children.includes(entry.view)) {
+              this.mainWin.contentView.addChildView(entry.view)
+            }
           } else {
+            if (this.mainWin.contentView.children.includes(entry.view)) {
+              this.mainWin.contentView.removeChildView(entry.view)
+            }
             entry.view.setVisible(false)
           }
         }
@@ -5001,17 +5012,30 @@ export class BrowserEngine {
       }
     }
 
-    for (const [tabId, entry] of this.views.entries()) {
-      const pane = panes.find((p) => p.tabId === tabId)
-      if (pane) {
-        if (!this.mainWin.contentView.children.includes(entry.view)) {
-          this.mainWin.contentView.addChildView(entry.view)
-        }
-        entry.view.setBounds(pane.bounds)
-        entry.view.setVisible(true)
-      } else {
-        entry.view.setVisible(false)
+    // Attach/raise the visible pane views first with their final bounds already
+    // applied, so dismissing Settings / Theme Studio (or switching tabs) paints
+    // the page in one step instead of flashing during the update.
+    const visiblePaneIds = new Set<string>()
+    for (const pane of panes) {
+      const entry = this.views.get(pane.tabId)
+      if (!entry) continue
+      visiblePaneIds.add(pane.tabId)
+      entry.view.setBounds(pane.bounds)
+      entry.view.setVisible(true)
+      if (!this.mainWin.contentView.children.includes(entry.view)) {
+        this.mainWin.contentView.addChildView(entry.view)
       }
+    }
+    // Detach hidden page views from the compositor, symmetric with the
+    // add-if-missing above. The view objects stay alive (background-throttled)
+    // until the sleep timer/cap hibernates them, but hidden tabs and other
+    // Spaces stop costing compositor/GPU work while covered or inactive.
+    for (const [tabId, entry] of this.views.entries()) {
+      if (visiblePaneIds.has(tabId)) continue
+      if (this.mainWin.contentView.children.includes(entry.view)) {
+        this.mainWin.contentView.removeChildView(entry.view)
+      }
+      entry.view.setVisible(false)
     }
 
     if (this.peekView) {
@@ -5518,7 +5542,7 @@ export class BrowserEngine {
               nodeIntegration: false,
               sandbox: true,
               spellcheck: false,
-              backgroundThrottling: false
+              backgroundThrottling: true
             }
           }
         }
@@ -6135,16 +6159,104 @@ export class BrowserEngine {
     }, 300)
   }
 
-  private enforceMaxAwakeTabs(protectedTabId: string, extraProtected: string[] = []): void {
+  /**
+   * Shared sleep guard for auto-sleep, cap eviction, manual hibernate and
+   * Space-switch hibernation. Progressing downloads protect their whole Space
+   * so a background tab sleep can never interrupt a transfer.
+   */
+  private buildSleepGuard(
+    activeTabId: string | null,
+    splitTabs: readonly string[] | null = null
+  ): TabSleepGuard {
+    const activeDownloadSpaceIds = new Set<string>()
+    for (const download of storeManager.get().downloads) {
+      if (download.state === 'progressing' && download.spaceId) {
+        activeDownloadSpaceIds.add(download.spaceId)
+      }
+    }
+    return { activeTabId, splitTabs, activeDownloadSpaceIds }
+  }
+
+  /** True when a progressing download belongs to the tab's Space. */
+  private hasActiveDownloadForTab(tab: { spaceId?: string; tier?: string }): boolean {
+    const store = storeManager.get()
+    const spaces = new Set<string>()
+    if (tab.spaceId) spaces.add(tab.spaceId)
+    if (tab.tier === 'favorite' && store.activeSpaceId) spaces.add(store.activeSpaceId)
+    return store.downloads.some(
+      (download) =>
+        download.state === 'progressing' &&
+        Boolean(download.spaceId) &&
+        spaces.has(download.spaceId)
+    )
+  }
+
+  /**
+   * Non-prompting unsaved-form probe shared by every automatic discard path.
+   * Returns false when the tab is blocked by an active download or its page
+   * would prevent unload; true when it is safe to call hibernateTab().
+   */
+  private async probeHibernateGuard(tabId: string): Promise<boolean> {
+    const entry = this.views.get(tabId)
+    if (!entry) return false
+    const tab = storeManager.get().tabs.find((t) => t.id === tabId)
+    if (!tab || this.hasActiveDownloadForTab(tab)) return false
+    const wc = entry.view.webContents
+    if (!wc || wc.isDestroyed()) return true
+    let check = this.silentUnloadChecks.get(tabId)
+    if (!check) {
+      check = this.confirmPageUnload(wc, 'probe').finally(() =>
+        this.silentUnloadChecks.delete(tabId)
+      )
+      this.silentUnloadChecks.set(tabId, check)
+    }
+    return check
+  }
+
+  /**
+   * Discards a tab's page view only when the download and unsaved-form guards
+   * allow it. Returns true when the view was actually hibernated.
+   */
+  private async tryHibernateTab(tabId: string): Promise<boolean> {
+    const entry = this.views.get(tabId)
+    if (!entry) return false
+    const allowed = await this.probeHibernateGuard(tabId)
+    if (!allowed) return false
+    // A concurrent wake/close may have replaced the view while the probe ran.
+    if (this.views.get(tabId) !== entry) return false
+    this.hibernateTab(tabId)
+    return true
+  }
+
+  /**
+   * Space-switch counterpart of the deleteSpace hibernation loop: discards the
+   * previous Space's live tab views while respecting the shared sleep guards
+   * (pinned, audio, active downloads) and the unsaved-form probe.
+   */
+  private async hibernateSpaceTabs(spaceId: string): Promise<number> {
+    const store = storeManager.get()
+    let count = 0
+    for (const tabId of [...this.views.keys()]) {
+      const tab = store.tabs.find((t) => t.id === tabId)
+      if (!tab || tab.spaceId !== spaceId || tab.tier === 'favorite') continue
+      const guard = this.buildSleepGuard(store.activeTabId, store.splitTabs)
+      if (isSleepProtected(tab, guard)) continue
+      if (await this.tryHibernateTab(tabId)) count++
+    }
+    return count
+  }
+
+  private async enforceMaxAwakeTabs(
+    protectedTabId: string,
+    extraProtected: string[] = []
+  ): Promise<void> {
     const store = storeManager.get()
     const limit = normalizeMaxAwakeTabs(store.settings.maxAwakeTabs)
     if (this.views.size <= limit) return
     // Both split-view panes (and the focused tab) always stay awake; pinned
-    // tabs and tabs playing audio are protected too (shared sleep guard).
-    const guard = {
-      activeTabId: protectedTabId,
-      splitTabs: store.splitTabs
-    }
+    // tabs, tabs playing audio and Spaces with active downloads are protected
+    // too (shared sleep guard).
+    const guard = this.buildSleepGuard(protectedTabId, store.splitTabs)
     const extraIds = new Set<string>([protectedTabId, ...extraProtected])
 
     const candidates = store.tabs
@@ -6156,9 +6268,14 @@ export class BrowserEngine {
       )
       .sort((a, b) => a.lastActiveAt - b.lastActiveAt)
 
-    for (const tab of candidates) {
+    for (const candidate of candidates) {
       if (this.views.size <= limit) break
-      this.hibernateTab(tab.id)
+      // Re-check against a fresh guard: a candidate may have become active,
+      // started audio, or started a download while an earlier probe awaited.
+      const tab = store.tabs.find((t) => t.id === candidate.id)
+      const freshGuard = this.buildSleepGuard(protectedTabId, store.splitTabs)
+      if (!tab || extraIds.has(tab.id) || isSleepProtected(tab, freshGuard)) continue
+      await this.tryHibernateTab(tab.id)
     }
   }
 
@@ -6203,18 +6320,19 @@ export class BrowserEngine {
     this.broadcastSnapshot()
   }
 
-  hibernateInactiveTabs(): number {
+  async hibernateInactiveTabs(): Promise<number> {
     const store = storeManager.get()
     // Manual "Hibernate Inactive" respects the same guards as auto-sleep:
-    // active, both split panes, pinned tabs, tabs playing audio and
-    // shell-rendered homepage/easel tabs are left alone.
-    const guard = { activeTabId: store.activeTabId, splitTabs: store.splitTabs }
+    // active, both split panes, pinned tabs, tabs playing audio, tabs in a
+    // Space with an active download and shell-rendered homepage/easel tabs
+    // are left alone. Pages with an unsaved form cancel their silent probe
+    // and stay awake too.
     let count = 0
     for (const tabId of [...this.views.keys()]) {
       const tab = store.tabs.find((t) => t.id === tabId)
+      const guard = this.buildSleepGuard(store.activeTabId, store.splitTabs)
       if (!tab || isSleepProtected(tab, guard)) continue
-      this.hibernateTab(tabId)
-      count++
+      if (await this.tryHibernateTab(tabId)) count++
     }
     this.broadcastSnapshot()
     return count
@@ -6228,7 +6346,7 @@ export class BrowserEngine {
    * other pane or to the homepage so the content area never goes blank.
    * Returns true when a live view was actually discarded.
    */
-  sleepTab(tabId: string): boolean {
+  async sleepTab(tabId: string): Promise<boolean> {
     const store = storeManager.get()
     const tab = store.tabs.find((t) => t.id === tabId)
     if (!tab) return false
@@ -6241,6 +6359,12 @@ export class BrowserEngine {
       }
       return false
     }
+    // Download and unsaved-form guards run before any focus/split mutation so
+    // a blocked tab is left exactly as it was.
+    const entry = this.views.get(tabId)
+    if (!entry) return false
+    const allowed = await this.probeHibernateGuard(tabId)
+    if (!allowed || this.views.get(tabId) !== entry) return false
     if (store.splitTabs?.includes(tabId)) {
       const other = store.splitTabs[0] === tabId ? store.splitTabs[1] : store.splitTabs[0]
       store.splitTabs = null
@@ -6279,7 +6403,7 @@ export class BrowserEngine {
     if (tab.tier !== 'favorite' && tab.spaceId !== store.activeSpaceId) return false
     await this.wakeTab(tabId)
     // An explicit wake must not be undone immediately by the awake-tab cap.
-    this.enforceMaxAwakeTabs(store.activeTabId || tabId, [tabId])
+    await this.enforceMaxAwakeTabs(store.activeTabId || tabId, [tabId])
     this.syncVisibleViews()
     storeManager.scheduleSave()
     this.broadcastSnapshot()
@@ -6288,6 +6412,18 @@ export class BrowserEngine {
   }
 
   private async runMaintenance(): Promise<void> {
+    // The idle probe can await a beforeunload response for a few seconds; never
+    // let the 15-second timer start a second overlapping pass.
+    if (this.maintenanceInFlight) return
+    this.maintenanceInFlight = true
+    try {
+      await this.runMaintenancePass()
+    } finally {
+      this.maintenanceInFlight = false
+    }
+  }
+
+  private async runMaintenancePass(): Promise<void> {
     const store = storeManager.get()
     const now = Date.now()
     const sleepAfterSeconds = normalizeTabSleepSeconds(store.settings.sleepAfterSeconds)
@@ -6298,7 +6434,7 @@ export class BrowserEngine {
       ...(store.activeTabId ? [store.activeTabId] : []),
       ...(store.splitTabs || [])
     ])
-    const sleepGuard = { activeTabId: store.activeTabId, splitTabs: store.splitTabs }
+    const sleepGuard = this.buildSleepGuard(store.activeTabId, store.splitTabs)
 
     // 1. Sleep idle background tabs (zero idle processes). Shared guard keeps
     // active, Split View, pinned, audio and shell-rendered tabs awake.
@@ -6311,8 +6447,9 @@ export class BrowserEngine {
         ) {
           continue
         }
-        this.hibernateTab(tabId)
-        changed = true
+        // The silent probe can cancel on an unsaved form; the tab is only
+        // hibernated when the guard allows the unload.
+        if (await this.tryHibernateTab(tabId)) changed = true
       }
     }
 
@@ -6327,13 +6464,21 @@ export class BrowserEngine {
           !isHomeUrl(tab.url) &&
           now - tab.lastActiveAt >= archiveMs
         ) {
+          // A protected tab (active download / audio) or a page with an
+          // unsaved form stays open rather than being archived and discarded.
+          if (isSleepProtected(tab, sleepGuard)) {
+            remaining.push(tab)
+            continue
+          }
+          if (this.views.has(tab.id) && !(await this.tryHibernateTab(tab.id))) {
+            remaining.push(tab)
+            continue
+          }
           // Ephemeral Spaces never keep history or archived tabs.
           if (this.isEphemeralSpaceId(tab.spaceId)) {
-            this.hibernateTab(tab.id)
             changed = true
             continue
           }
-          this.hibernateTab(tab.id)
           store.archivedTabs.unshift({
             id: tab.id,
             spaceId: tab.spaceId,
@@ -6411,7 +6556,7 @@ export class BrowserEngine {
     }
 
     await this.wakeTab(tab.id)
-    this.enforceMaxAwakeTabs(tab.id)
+    await this.enforceMaxAwakeTabs(tab.id)
     this.syncVisibleViews()
     storeManager.scheduleSave()
     this.broadcastSnapshot()
@@ -6838,7 +6983,7 @@ export class BrowserEngine {
         sandbox: true,
         transparent: true,
         spellcheck: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     view.setBackgroundColor('#00000000')
@@ -7034,7 +7179,7 @@ export class BrowserEngine {
         sandbox: true,
         transparent: true,
         spellcheck: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     view.setBackgroundColor('#00000000')
@@ -7190,7 +7335,7 @@ export class BrowserEngine {
         sandbox: true,
         transparent: true,
         spellcheck: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     view.setBackgroundColor('#00000000')
@@ -7388,7 +7533,7 @@ export class BrowserEngine {
         nodeIntegration: false,
         sandbox: true,
         transparent: true,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     view.setBackgroundColor('#00000000')
@@ -8016,7 +8161,21 @@ export class BrowserEngine {
    *  - A renderer that never answers (busy/blocked) is not allowed to wedge
    *    the close: after a short grace period the tab closes normally.
    */
-  private confirmPageUnload(wc: WebContents): Promise<boolean> {
+  /**
+   * Runs the page's beforeunload handler before its WebContents is closed.
+   *
+   * - `prompt` (manual tab close): a blocking page gets the native Leave/Stay
+   *   dialog; "Stay" leaves it alive.
+   * - `probe` (automatic sleeping): never prompts; a blocking page simply
+   *   cancels the unload and stays alive, so idle sleep skips it.
+   *
+   * Resolves true when the page may be torn down (it is already destroying),
+   * false when the page blocked unload and must stay awake.
+   */
+  private confirmPageUnload(
+    wc: WebContents,
+    mode: 'prompt' | 'probe' = 'prompt'
+  ): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       let settled = false
       let timer: NodeJS.Timeout | null = null
@@ -8038,6 +8197,13 @@ export class BrowserEngine {
         if (settled) return
         settled = true
         clear()
+        if (mode === 'probe') {
+          // No prompt and no preventDefault(): Chromium cancels this unload
+          // attempt, so the page and its unsaved form stay alive. Auto-sleep
+          // skips this tab instead of discarding it.
+          resolve(false)
+          return
+        }
         // The page stays alive while the prompt is up: Chromium cancels this
         // unload attempt, and the user's answer decides what happens next.
         const win = BrowserWindow.fromWebContents(wc)
@@ -8063,7 +8229,9 @@ export class BrowserEngine {
         if (settled) return
         settled = true
         clear()
-        resolve(true)
+        // A probe that never settles must keep the tab awake; a manual close
+        // keeps its historical assume-allowed fallback.
+        resolve(mode === 'probe' ? false : true)
       }, 4000)
       try {
         wc.close({ waitForBeforeUnload: true })
@@ -9066,6 +9234,12 @@ export class BrowserEngine {
     } else {
       this.syncVisibleViews()
     }
+    // Leaving a persistent Space discards its background tab views (same
+    // pattern as deleteSpace) so they stop holding invisible renderer RAM.
+    // Pinned, audio, active-download and unsaved-form tabs stay guarded.
+    if (previousSpace && previousSpace.id !== spaceId) {
+      await this.hibernateSpaceTabs(previousSpace.id)
+    }
     storeManager.scheduleSave()
     this.broadcastSnapshot()
     // A different Space can have its own Glass Style (Frosted sampler).
@@ -9799,7 +9973,7 @@ export class BrowserEngine {
               nodeIntegration: false,
               sandbox: true,
               spellcheck: false,
-              backgroundThrottling: false
+              backgroundThrottling: true
             }
           }
         }
@@ -12466,7 +12640,7 @@ export class BrowserEngine {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     view.setBackgroundColor('#15151c')
@@ -12621,7 +12795,7 @@ export class BrowserEngine {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     view.setBackgroundColor('#15151c')
@@ -12776,7 +12950,7 @@ export class BrowserEngine {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     view.setBackgroundColor('#15151c')
@@ -12930,7 +13104,7 @@ export class BrowserEngine {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     // Opaque flat surface: no transparency or blur, so the bar costs one small
@@ -13135,7 +13309,7 @@ export class BrowserEngine {
         spellcheck: false,
         devTools: false,
         webviewTag: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     view.setBackgroundColor('#09090b')

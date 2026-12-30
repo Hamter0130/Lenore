@@ -139,7 +139,7 @@ export function createVaultOverlayWindow(deps: {
         spellcheck: false,
         devTools: false,
         webviewTag: false,
-        backgroundThrottling: false
+        backgroundThrottling: true
       }
     })
     win = created
