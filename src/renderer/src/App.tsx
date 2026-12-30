@@ -36,6 +36,8 @@ import {
   transparencyAlphaFactor
 } from '../../shared/appearance'
 import { applyThemeTokens } from './themeSync'
+import { shouldShowWelcomeTour } from '../../shared/onboarding'
+import { WelcomeTour } from './components/WelcomeTour'
 import { useJournalSeason, useJournalSkin } from './uiSkin'
 import { JournalSheetDecor } from './components/JournalStickers'
 import { setPageViewportRect } from './shellPopup'
@@ -492,8 +494,14 @@ const MainBrowserShell: React.FC = () => {
   }, [showFirstRun, keepSetupMounted])
   const setupHoldWorkspace = !showFirstRun && keepSetupMounted && !setupWorkspaceRevealed
 
+  // Lightweight 3-card welcome tour: shown once after first-run setup finishes
+  // until skipped or completed (persisted as onboardingCompleted).
+  const showWelcomeTour =
+    Boolean(snapshot) && !setupVisible && shouldShowWelcomeTour(snapshot?.settings)
+
   const anyModalOpen =
     setupVisible ||
+    showWelcomeTour ||
     commandBarOpen ||
     themeStudioOpen ||
     boostsOpen ||
@@ -1766,6 +1774,19 @@ const MainBrowserShell: React.FC = () => {
               skipped
                 ? 'Setup skipped - safe defaults applied. You can rerun it from Settings > About.'
                 : 'Setup complete. Welcome to Lenore.',
+              'ok'
+            )
+          }}
+        />
+      )}
+
+      {showWelcomeTour && (
+        <WelcomeTour
+          onDone={(skipped) => {
+            showToast(
+              skipped
+                ? 'Tour skipped - you can explore at your own pace.'
+                : 'You are all set. Enjoy Lenore.',
               'ok'
             )
           }}

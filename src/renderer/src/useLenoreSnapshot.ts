@@ -9,6 +9,7 @@ import type {
   ProcessStats
 } from '../../shared/types'
 import { createCollectionSync } from './useCollectionSync'
+import { setManualReducedTransparency } from './reducedTransparency'
 
 /**
  * PERF-01: split snapshot subscription.
@@ -49,6 +50,14 @@ export function useLenoreSnapshot(): AppViewSnapshot | null {
   const [stats, setStats] = useState<ProcessStats | null>(null)
   const [history, setHistory] = useState<HistoryEntry[] | null>(null)
   const [downloads, setDownloads] = useState<DownloadEntry[] | null>(null)
+
+  // Manual Reduced Transparency setting: every view that receives the
+  // snapshot (shell, floating sidebar, overlays) mirrors the setting into the
+  // <html data-reduced-transparency> root attribute, layered over the OS pref.
+  const reducedTransparency = base?.settings.reducedTransparency === true
+  useEffect(() => {
+    setManualReducedTransparency(reducedTransparency)
+  }, [reducedTransparency])
 
   useEffect(() => {
     let cancelled = false

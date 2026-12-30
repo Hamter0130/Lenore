@@ -97,6 +97,12 @@ import { THEME_TOKEN_CHANNEL, buildThemeTokens, paletteFromTheme } from '../shar
 import { stripTrackingParams } from '../shared/privacy'
 import { diffCollection } from '../shared/collectionDelta'
 import {
+  canSleepTab,
+  isSleepProtected,
+  normalizeMaxAwakeTabs,
+  normalizeTabSleepSeconds
+} from '../shared/tabSleep'
+import {
   DEFAULT_TAB_GROUP_EMOJI,
   DEFAULT_TAB_GROUP_NAME,
   folderSubtreeIds,
@@ -6131,17 +6137,23 @@ export class BrowserEngine {
 
   private enforceMaxAwakeTabs(protectedTabId: string, extraProtected: string[] = []): void {
     const store = storeManager.get()
-    const limit = Math.max(1, store.settings.maxAwakeTabs || 3)
+    const limit = normalizeMaxAwakeTabs(store.settings.maxAwakeTabs)
     if (this.views.size <= limit) return
-    // Both split-view panes (and the focused tab) always stay awake.
-    const protectedIds = new Set<string>([
-      protectedTabId,
-      ...extraProtected,
-      ...(store.splitTabs || [])
-    ])
+    // Both split-view panes (and the focused tab) always stay awake; pinned
+    // tabs and tabs playing audio are protected too (shared sleep guard).
+    const guard = {
+      activeTabId: protectedTabId,
+      splitTabs: store.splitTabs
+    }
+    const extraIds = new Set<string>([protectedTabId, ...extraProtected])
 
     const candidates = store.tabs
-      .filter((t) => !protectedIds.has(t.id) && this.views.has(t.id) && !t.isAudioPlaying)
+      .filter(
+        (t) =>
+          this.views.has(t.id) &&
+          !extraIds.has(t.id) &&
+          !isSleepProtected(t, guard)
+      )
       .sort((a, b) => a.lastActiveAt - b.lastActiveAt)
 
     for (const tab of candidates) {
@@ -6193,13 +6205,16 @@ export class BrowserEngine {
 
   hibernateInactiveTabs(): number {
     const store = storeManager.get()
-    const keep = new Set<string>(store.splitTabs || [])
+    // Manual "Hibernate Inactive" respects the same guards as auto-sleep:
+    // active, both split panes, pinned tabs, tabs playing audio and
+    // shell-rendered homepage/easel tabs are left alone.
+    const guard = { activeTabId: store.activeTabId, splitTabs: store.splitTabs }
     let count = 0
     for (const tabId of [...this.views.keys()]) {
-      if (tabId !== store.activeTabId && !keep.has(tabId)) {
-        this.hibernateTab(tabId)
-        count++
-      }
+      const tab = store.tabs.find((t) => t.id === tabId)
+      if (!tab || isSleepProtected(tab, guard)) continue
+      this.hibernateTab(tabId)
+      count++
     }
     this.broadcastSnapshot()
     return count
@@ -6275,7 +6290,7 @@ export class BrowserEngine {
   private async runMaintenance(): Promise<void> {
     const store = storeManager.get()
     const now = Date.now()
-    const sleepMs = store.settings.sleepAfterSeconds * 1000
+    const sleepAfterSeconds = normalizeTabSleepSeconds(store.settings.sleepAfterSeconds)
     const archiveMs = store.settings.autoArchiveHours * 3600 * 1000
     let changed = false
     // Focused tab and both split-view panes are never hibernated or archived.
@@ -6283,17 +6298,21 @@ export class BrowserEngine {
       ...(store.activeTabId ? [store.activeTabId] : []),
       ...(store.splitTabs || [])
     ])
+    const sleepGuard = { activeTabId: store.activeTabId, splitTabs: store.splitTabs }
 
-    // 1. Hibernate idle background tabs (zero idle processes)
-    if (sleepMs > 0) {
+    // 1. Sleep idle background tabs (zero idle processes). Shared guard keeps
+    // active, Split View, pinned, audio and shell-rendered tabs awake.
+    if (sleepAfterSeconds > 0) {
       for (const tabId of [...this.views.keys()]) {
-        if (awakeIds.has(tabId)) continue
         const tab = store.tabs.find((t) => t.id === tabId)
-        if (!tab || tab.isAudioPlaying) continue
-        if (now - tab.lastActiveAt >= sleepMs) {
-          this.hibernateTab(tabId)
-          changed = true
+        if (
+          !tab ||
+          !canSleepTab(tab, { ...sleepGuard, sleepAfterSeconds, now })
+        ) {
+          continue
         }
+        this.hibernateTab(tabId)
+        changed = true
       }
     }
 
@@ -14757,6 +14776,22 @@ export class BrowserEngine {
     if (patch.firstRunCompleted !== undefined) {
       // First-run onboarding flag: strict boolean, only explicit true completes.
       store.settings.firstRunCompleted = patch.firstRunCompleted === true
+    }
+    if (patch.onboardingCompleted !== undefined) {
+      // Welcome tour flag: strict boolean; skip/finish persists true.
+      store.settings.onboardingCompleted = patch.onboardingCompleted === true
+    }
+    if (patch.reducedTransparency !== undefined) {
+      // Manual Reduced Transparency mode: strict boolean.
+      store.settings.reducedTransparency = patch.reducedTransparency === true
+    }
+    if (patch.sleepAfterSeconds !== undefined) {
+      // Idle tab sleep timeout: only Off / 15m / 30m / 1h are accepted.
+      store.settings.sleepAfterSeconds = normalizeTabSleepSeconds(patch.sleepAfterSeconds)
+    }
+    if (patch.maxAwakeTabs !== undefined) {
+      // Live-view cap: clamp to the supported 1-10 range.
+      store.settings.maxAwakeTabs = normalizeMaxAwakeTabs(patch.maxAwakeTabs)
     }
     if (patch.updateChecksEnabled !== undefined) {
       // Automatic update checks: strict boolean, enabled only on explicit true.

@@ -2,6 +2,10 @@ import { useEffect, useSyncExternalStore } from 'react'
 import type { LiquidGlassTuning } from '../../shared/types'
 import { getCornerRadius, subscribeCornerRadius } from './cornerRadius'
 import { applyLiquidGlass } from './liquidGlass'
+import {
+  getReducedTransparencyActive,
+  subscribeReducedTransparency
+} from './reducedTransparency'
 
 export interface UseLiquidGlassOptions {
   /**
@@ -28,9 +32,16 @@ export function useLiquidGlass<T extends HTMLElement>(
 ): void {
   const manageRadius = options.radius !== false
   const cornerRadius = useSyncExternalStore(subscribeCornerRadius, getCornerRadius, getCornerRadius)
+  const reducedTransparency = useSyncExternalStore(
+    subscribeReducedTransparency,
+    getReducedTransparencyActive,
+    getReducedTransparencyActive
+  )
   const { depth, strength, chromaticAberration, blur, tint } = tuning
   useEffect(() => {
-    if (!enabled) return
+    // Reduced Transparency mode replaces the refraction filter with opaque
+    // solid surfaces: let the cleanup clear inline backdrop-filter/radius.
+    if (!enabled || reducedTransparency) return
     const el = ref.current
     if (!el) return
     return applyLiquidGlass(
@@ -47,6 +58,7 @@ export function useLiquidGlass<T extends HTMLElement>(
     blur,
     tint,
     manageRadius,
-    cornerRadius
+    cornerRadius,
+    reducedTransparency
   ])
 }

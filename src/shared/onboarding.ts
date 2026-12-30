@@ -45,6 +45,68 @@ export function shouldShowFirstRun(
   return settings?.firstRunCompleted === false
 }
 
+/**
+ * Lightweight 3-card welcome tour shown once after first-run setup finishes
+ * (firstRunCompleted === true) until the user skips or finishes it
+ * (onboardingCompleted === true). Legacy profiles without the key are
+ * normalized to true on load, so returning users never see it.
+ */
+export interface WelcomeTourCard {
+  id: 'spaces' | 'privacy' | 'personalize'
+  eyebrow: string
+  title: string
+  body: string
+  points: readonly string[]
+}
+
+export const WELCOME_TOUR_CARDS: readonly WelcomeTourCard[] = [
+  {
+    id: 'spaces',
+    eyebrow: 'Spaces & Sidebar',
+    title: 'Your workspaces, one sidebar',
+    body: 'Keep separate Spaces for work, study and downtime, each with its own tabs and look.',
+    points: [
+      'Workspace tabs with Favorites, Pinned folders and Today tabs',
+      'Split View puts two pages side by side',
+      'Peek previews links without leaving the current page'
+    ]
+  },
+  {
+    id: 'privacy',
+    eyebrow: 'Privacy by Default',
+    title: 'Nothing leaves your machine',
+    body: 'Lenore blocks trackers out of the box and keeps your browsing data local.',
+    points: [
+      'Built-in uBlock Origin and native Shields blocker',
+      'Fingerprinting, third-party cookie and WebRTC leak protection',
+      'History, tabs and settings stay local-only'
+    ]
+  },
+  {
+    id: 'personalize',
+    eyebrow: 'Make It Yours',
+    title: 'Tune the look and lock it down',
+    body: 'Shape every surface to taste, then keep secrets in an encrypted vault.',
+    points: [
+      'Theme Studio with per-Space colors and wallpapers',
+      'Liquid Glass and grain controls for the chrome',
+      'Local encrypted Vault for passwords and notes'
+    ]
+  }
+]
+
+export function shouldShowWelcomeTour(
+  settings:
+    | Pick<BrowserSettings, 'firstRunCompleted' | 'onboardingCompleted'>
+    | null
+    | undefined
+): boolean {
+  return (
+    settings?.firstRunCompleted === true &&
+    settings?.onboardingCompleted === false
+  )
+}
+
 // ---------------------------------------------------------------------------
 // Supported browsers (install detection probes standard executable paths;
 // profile discovery happens read-only in main for the Import step)

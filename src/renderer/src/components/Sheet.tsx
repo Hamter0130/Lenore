@@ -1,5 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { X } from 'lucide-react'
+import {
+  getReducedTransparencyActive,
+  subscribeReducedTransparency
+} from '../reducedTransparency'
 
 /**
  * Shared floating glass sheet used by the Theme, Boosts Studio and Air
@@ -24,6 +28,7 @@ interface SheetProps {
 
 function prefersReducedGlass(): boolean {
   try {
+    if (getReducedTransparencyActive()) return true
     const transparency = window.matchMedia('(prefers-reduced-transparency: reduce)').matches
     const blurSupported =
       typeof CSS !== 'undefined' &&
@@ -43,7 +48,12 @@ export const Sheet: React.FC<SheetProps> = ({ variant = 'sheet', label, onClose,
     const query = window.matchMedia('(prefers-reduced-transparency: reduce)')
     const onChange = () => setReducedGlass(prefersReducedGlass())
     query.addEventListener?.('change', onChange)
-    return () => query.removeEventListener?.('change', onChange)
+    const unsubscribe = subscribeReducedTransparency(onChange)
+    onChange()
+    return () => {
+      query.removeEventListener?.('change', onChange)
+      unsubscribe()
+    }
   }, [])
 
   useEffect(() => {

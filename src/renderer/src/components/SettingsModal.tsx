@@ -66,6 +66,11 @@ import {
   normalizeLiquidGlassTuning,
   normalizeSidebarStyle
 } from '../../../shared/sidebarStyle'
+import {
+  TAB_SLEEP_OPTIONS,
+  normalizeMaxAwakeTabs,
+  normalizeTabSleepSeconds
+} from '../../../shared/tabSleep'
 import { useMemorySnapshot } from '../useMemorySnapshot'
 import { PasswordsSheet } from './PasswordsSheet'
 import { getThemeAccent } from '../themeAccent'
@@ -667,6 +672,18 @@ const AppearanceSection: React.FC<{
               onChange={(v) => window.lenore.updateSettings({ transparency: v })}
               hint="Glass translucency of the homepage, outer window frame/borders and a docked sidebar over the desktop backdrop. 0% is opaque, 100% fully clear. The floating sidebar keeps its own Blur, Tint and Darken controls."
             />
+          </div>
+          <div data-reduced-transparency-row>
+            <Row
+              title="Reduced Transparency"
+              description="Replaces glass blur with crisp solid, high-contrast surfaces across the shell, sidebar, menus, Settings and Theme Studio. Your system's reduced-transparency preference is always respected automatically; turn this on to force it."
+            >
+              <Toggle
+                label="Reduced Transparency"
+                checked={settings.reducedTransparency === true}
+                onChange={(v) => window.lenore.updateSettings({ reducedTransparency: v })}
+              />
+            </Row>
           </div>
         </Card>
       </div>
@@ -1451,25 +1468,32 @@ const PerformanceSection: React.FC<{ snapshot: AppViewSnapshot }> = ({ snapshot 
       <div>
         <SectionHeading title="Memory & archiving limits" />
         <Card className="divide-y divide-white/[0.07]">
-          <RangeRow
-            title="Tab Hibernation Delay"
-            valueLabel={`${settings.sleepAfterSeconds}s`}
-            min={10}
-            max={300}
-            step={5}
-            value={settings.sleepAfterSeconds}
-            onChange={(v) => window.lenore.updateSettings({ sleepAfterSeconds: v })}
-            hint="Unloads background tabs completely (0 renderer processes) after this much inactivity."
-          />
+          <div data-tab-sleep-row>
+            <Row
+              title="Sleep idle tabs after"
+              description="Sleeping discards a background tab's page process (0 renderer processes) while keeping its URL, title, favicon and Space in the sidebar. The active tab, pinned tabs, tabs playing audio and Split View panes never sleep; click a sleeping tab to reload it."
+            >
+              <Segmented
+                value={String(normalizeTabSleepSeconds(settings.sleepAfterSeconds))}
+                options={TAB_SLEEP_OPTIONS.map((option) => ({
+                  value: String(option.value),
+                  label: option.label
+                }))}
+                onChange={(value) =>
+                  window.lenore.updateSettings({ sleepAfterSeconds: Number(value) })
+                }
+              />
+            </Row>
+          </div>
           <RangeRow
             title="Max Awake Tabs Cap"
-            valueLabel={String(settings.maxAwakeTabs)}
+            valueLabel={String(normalizeMaxAwakeTabs(settings.maxAwakeTabs))}
             min={1}
             max={10}
             step={1}
-            value={settings.maxAwakeTabs}
+            value={normalizeMaxAwakeTabs(settings.maxAwakeTabs)}
             onChange={(v) => window.lenore.updateSettings({ maxAwakeTabs: v })}
-            hint="Set to 1 for strict single-process active browsing."
+            hint="Oldest unpinned background tabs sleep when more live views are open. Active, pinned, audio-playing and Split View tabs always stay awake."
           />
           <RangeRow
             title="Today Tabs Auto-Archive"

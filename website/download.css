@@ -489,6 +489,28 @@ body.download-page {
   color: var(--clay);
 }
 
+.dl-policy__body {
+  align-self: start;
+  padding-top: 4px;
+}
+
+.dl-policy__body p {
+  max-width: 56ch;
+  margin: 0 0 14px;
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+.dl-policy__body p:last-child {
+  margin-bottom: 0;
+}
+
+.dl-policy__body strong {
+  color: var(--ink, currentColor);
+  font-weight: 600;
+}
+
 .dl-steps {
   margin: 0;
   padding: 0;

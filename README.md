@@ -10,14 +10,16 @@ Lenore is an ultra-lean, privacy-first Chromium browser for Windows, built on ca
 - **Filter lists update on demand.** uBO auto-update is disabled; bundled lists are used and newer lists are fetched only when you press "Update filter lists now".
 - **In-app updates.** Installed builds check GitHub Releases for newer versions and let you download them in-app, then restart to install from Settings > About. Updates never install without your action, and automatic checks can be turned off in Settings > About. Downloaded updates are verified against the SHA-512 hash in latest.yml. Portable builds skip update checks entirely and make no update network request.
 
-## Downloads and unsigned builds
+## Code Signing Policy
 
-There are no official signed builds yet. If you build Lenore yourself with `npm run package`, the installer and portable executable are **not Authenticode-signed** (no code-signing certificate is included in this repo). Windows SmartScreen will show "Windows protected your PC" on first launch:
+Lenore is free, open-source software released under the GPL-3.0 license. Every release is built from the public source in this repository with the pinned castLabs Electron runtime and build scripts, and published on GitHub Releases, so the source, version tag and release assets can be inspected by anyone.
+
+Code signing for Windows is pending through the SignPath Foundation's open-source signing program. Until that is approved, the installer and portable executable are **not Authenticode-signed** and Windows SmartScreen may show "Windows protected your PC" on first launch - a temporary warning while SignPath Foundation signing is pending:
 
 1. Click **More info**.
 2. Click **Run anyway**.
 
-Only run builds you built yourself or downloaded from the official repository releases. A VMP signature from castLabs EVS is **not** an Authenticode signature and does not remove the SmartScreen warning — adding a real Authenticode certificate is planned for a future release.
+Only run builds you built yourself or downloaded from the official GitHub Releases page. A VMP signature from castLabs EVS is **not** an Authenticode signature and does not remove the SmartScreen warning.
 
 ## Build from source
 

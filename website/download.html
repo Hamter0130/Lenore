@@ -179,11 +179,25 @@
           <li>
             <span aria-hidden="true">04</span>
             <div>
-              <h3>Unsigned build warning</h3>
-              <p>Lenore builds are not code-signed yet, so Windows SmartScreen may show "Windows protected your PC". Click More info, then Run anyway, and only run builds from the official GitHub releases page.</p>
+              <h3>Temporary SmartScreen warning</h3>
+              <p>Code signing is pending through the SignPath Foundation, so Windows SmartScreen may show "Windows protected your PC" for now. Click More info, then Run anyway, and only run builds from the official GitHub releases page.</p>
             </div>
           </li>
         </ol>
+      </div>
+    </section>
+
+    <!-- Code Signing Policy -->
+    <section class="dl-notes dl-policy" aria-labelledby="policy-title">
+      <div class="container dl-notes__grid">
+        <div class="dl-notes__intro" data-reveal>
+          <p class="eyebrow"><span class="eyebrow__num">04</span> Code Signing Policy</p>
+          <h2 id="policy-title">Free, open, <em>transparent.</em></h2>
+        </div>
+        <div class="dl-policy__body" data-reveal style="--delay: 80ms">
+          <p>Lenore is free and open-source software under the <strong>GPL-3.0</strong> license. Releases are built transparently from the public source and published via GitHub Releases, so anyone can inspect the code, tags and release assets.</p>
+          <p>Code signing for Windows is pending through the SignPath Foundation's open-source signing program. Until signing is in place, Windows SmartScreen may show a temporary "Windows protected your PC" warning on first launch; click More info, then Run anyway.</p>
+        </div>
       </div>
     </section>
   </main>

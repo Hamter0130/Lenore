@@ -14978,3 +14978,367 @@ select.lenore-field option {
     background: #fbf7f1 !important;
   }
 }
+
+/* ==========================================================================
+   Reduced Transparency (manual Settings toggle + automatic OS preference)
+   Set by src/renderer/src/reducedTransparency.ts as
+   <html data-reduced-transparency="true">. Every glass blur is replaced by
+   crisp solid high-contrast surfaces that still follow the active theme.
+   ========================================================================== */
+:root[data-reduced-transparency='true'] {
+  --lenore-reduced-canvas: #111015;
+  --lenore-reduced-surface: #1b1a21;
+  --lenore-reduced-surface-2: #26242e;
+  --lenore-reduced-raised: #2f2c38;
+  --lenore-reduced-border: rgba(255, 255, 255, 0.28);
+  --lenore-reduced-scrim: rgba(5, 5, 8, 0.9);
+  --lenore-reduced-text: #f4f2f8;
+  --lenore-reduced-muted: #c8c4d2;
+  --lenore-reduced-sheet: #1b1a21;
+  --lenore-reduced-sheet-2: #26242e;
+  --focus-ring: #9ecbff;
+  --text-primary: #f4f2f8;
+  --text-muted: #c8c4d2;
+  --border-hairline: rgba(255, 255, 255, 0.26);
+  --surface-pill: rgba(255, 255, 255, 0.12);
+  --popup-bg: #1b1a21;
+}
+
+:root[data-reduced-transparency='true'][data-mode='light'] {
+  --lenore-reduced-canvas: #f2efea;
+  --lenore-reduced-surface: #ffffff;
+  --lenore-reduced-surface-2: #e7e3dc;
+  --lenore-reduced-raised: #dbd6ce;
+  --lenore-reduced-border: rgba(23, 22, 28, 0.32);
+  --lenore-reduced-scrim: rgba(23, 22, 28, 0.7);
+  --lenore-reduced-text: #17161c;
+  --lenore-reduced-muted: #45414d;
+  --focus-ring: #0b4f9c;
+  --text-primary: #17161c;
+  --text-muted: #45414d;
+  --border-hairline: rgba(23, 22, 28, 0.3);
+  --surface-pill: rgba(255, 255, 255, 0.9);
+  --popup-bg: #ffffff;
+}
+
+/* No blur anywhere: drop every backdrop filter (elements, pseudo-elements and
+   the inline Liquid Glass / Frostpane filters). */
+:root[data-reduced-transparency='true'] *,
+:root[data-reduced-transparency='true'] *::before,
+:root[data-reduced-transparency='true'] *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+:root[data-reduced-transparency='true'] .mica-grain,
+:root[data-reduced-transparency='true'] .lnr-appearance-grain,
+:root[data-reduced-transparency='true'] [data-docked-grain],
+:root[data-reduced-transparency='true'] .fr-grain,
+:root[data-reduced-transparency='true'] .fr-grain--film,
+:root[data-reduced-transparency='true'] .fr-ambient {
+  display: none !important;
+}
+
+/* Shell canvas + sidebars: solid themed surfaces (light/dark aware). */
+:root[data-reduced-transparency='true'] [data-lenore-shell] {
+  background: var(--lenore-reduced-canvas) !important;
+}
+
+:root[data-reduced-transparency='true'] .sidebar-panel,
+:root[data-reduced-transparency='true'] .floating-sidebar-panel,
+:root[data-reduced-transparency='true'] .floating-sidebar-panel.glass-frosted,
+:root[data-reduced-transparency='true'] .floating-sidebar-panel[data-glass='frosted'] {
+  background: var(--lenore-reduced-surface) !important;
+  border-color: color-mix(in srgb, var(--accent, #7c75ff) 38%, var(--lenore-reduced-border)) !important;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.18) !important;
+  color: var(--lenore-reduced-text);
+}
+
+:root[data-reduced-transparency='true'] .sidebar-panel .ft-glass {
+  background: var(--lenore-reduced-surface) !important;
+  border-color: var(--lenore-reduced-border) !important;
+}
+
+:root[data-reduced-transparency='true'] .floating-sidebar-panel .ft-glass {
+  background: transparent !important;
+}
+
+:root[data-reduced-transparency='true'] .floating-sidebar-panel.glass-frosted::before,
+:root[data-reduced-transparency='true'] .floating-sidebar-panel.glass-frosted::after,
+:root[data-reduced-transparency='true'] .floating-sidebar-panel[data-glass='frosted']::before,
+:root[data-reduced-transparency='true'] .floating-sidebar-panel[data-glass='frosted']::after {
+  display: none !important;
+  background: none !important;
+}
+
+:root[data-reduced-transparency='true'] .sidebar-liquid-glass-overlay {
+  display: none !important;
+}
+
+/* Sheets, Settings and Theme Studio stay dark surfaces in both appearances,
+   so they get solid obsidian panels and a light focus ring. */
+:root[data-reduced-transparency='true'] .lenore-sheet-scrim {
+  background: var(--lenore-reduced-scrim) !important;
+}
+
+:root[data-reduced-transparency='true'] .lenore-sheet,
+:root[data-reduced-transparency='true'] .lenore-sheet-scrim[data-reduced-glass] .lenore-sheet.lenore-sheet--studio {
+  background: var(--lenore-reduced-sheet) !important;
+  border-color: rgba(255, 255, 255, 0.2) !important;
+  color: #f4f2f8;
+  --focus-ring: #9ecbff;
+}
+
+:root[data-reduced-transparency='true'] .lenore-sheet-scrim[data-variant='studio'] {
+  background: #0c0b10 !important;
+}
+
+:root[data-reduced-transparency='true'] .st-shell {
+  --focus-ring: #9ecbff;
+  background: var(--lenore-reduced-sheet) !important;
+}
+
+:root[data-reduced-transparency='true'] .st-side {
+  background: var(--lenore-reduced-sheet-2) !important;
+  border-right-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+:root[data-reduced-transparency='true'] .st-card,
+:root[data-reduced-transparency='true'] .st-hero {
+  background: var(--lenore-reduced-sheet) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+
+:root[data-reduced-transparency='true'] .st-back,
+:root[data-reduced-transparency='true'] .st-shortcut-search-input,
+:root[data-reduced-transparency='true'] .st-shortcut-preset-row {
+  background: var(--lenore-reduced-sheet-2) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+
+:root[data-reduced-transparency='true'] .ts-shell {
+  --focus-ring: #9ecbff;
+  background: #100f14 !important;
+}
+
+:root[data-reduced-transparency='true'] .ts-rail {
+  background: var(--lenore-reduced-sheet-2) !important;
+  border-right-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+:root[data-reduced-transparency='true'] .ts-card,
+:root[data-reduced-transparency='true'] .ts-panel {
+  background: var(--lenore-reduced-sheet) !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+/* First-run overlay / popovers: solid replacements for their glass washes. */
+:root[data-reduced-transparency='true'] .fr-overlay {
+  background: var(--lenore-reduced-canvas) !important;
+}
+
+:root[data-reduced-transparency='true'] .fr-dropdown-menu {
+  background: var(--lenore-reduced-sheet) !important;
+}
+
+:root[data-reduced-transparency='true'] .fr-preview-sidebar,
+:root[data-reduced-transparency='true'] .fr-preview[data-glass] .fr-preview-sidebar {
+  background: var(--lenore-reduced-sheet-2) !important;
+}
+
+/* Toast + boot covers use solid surfaces too. */
+:root[data-reduced-transparency='true'] [data-lenore-toast] {
+  background: var(--lenore-reduced-sheet) !important;
+  color: #f4f2f8;
+  border-color: rgba(255, 255, 255, 0.22) !important;
+}
+
+:root[data-reduced-transparency='true'] .lenore-sheet-boot {
+  background: #0c0b10 !important;
+}
+
+/* Welcome tour (3-card first-run overlay). */
+.welcome-tour-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 75;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(6, 7, 12, 0.62);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.welcome-tour-card {
+  width: min(480px, 100%);
+  border-radius: var(--lenore-radius, 17px);
+  border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.14));
+  background: var(--popup-bg, rgba(18, 16, 22, 0.95));
+  color: var(--text-primary, #eceaeF);
+  padding: 24px 24px 18px;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.welcome-tour-eyebrow {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent, #7c75ff);
+}
+
+.welcome-tour-title {
+  margin: 0;
+  font-size: 21px;
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.welcome-tour-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-muted, #9e9aa6);
+}
+
+.welcome-tour-points {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.welcome-tour-points li {
+  position: relative;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.welcome-tour-points li::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 0.55em;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent, #7c75ff);
+}
+
+.welcome-tour-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.welcome-tour-dots {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.welcome-tour-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-hairline, rgba(255, 255, 255, 0.2));
+  transition: width 160ms ease, background-color 160ms ease;
+}
+
+.welcome-tour-dot[data-active='true'] {
+  width: 18px;
+  background: var(--accent, #7c75ff);
+}
+
+.welcome-tour-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.welcome-tour-btn {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.16));
+  background: var(--surface-pill, rgba(255, 255, 255, 0.08));
+  color: var(--text-primary, #eceaeF);
+  cursor: pointer;
+  transition: filter 140ms ease, background-color 140ms ease;
+}
+
+.welcome-tour-btn:hover:not(:disabled) {
+  filter: brightness(1.12);
+}
+
+.welcome-tour-btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted, #9e9aa6);
+}
+
+.welcome-tour-btn--primary {
+  border-color: transparent;
+  background: var(--accent, #7c75ff);
+  color: #ffffff;
+}
+
+:root[data-reduced-transparency='true'] .welcome-tour-overlay {
+  background: var(--lenore-reduced-scrim) !important;
+}
+
+:root[data-reduced-transparency='true'] .welcome-tour-card {
+  background: var(--lenore-reduced-surface) !important;
+  border-color: var(--lenore-reduced-border) !important;
+  color: var(--lenore-reduced-text) !important;
+}
+
+:root[data-reduced-transparency='true'] .welcome-tour-body {
+  color: var(--lenore-reduced-muted) !important;
+}
+
+:root[data-reduced-transparency='true'] .welcome-tour-btn--primary {
+  color: #ffffff;
+}
+
+/* Keyboard focus rings: clearly visible on sidebar controls, Settings, Theme
+   Studio and the welcome tour in both standard and reduced transparency modes. */
+:root {
+  --focus-ring: #8ec5ff;
+}
+
+:root[data-mode='light'] {
+  --focus-ring: #0b4f9c;
+}
+
+/* Sheets, Settings and Theme Studio are dark in both appearances. */
+.lenore-sheet,
+.st-shell,
+.ts-shell {
+  --focus-ring: #9ecbff;
+}
+
+[data-lenore-shell] :focus-visible,
+.sidebar-shell :focus-visible,
+.sidebar-panel :focus-visible,
+.floating-sidebar-panel :focus-visible,
+.lenore-sheet :focus-visible,
+.lenore-sheet-scrim :focus-visible,
+.st-shell :focus-visible,
+.ts-shell :focus-visible,
+.welcome-tour-card :focus-visible {
+  outline: 2px solid var(--focus-ring, #8ec5ff) !important;
+  outline-offset: 2px !important;
+}
+

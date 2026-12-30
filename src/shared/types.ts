@@ -838,9 +838,9 @@ export interface DownloadsPopupState {
 export interface BrowserSettings {
   /** Auto-archive Today Tabs after N hours (default 12) */
   autoArchiveHours: number
-  /** Hibernate inactive tabs after N seconds (default 45, 0 = disabled) */
+  /** Sleep idle background tabs after N seconds (default 1800 = 30m, 0 = Off) */
   sleepAfterSeconds: number
-  /** Maximum live WebContentsViews kept in memory (ultra-low RAM cap) */
+  /** Maximum live WebContentsViews kept in memory (pinned/audio/active/split exempt) */
   maxAwakeTabs: number
   /**
    * Tabs using at least this many MB of RAM keep their per-tab badge visible
@@ -1034,6 +1034,19 @@ export interface BrowserSettings {
    * Settings About page can explicitly reset it to false to replay setup.
    */
   firstRunCompleted?: boolean
+  /**
+   * First-run 3-card welcome tour flag. Fresh profiles start false so the tour
+   * opens once after setup; skip/finish stores true. Profiles migrated from
+   * older builds (key absent) are normalized to true on load so returning users
+   * never see it.
+   */
+  onboardingCompleted?: boolean
+  /**
+   * Manual Reduced Transparency mode (Settings > Appearance). Replaces glass
+   * blur with crisp solid high-contrast surfaces; the OS
+   * prefers-reduced-transparency setting is always honored automatically too.
+   */
+  reducedTransparency?: boolean
   /**
    * Canonical HTTPS origins where the user chose "Never for this site" in the
    * save-password prompt. Plaintext local metadata (store.json), capped at

@@ -44,6 +44,7 @@ import {
 } from '../shared/sidebarStyle'
 import { createStarterCaseHub } from '../shared/caseFiles'
 import { normalizeEdgeToEdge } from '../shared/edgeToEdge'
+import { DEFAULT_TAB_SLEEP_SECONDS, normalizeMaxAwakeTabs, normalizeTabSleepSeconds, DEFAULT_MAX_AWAKE_TABS } from '../shared/tabSleep'
 import {
   VAULT_NEVER_SAVE_MAX,
   addNeverSaveOrigin,
@@ -116,8 +117,8 @@ export interface PersistedStore {
 
 const DEFAULT_SETTINGS: BrowserSettings = {
   autoArchiveHours: 12,
-  sleepAfterSeconds: 45,
-  maxAwakeTabs: 3,
+  sleepAfterSeconds: DEFAULT_TAB_SLEEP_SECONDS,
+  maxAwakeTabs: DEFAULT_MAX_AWAKE_TABS,
   memoryBadgeThresholdMb: 300,
   enableUblockOrigin: true,
   enableNativeBlocker: true,
@@ -173,7 +174,9 @@ const DEFAULT_SETTINGS: BrowserSettings = {
   homeWallpaper: null,
   savedWallpapers: [],
   firstRunCompleted: false,
-  vaultNeverSaveOrigins: []
+  vaultNeverSaveOrigins: [],
+  onboardingCompleted: false,
+  reducedTransparency: false
 }
 
 /**
@@ -971,6 +974,20 @@ class StoreManager {
             // Settings replay) shows the wizard. Older stores without the key
             // already belong to set-up users, so they normalize to true.
             firstRunCompleted: rawSettings.firstRunCompleted !== false,
+            // First-run welcome tour: explicit false shows it once. A legacy
+            // profile without the key already belongs to returning users,
+            // unless it is still in first-run setup (then the tour follows).
+            onboardingCompleted:
+              typeof rawSettings.onboardingCompleted === 'boolean'
+                ? rawSettings.onboardingCompleted
+                : rawSettings.firstRunCompleted !== false,
+            // Reduced Transparency: manual opt-in; OS preference is handled live
+            // in the renderer independently of this setting.
+            reducedTransparency: rawSettings.reducedTransparency === true,
+            // Idle tab sleeping: only Off/15m/30m/1h are valid; legacy values
+            // (e.g. the old 45 second default) migrate to the 30-minute default.
+            sleepAfterSeconds: normalizeTabSleepSeconds(rawSettings.sleepAfterSeconds),
+            maxAwakeTabs: normalizeMaxAwakeTabs(rawSettings.maxAwakeTabs),
             // Automatic update checks default on unless stored false.
             updateChecksEnabled: rawSettings.updateChecksEnabled !== false,
             // Widevine opt-in dismissals: exact hostnames only; junk becomes [].
