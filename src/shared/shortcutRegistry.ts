@@ -247,8 +247,8 @@ const TAB_ACTIONS: ShortcutActionDef[] = [
   },
   {
     id: 'lenore-mini',
-    label: 'Open Lenore Mini',
-    description: 'Open a compact Lenore Mini browser window.',
+    label: 'Open Lemini',
+    description: 'Open a compact Lemini browser window.',
     category: 'tabs',
     supported: true,
     defaults: allPresets(['Ctrl+Alt+N'])

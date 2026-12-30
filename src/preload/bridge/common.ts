@@ -43,7 +43,7 @@ import type {
 } from '../../shared/types'
 
 // Buffer the latest resolved theme tokens so every view (shell, menus, flyouts,
-// popovers, Find bar, Lenore Mini) applies the active accent + surface tokens
+// popovers, Find bar, Lemini) applies the active accent + surface tokens
 // even when main's broadcast lands before the renderer subscribes.
 let themeTokensCache: ThemeTokenPayload | null = null
 ipcRenderer.on('lenore:theme-tokens', (_e, payload: ThemeTokenPayload) => {

@@ -25,6 +25,7 @@ import type {
   MediaToolsState,
   SidebarBgSample,
   MemorySnapshot,
+  PeekState,
   PrivacyPanelState,
   SitePermissionId,
   ShieldSiteRule,
@@ -43,8 +44,8 @@ import type {
 
 /**
  * SEC-01 Phase 2: popup bridge (Shields, extensions menu, downloads popover,
- * find bar, Lenore Mini window). Loaded by popupPreload.ts and also folded
- * into the full shell bridge.
+ * find bar, Lemini and Peek windows). Loaded by popupPreload.ts and also
+ * folded into the full shell bridge.
  */
 export const popupBridge = {
   clearCompletedDownloads: (): Promise<void> =>
@@ -151,6 +152,15 @@ export const popupBridge = {
   findQuery: (text: string): void => ipcRenderer.send('lenore:find-query', String(text ?? '')),
   findStep: (forward: boolean): void =>
     ipcRenderer.send('lenore:find-step', { forward: Boolean(forward) }),
+  getPeekState: (id: string): Promise<PeekState | null> =>
+    ipcRenderer.invoke('lenore:get-peek-state', id),
+  peekAction: (id: string, action: 'expand' | 'lemini' | 'close'): void =>
+    ipcRenderer.send('lenore:peek-action', { id, action }),
+  onPeekState: (cb: (state: PeekState) => void): (() => void) => {
+    const handler = (_e: Electron.IpcRendererEvent, data: PeekState) => cb(data)
+    ipcRenderer.on('lenore:peek-state', handler)
+    return () => ipcRenderer.removeListener('lenore:peek-state', handler)
+  },
   getLenoreMiniState: (id: string): Promise<LenoreMiniState | null> =>
     ipcRenderer.invoke('lenore:get-mini-state', id),
   lenoreMiniAction: (

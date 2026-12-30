@@ -112,7 +112,7 @@ export function useJournalSeason(
 }
 
 /**
- * React hook for views without their own snapshot state (Find bar, Lenore Mini
+ * React hook for views without their own snapshot state (Find bar, Lemini
  * window). Reads the current snapshot once and follows the live stream, so a
  * toggle mid-session or a restart with the setting saved both apply.
  */

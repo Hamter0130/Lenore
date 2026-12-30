@@ -6,7 +6,7 @@ import { setCornerRadius } from './cornerRadius'
  * Applies resolved theme tokens (accent, accent-tinted tab-strip/panel
  * surfaces, the emerald utility scale) to the document root. Every renderer
  * view — the main shell, floating sidebar, flyouts, menus, Shields/Extensions/
- * Downloads popovers, Find bar and Lenore Mini — runs this so chrome follows
+ * Downloads popovers, Find bar and Lemini — runs this so chrome follows
  * the active Space's theme (and its homepage wallpaper palette) live.
  */
 export function applyThemeTokens(payload: ThemeTokenPayload | null | undefined): void {

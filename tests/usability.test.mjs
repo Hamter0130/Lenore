@@ -3,7 +3,7 @@
 // contracts; fake data only.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -284,7 +284,16 @@ test('reduced transparency CSS replaces glass with solid surfaces and keeps focu
   // Focus rings are defined for both modes and applied to sidebar/Settings/Theme Studio.
   assert.match(css, /:root\s*\{\s*--focus-ring: #8ec5ff;\s*\}/)
   assert.match(css, /:root\[data-mode='light'\]\s*\{\s*--focus-ring: #0b4f9c;\s*\}/)
-  assert.match(css, /\.sidebar-panel :focus-visible,[\s\S]{0,400}\.st-shell :focus-visible,\s*\.ts-shell :focus-visible,\s*\.welcome-tour-card :focus-visible\s*\{[^}]*outline: 2px solid var\(--focus-ring/)
+  // Focus rings apply to buttons/links/discrete controls, never text fields
+  // (which keep their own thin, rounded focus treatment).
+  assert.match(
+    css,
+    /\[data-lenore-shell\] :focus-visible:not\(input\):not\(textarea\):not\(select\)[\s\S]{0,600}\.st-shell :focus-visible:not\(input\):not\(textarea\):not\(select\),\s*\.ts-shell :focus-visible:not\(input\):not\(textarea\):not\(select\),\s*\.welcome-tour-card :focus-visible:not\(input\):not\(textarea\):not\(select\)\s*\{[^}]*outline: 2px solid var\(--focus-ring/
+  )
+  assert.doesNotMatch(
+    css,
+    /\[data-lenore-shell\] :focus-visible,\s*\n\.sidebar-shell :focus-visible/
+  )
   // Welcome tour styles exist.
   assert.match(css, /\.welcome-tour-card\s*\{[^}]*background: var\(--popup-bg/)
   assert.match(css, /\.welcome-tour-btn--primary\s*\{[^}]*background: var\(--accent/)
@@ -314,4 +323,149 @@ test('README and download page publish a concise SignPath-ready Code Signing Pol
   assert.match(page, /dl-policy__body/)
   const css = read('website/download.css')
   assert.match(css, /\.dl-policy__body\s*\{/)
+})
+
+// ---------------------------------------------------------------------------
+// Archives: delete one / delete all
+// ---------------------------------------------------------------------------
+
+test('archives expose per-item delete and delete-all wired through the shell IPC policy', async () => {
+  const { IPC_ROLE_POLICIES } = await import('../src/main/ipcPolicies.ts')
+  assert.equal(IPC_ROLE_POLICIES['lenore:delete-archived']?.includes('shell'), true)
+  assert.equal(IPC_ROLE_POLICIES['lenore:clear-archived']?.includes('shell'), true)
+
+  const engine = read('src/main/browserEngine.ts')
+  assert.match(engine, /deleteArchivedTab\(archivedId: string\): void \{[\s\S]{0,260}store\.archivedTabs = next[\s\S]{0,120}storeManager\.scheduleSave\(\)[\s\S]{0,80}this\.broadcastSnapshot\(\)/)
+  assert.match(engine, /clearArchivedTabs\(\): void \{[\s\S]{0,220}store\.archivedTabs = \[\][\s\S]{0,120}storeManager\.scheduleSave\(\)[\s\S]{0,80}this\.broadcastSnapshot\(\)/)
+
+  const main = read('src/main/index.ts')
+  assert.match(main, /handle\('lenore:delete-archived',[\s\S]{0,120}eng\.deleteArchivedTab\(id\)/)
+  assert.match(main, /handle\('lenore:clear-archived', \(\) => eng\.clearArchivedTabs\(\)\)/)
+
+  const bridge = read('src/preload/bridge/shell.ts')
+  assert.match(bridge, /deleteArchivedTab: \(archivedId: string\): Promise<void> =>\s*ipcRenderer\.invoke\('lenore:delete-archived', archivedId\)/)
+  assert.match(bridge, /clearArchivedTabs: \(\): Promise<void> => ipcRenderer\.invoke\('lenore:clear-archived'\)/)
+
+  const settings = read('src/renderer/src/components/SettingsModal.tsx')
+  assert.match(settings, /window\.lenore\.deleteArchivedTab\(item\.id\)/)
+  assert.match(settings, /window\.lenore\.clearArchivedTabs\(\)/)
+  assert.match(settings, /Delete all \{archivedTabs\.length\} archived tabs\?/)
+  assert.match(settings, />\s*<Trash2[^>]*\/> Delete all/)
+  assert.match(settings, />\s*<Trash2[^>]*\/> Delete\s*</)
+})
+
+// ---------------------------------------------------------------------------
+// Peek: separate resizable child window + user-facing Lemini rename
+// ---------------------------------------------------------------------------
+
+test('peek window bounds helper centers a resizable child window and clamps to the work area', async () => {
+  const {
+    PEEK_HEADER_HEIGHT,
+    PEEK_MIN_WIDTH,
+    PEEK_MIN_HEIGHT,
+    PEEK_DEFAULT_RATIO,
+    PEEK_DEFAULT_MAX_WIDTH,
+    PEEK_DEFAULT_MAX_HEIGHT,
+    computePeekWindowBounds
+  } = await import('../src/shared/peekLayout.ts')
+  assert.equal(PEEK_HEADER_HEIGHT, 44)
+  assert.equal(PEEK_MIN_WIDTH, 420)
+  assert.equal(PEEK_MIN_HEIGHT, 320)
+  assert.equal(PEEK_DEFAULT_RATIO, 0.72)
+  assert.equal(PEEK_DEFAULT_MAX_WIDTH, 1120)
+  assert.equal(PEEK_DEFAULT_MAX_HEIGHT, 820)
+
+  const base = computePeekWindowBounds({ x: 0, y: 0, width: 1440, height: 900 })
+  assert.deepEqual(base, { x: 202, y: 126, width: 1037, height: 648 })
+
+  // Large main windows cap the child size but still center it.
+  const capped = computePeekWindowBounds({ x: 0, y: 0, width: 2000, height: 1200 })
+  assert.deepEqual(capped, { x: 440, y: 190, width: 1120, height: 820 })
+
+  // Tiny main windows keep Peek inside the parent bounds with a positive size.
+  const small = computePeekWindowBounds({ x: 0, y: 0, width: 320, height: 240 })
+  assert.deepEqual(small, { x: 0, y: 0, width: 320, height: 240 })
+
+  // A display work area pulls an off-screen default position back on screen.
+  const clamped = computePeekWindowBounds(
+    { x: 100, y: 50, width: 1440, height: 900 },
+    { x: 0, y: 0, width: 1280, height: 720 }
+  )
+  assert.deepEqual(clamped, { x: 243, y: 72, width: 1037, height: 648 })
+})
+
+test('peek is a frameless resizable child window with a popup header and no main-window scrim', async () => {
+  const { IPC_ROLE_POLICIES } = await import('../src/main/ipcPolicies.ts')
+  assert.deepEqual(IPC_ROLE_POLICIES['lenore:get-peek-state'], ['popup'])
+  assert.deepEqual(IPC_ROLE_POLICIES['lenore:peek-action'], ['popup'])
+  assert.equal(IPC_ROLE_POLICIES['lenore:move-peek'], undefined)
+
+  const engine = read('src/main/browserEngine.ts')
+  assert.match(engine, /private peekWindow: BrowserWindow \| null = null/)
+  assert.match(engine, /const windowBounds = computePeekWindowBounds\(mainBounds, workArea\)/)
+  assert.match(engine, /parent: this.mainWin,\s*frame: false,\s*resizable: true,\s*movable: true/)
+  assert.match(engine, /minWidth: PEEK_MIN_WIDTH,\s*minHeight: PEEK_MIN_HEIGHT/)
+  assert.match(engine, /\?mode=peek&id=\$\{id\}/)
+  assert.match(engine, /getPeekState\(id: string\): PeekState \| null/)
+  assert.match(engine, /peekAction\(id: string, action: 'expand' \| 'lemini' \| 'close'\): void/)
+  // An open Peek no longer gates the main shell or its overlays.
+  assert.doesNotMatch(engine, /const hideAll = this\.overlayOpen \|\| this\.peekState\.isOpen/)
+  assert.doesNotMatch(engine, /computePeekLayout|clampPeekOffset|movePeek\(/)
+
+  const main = read('src/main/index.ts')
+  assert.match(main, /handle\('lenore:get-peek-state',[\s\S]{0,120}eng\.getPeekState\(id\)/)
+  assert.match(main, /on\('lenore:peek-action',[\s\S]{0,420}eng\.peekAction\(id, action\)/)
+  assert.doesNotMatch(main, /lenore:move-peek/)
+
+  const bridge = read('src/preload/bridge/popup.ts')
+  assert.match(bridge, /getPeekState: \(id: string\): Promise<PeekState \| null> =>\s*ipcRenderer\.invoke\('lenore:get-peek-state', id\)/)
+  assert.match(bridge, /peekAction: \(id: string, action: 'expand' \| 'lemini' \| 'close'\): void =>\s*ipcRenderer\.send\('lenore:peek-action', \{ id, action \}\)/)
+  assert.match(bridge, /onPeekState: \(cb: \(state: PeekState\) => void\): \(\(\) => void\) => \{[\s\S]{0,220}ipcRenderer\.on\('lenore:peek-state', handler\)/)
+  assert.doesNotMatch(read('src/preload/bridge/shell.ts'), /movePeek|lenore:move-peek/)
+
+  const app = read('src/renderer/src/App.tsx')
+  assert.equal(existsSync(join(root, 'src/renderer/src/components/PeekFrame.tsx')), false)
+  assert.match(app, /import \{ PeekView \} from '\.\/components\/PeekView'/)
+  assert.match(app, /if \(mode === 'peek' && lenoreMiniId\) \{\s*return <PeekView id=\{lenoreMiniId\} \/>/)
+  assert.doesNotMatch(app, /PeekFrame/)
+
+  const header = read('src/renderer/src/components/PeekView.tsx')
+  assert.match(header, /data-peek-header/)
+  assert.match(header, /h-11[^"]*drag-region/)
+  assert.match(header, /window\.lenore\.getPeekState\(id\)/)
+  assert.match(header, /window\.lenore\.onPeekState/)
+  assert.match(header, /window\.lenore\.peekAction\(id, action\)/)
+  assert.match(header, /act\('lemini'\)/)
+  assert.match(header, /act\('expand'\)/)
+  assert.match(header, /act\('close'\)/)
+  assert.match(header, /Pop out to a Lemini window/)
+  // No full-window scrim or blur sits over the main page anymore.
+  assert.doesNotMatch(header, /fixed inset-0|bg-black\/|backdrop-blur/)
+})
+
+test('user-facing copy says Lemini while internal Lenore Mini identifiers stay stable', () => {
+  const shortcut = read('src/shared/shortcutRegistry.ts')
+  assert.match(shortcut, /id: 'lenore-mini',\s*label: 'Open Lemini'/)
+  assert.match(shortcut, /description: 'Open a compact Lemini browser window\.'/)
+
+  const settings = read('src/renderer/src/components/SettingsModal.tsx')
+  assert.match(settings, /title="Open external links in Lemini"/)
+  assert.match(settings, /open in a Lemini window/)
+  assert.doesNotMatch(settings, /Lenore Mini/)
+
+  assert.match(read('src/renderer/src/components/LenoreMiniView.tsx'), /placeholder="Lemini URL\.\.\."/)
+  assert.match(read('src/renderer/src/components/AirTrafficModal.tsx'), /res\.lenoreMini \? '\(Lemini\)' : '\(Main Tab\)'/)
+  assert.match(read('src/renderer/src/components/CommandBar.tsx'), /Alt\+Enter: Lemini/)
+  assert.match(read('src/renderer/src/App.tsx'), /Lemini Window/)
+
+  assert.match(read('README.md'), /Command Bar, Lemini, Peek/)
+  assert.doesNotMatch(read('README.md'), /Lenore Mini/)
+  assert.match(read('package.json'), /Command Bar, Lemini, Peek/)
+  assert.doesNotMatch(read('package.json'), /Lenore Mini/)
+
+  // Internal names are intentionally unchanged so saved state and IPC stay compatible.
+  assert.match(shortcut, /'lenore-mini': \['Ctrl\+Alt\+N'\]/)
+  assert.match(read('src/main/browserEngine.ts'), /async openLenoreMini\(/)
+  assert.match(read('src/preload/bridge/shell.ts'), /openLenoreMini: \(url\?: string, spaceId\?: string\)/)
+  assert.match(read('src/preload/bridge/popup.ts'), /getLenoreMiniState/)
 })

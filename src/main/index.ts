@@ -1052,6 +1052,10 @@ function registerIpc(eng: BrowserEngine): void {
   on('lenore:tab-drag-start', (_e, tabId: string) => eng.beginTabDrag(tabId))
   on('lenore:tab-drag-end', () => eng.endTabDrag())
   handle('lenore:restore-archived', (_e, id: string) => eng.restoreArchivedTab(id))
+  handle('lenore:delete-archived', (_e, id: string) => {
+    if (typeof id === 'string' && id) eng.deleteArchivedTab(id)
+  })
+  handle('lenore:clear-archived', () => eng.clearArchivedTabs())
   handle('lenore:hibernate-inactive', () => eng.hibernateInactiveTabs())
   on('lenore:hibernate-tab', (_e, tabId: string) => eng.hibernateTab(tabId))
 
@@ -1082,10 +1086,20 @@ function registerIpc(eng: BrowserEngine): void {
   on('lenore:delete-folder', (_e, folderId: string) => eng.deleteFolder(folderId))
   on('lenore:move-folder', (_e, { folderId, target }) => eng.moveFolder(folderId, target))
 
-  // Peek & Lenore Mini
+  // Peek & Lemini
   handle('lenore:open-peek', (_e, { url, sourceTabId }) => eng.openPeek(url, sourceTabId))
   on('lenore:close-peek', () => eng.closePeek())
   handle('lenore:expand-peek', () => eng.expandPeekToTab())
+  handle('lenore:get-peek-state', (_e, id: unknown) =>
+    typeof id === 'string' ? eng.getPeekState(id) : null
+  )
+  on('lenore:peek-action', (_e, payload: { id?: unknown; action?: unknown } | null) => {
+    if (!payload || typeof payload !== 'object') return
+    const id = typeof payload.id === 'string' ? payload.id : ''
+    const action = payload.action
+    if (!id || (action !== 'expand' && action !== 'lemini' && action !== 'close')) return
+    eng.peekAction(id, action)
+  })
   handle('lenore:open-mini', (_e, opts) => eng.openLenoreMini(opts?.url, opts?.spaceId))
   handle('lenore:get-mini-state', (_e, id: string) => eng.getLenoreMiniState(id))
   on('lenore:mini-action', (_e, { id, action, url }) =>

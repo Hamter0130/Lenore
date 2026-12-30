@@ -699,8 +699,8 @@ export const PrivacyPanel: React.FC<PrivacyPanelProps> = ({ accent, onClose }) =
                   <span className="text-zinc-500">·</span>
                   <span data-privacy-fingerprint-scope>
                     {privacy.fingerprintMode === 'extreme'
-                      ? 'Applies to tabs, Peek previews, Lenore Mini and Easel captures. Extreme also alters AudioContext/analyser output, screen metrics, timezone and text measurements; it can break media players, CAPTCHAs and date/time pickers.'
-                      : 'Applies to tabs, Peek previews, Lenore Mini and Easel captures. AudioContext, screen, timezone/locale and fonts are intentionally left untouched.'}
+                      ? 'Applies to tabs, Peek previews, Lemini and Easel captures. Extreme also alters AudioContext/analyser output, screen metrics, timezone and text measurements; it can break media players, CAPTCHAs and date/time pickers.'
+                      : 'Applies to tabs, Peek previews, Lemini and Easel captures. AudioContext, screen, timezone/locale and fonts are intentionally left untouched.'}
                   </span>
                 </div>
               </Section>

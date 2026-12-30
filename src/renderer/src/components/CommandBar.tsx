@@ -89,7 +89,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
         id: 'go-direct',
         kind: 'navigate',
         title: looksLikeUrl ? `Open ${query.trim()}` : `Search "${query.trim()}"`,
-        subtitle: 'Enter: New Tab · Shift+Enter: Peek · Alt+Enter: Lenore Mini',
+        subtitle: 'Enter: New Tab · Shift+Enter: Peek · Alt+Enter: Lemini',
         badge: looksLikeUrl ? 'URL' : 'Search',
         icon: looksLikeUrl ? (
           <Globe className="w-4 h-4 text-sky-400" />
@@ -166,7 +166,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
       {
         id: 'act-lenore-mini',
         kind: 'action',
-        title: 'Open Lenore Mini Window',
+        title: 'Open Lemini Window',
         subtitle: 'Lightweight disposable mini-window (Alt+Ctrl+N)',
         badge: 'Action',
         icon: <ExternalLink className="w-4 h-4 text-cyan-300" />,
@@ -573,7 +573,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
               <Eye className="w-3 h-3" /> Shift+Enter: Peek
             </span>
             <span className="flex items-center gap-1">
-              <ExternalLink className="w-3 h-3" /> Alt+Enter: Lenore Mini
+              <ExternalLink className="w-3 h-3" /> Alt+Enter: Lemini
             </span>
           </div>
           <span>Spotlight Launcher</span>

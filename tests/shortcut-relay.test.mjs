@@ -2,7 +2,7 @@
 // sandboxed page preload relays only trusted keydown events, DevTools is no
 // longer relayed (main's before-input-event owns F12 / Ctrl+Shift+I), iframes
 // stay excluded, popups never relay, and real key presses still work in tabs,
-// Peek and Lenore Mini.
+// Peek and Lemini.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -82,7 +82,7 @@ test('DevTools is not relayed from pages; main before-input-event still owns F12
   )
 })
 
-test('tab, Peek and Lenore Mini page views all handle real key presses in main', () => {
+test('tab, Peek and Lemini page views all handle real key presses in main', () => {
   const engine = read('src/main/browserEngine.ts')
   const tabAt = engine.indexOf("wc.on('before-input-event'")
   assert.ok(tabAt >= 0 && engine.slice(tabAt, tabAt + 600).includes('runShortcutFromInput'))

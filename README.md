@@ -1,6 +1,6 @@
 # Lenore
 
-Lenore is an ultra-lean, privacy-first Chromium browser for Windows, built on castLabs Electron for Content Security (ECS). It ships with built-in uBlock Origin, a Three-Tier Sidebar, Spaces, a Command Bar, Lenore Mini, Peek, Air Traffic Control, Boosts, Easels and a local-only password vault — in a dark frosted-glass interface.
+Lenore is an ultra-lean, privacy-first Chromium browser for Windows, built on castLabs Electron for Content Security (ECS). It ships with built-in uBlock Origin, a Three-Tier Sidebar, Spaces, a Command Bar, Lemini, Peek, Air Traffic Control, Boosts, Easels and a local-only password vault — in a dark frosted-glass interface.
 
 ## Privacy posture
 

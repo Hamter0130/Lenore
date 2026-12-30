@@ -6,7 +6,7 @@ import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
  *
  * Roles are bound to the exact WebContents that main created for a view, not
  * to a BrowserWindow. That matters because one BrowserWindow can host several
- * trust levels: the Lenore Mini window runs the shell preload (role `popup`)
+ * trust levels: the Lemini window runs the shell preload (role `popup`)
  * while its embedded page view runs the sandboxed webview preload (role
  * `page`). Resolving through BrowserWindow.fromWebContents() would collapse
  * those two into a single role, so every view registers its own WebContents at
@@ -14,7 +14,7 @@ import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
  *
  * - `shell`           main browser window (full `window.lenore` bridge)
  * - `overlay`         floating sidebar, docked sidebar flyout, tab-group menu
- * - `popup`           Shields / extensions / downloads / find bar, Lenore Mini window
+ * - `popup`           Shields / extensions / downloads / find bar, Lemini window
  * - `extension-popup` extension popup view (uses per-WebContents `wc.ipc`, never ipcMain)
  * - `page`            sandboxed web pages (webViewPreload: tabs, peek, mini page, capture)
  * - `vault-auth`      password-manager auth window (dedicated preload, vault-auth:* only)

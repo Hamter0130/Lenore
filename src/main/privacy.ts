@@ -144,7 +144,7 @@ export function buildPrivacyServices(input: PrivacyServiceInputs): PrivacyServic
       name: 'Spellcheck downloads',
       status: 'Disabled',
       reason:
-        'The spellchecker is disabled on every Space session and on every internal view (tabs, shell, Shields, Peek, Lenore Mini), so no dictionary is downloaded.',
+        'The spellchecker is disabled on every Space session and on every internal view (tabs, shell, Shields, Peek, Lemini), so no dictionary is downloaded.',
       controlledBy: 'Fixed by Lenore'
     },
     {
@@ -223,8 +223,8 @@ export function buildPrivacyServices(input: PrivacyServiceInputs): PrivacyServic
       reason:
         shieldsOn && settings.shieldsBlockFingerprinting !== false
           ? normalizeFingerprintMode(settings.shieldsFingerprintMode) === 'extreme'
-            ? 'Extreme tier: deterministic per-session noise is injected before page scripts run in tabs, Peek previews, Lenore Mini and Easel captures for canvas readback, WebGL, hardware hints, plugins, AudioContext/analyser, screen metrics, timezone and text measurements. Apps that rely on media playback, CAPTCHAs, date/time pickers or exact text metrics may break; switch back to Standard in Settings and reload.'
-            : 'Standard tier: deterministic per-session noise is injected before page scripts run in tabs, Peek previews, Lenore Mini and Easel captures for canvas readback, WebGL vendor/renderer strings and readPixels, hardware concurrency/memory hints, plugin subsets and native-code masking. AudioContext, screen, timezone/locale and fonts are not altered.'
+            ? 'Extreme tier: deterministic per-session noise is injected before page scripts run in tabs, Peek previews, Lemini and Easel captures for canvas readback, WebGL, hardware hints, plugins, AudioContext/analyser, screen metrics, timezone and text measurements. Apps that rely on media playback, CAPTCHAs, date/time pickers or exact text metrics may break; switch back to Standard in Settings and reload.'
+            : 'Standard tier: deterministic per-session noise is injected before page scripts run in tabs, Peek previews, Lemini and Easel captures for canvas readback, WebGL vendor/renderer strings and readPixels, hardware concurrency/memory hints, plugin subsets and native-code masking. AudioContext, screen, timezone/locale and fonts are not altered.'
           : 'Switched off in Settings → Lenore Shields.',
       controlledBy: 'Settings → Lenore Shields (Standard / Extreme); per-site in the Shields panel'
     },

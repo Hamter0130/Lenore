@@ -8729,7 +8729,7 @@ select.lenore-field option {
   color: var(--jn-moss);
 }
 
-/* --- Popup views (Shields, Downloads, Extensions, Find, Lenore Mini) ---- */
+/* --- Popup views (Shields, Downloads, Extensions, Find, Lemini) ---- */
 [data-ui-skin='journal'] [data-shields-popup],
 [data-ui-skin='journal'] [data-downloads-popup],
 [data-ui-skin='journal'] [data-extensions-menu-popup] {
@@ -15329,15 +15329,18 @@ select.lenore-field option {
   --focus-ring: #9ecbff;
 }
 
-[data-lenore-shell] :focus-visible,
-.sidebar-shell :focus-visible,
-.sidebar-panel :focus-visible,
-.floating-sidebar-panel :focus-visible,
-.lenore-sheet :focus-visible,
-.lenore-sheet-scrim :focus-visible,
-.st-shell :focus-visible,
-.ts-shell :focus-visible,
-.welcome-tour-card :focus-visible {
+/* Text fields keep their own rounded focus styles (pills, underlined inputs,
+   contenteditable boxes); the ring applies to buttons, links and other
+   discrete controls so inputs never get a square inner outline. */
+[data-lenore-shell] :focus-visible:not(input):not(textarea):not(select):not([contenteditable='true']),
+.sidebar-shell :focus-visible:not(input):not(textarea):not(select),
+.sidebar-panel :focus-visible:not(input):not(textarea):not(select),
+.floating-sidebar-panel :focus-visible:not(input):not(textarea):not(select),
+.lenore-sheet :focus-visible:not(input):not(textarea):not(select),
+.lenore-sheet-scrim :focus-visible:not(input):not(textarea):not(select),
+.st-shell :focus-visible:not(input):not(textarea):not(select),
+.ts-shell :focus-visible:not(input):not(textarea):not(select),
+.welcome-tour-card :focus-visible:not(input):not(textarea):not(select) {
   outline: 2px solid var(--focus-ring, #8ec5ff) !important;
   outline-offset: 2px !important;
 }

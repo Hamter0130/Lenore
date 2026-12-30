@@ -155,7 +155,7 @@ import { SidebarFlyoutView } from './components/SidebarFlyoutView'
 import { HomePage } from './components/HomePage'
 import { LenoreMiniView } from './components/LenoreMiniView'
 import { PasswordsSheet } from './components/PasswordsSheet'
-import { PeekFrame } from './components/PeekFrame'
+import { PeekView } from './components/PeekView'
 import { DrmOptInCard } from './components/DrmOptInCard'
 import { FirstRunWizard } from './components/FirstRunWizard'
 import { formatShortcutHint } from '../../shared/shortcutRegistry'
@@ -217,6 +217,10 @@ export function App(): React.ReactElement {
   const searchParams = useMemo(() => new URLSearchParams(window.location.search), [])
   const mode = searchParams.get('mode')
   const lenoreMiniId = searchParams.get('id')
+
+  if (mode === 'peek' && lenoreMiniId) {
+    return <PeekView id={lenoreMiniId} />
+  }
 
   if (mode === 'lenore-mini' && lenoreMiniId) {
     return <LenoreMiniView id={lenoreMiniId} />
@@ -1390,7 +1394,7 @@ const MainBrowserShell: React.FC = () => {
             )}
           </div>
 
-          {/* Right Tools: Store install, pinned extensions, Zap, Boosts, Lenore Mini, Shields, Window Controls.
+          {/* Right Tools: Store install, pinned extensions, Zap, Boosts, Lemini, Shields, Window Controls.
               shrink-0 + whitespace-nowrap on every fixed control so Shields and
               the window controls can never be truncated; the pinned strip
               measures the header and caps itself instead. */}
@@ -1458,7 +1462,7 @@ const MainBrowserShell: React.FC = () => {
                 void window.lenore.openLenoreMini(activeTab?.url || undefined, activeSpace.id)
               }
               className="lnr-chrome-btn p-1.5 rounded-lg shrink-0 transition"
-              title={`Lenore Mini Window (${formatShortcutHint('Alt+Ctrl+N')})`}
+              title={`Lemini Window (${formatShortcutHint('Alt+Ctrl+N')})`}
             >
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
@@ -1629,9 +1633,6 @@ const MainBrowserShell: React.FC = () => {
           {activeIsHome && journalUiEnabled && <JournalSheetDecor />}
         </div>
       </div>
-
-      {/* Peek Overlay Header */}
-      <PeekFrame peek={snapshot.peek} spaceId={activeSpace.id} />
 
       {/* Tab drag-to-edge drop-zone indicator: the page area is covered by
           native views, so the only chrome the shell can draw this over is the

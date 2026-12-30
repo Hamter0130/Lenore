@@ -6,7 +6,7 @@ import { popupBridge } from './bridge/popup'
 
 /**
  * SEC-01 Phase 2: bridge for popup views (Shields, extensions menu, downloads
- * popover, find bar, Lenore Mini window). Exposes only the common + popup
+ * popover, find bar, Lemini window). Exposes only the common + popup
  * methods; shell-only and overlay-only methods are not defined on this object.
  *
  * `updateSettings` is scoped to the popup keys (the Shields third-party cookie

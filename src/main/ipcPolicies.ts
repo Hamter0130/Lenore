@@ -29,7 +29,7 @@ const SHELL_POPUP: Policy = ['shell', 'popup']
 /** Overlay views only (the shell posts the same messages for popups it owns). */
 const OVERLAY_ONLY: Policy = ['overlay']
 
-/** Popup views only (Lenore Mini window). */
+/** Popup views only (Lemini and Peek windows). */
 const POPUP_ONLY: Policy = ['popup']
 
 /** Sandboxed web-page preload only. */
@@ -95,6 +95,8 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'lenore:tab-drag-start': SHELL_OVERLAY,
   'lenore:tab-drag-end': SHELL_OVERLAY,
   'lenore:restore-archived': SHELL,
+  'lenore:delete-archived': SHELL,
+  'lenore:clear-archived': SHELL,
   'lenore:hibernate-inactive': SHELL,
   'lenore:hibernate-tab': SHELL,
 
@@ -110,13 +112,16 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'lenore:delete-folder': SHELL_OVERLAY,
   'lenore:move-folder': SHELL_OVERLAY,
 
-  // Peek & Lenore Mini (a page preload can request a peek via webview-peek;
-  // the invoke handlers themselves are driven by the shell UI only)
+  // Peek & Lemini (a page preload can request a peek via webview-peek; the
+  // shell opens/closes the floating windows, while each window's own header
+  // drives its state and actions through the popup bridge)
   'lenore:open-peek': SHELL,
   'lenore:close-peek': SHELL,
   'lenore:expand-peek': SHELL,
+  'lenore:get-peek-state': POPUP_ONLY, // Peek window header (role: popup)
+  'lenore:peek-action': POPUP_ONLY,
   'lenore:open-mini': SHELL,
-  'lenore:get-mini-state': POPUP_ONLY, // Lenore Mini window (role: popup)
+  'lenore:get-mini-state': POPUP_ONLY, // Lemini window header (role: popup)
   'lenore:mini-action': POPUP_ONLY,
 
   // WebView preload relays: sandboxed page views only.

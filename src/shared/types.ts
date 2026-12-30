@@ -967,7 +967,7 @@ export interface BrowserSettings {
   splitRatio: number
   /** Search engine URL template (%s) */
   searchEngineUrl: string
-  /** Open external protocol links in a Lenore Mini window unless matched by Air Traffic Control */
+  /** Open external protocol links in a Lemini window unless matched by Air Traffic Control */
   defaultLenoreMiniForExternal: boolean
   /**
    * Arc-style Peek for links inside pages: Shift+Click opens the link in the
@@ -1133,10 +1133,14 @@ export interface ProcessStats {
 
 export interface PeekState {
   isOpen: boolean
+  /** Identifies the floating Peek window whose header is asking for state. */
+  id: string
   url: string
   title: string
   isLoading: boolean
   sourceTabId: string | null
+  /** Space whose session the preview runs in. */
+  spaceId: string
 }
 
 export interface LenoreMiniState {

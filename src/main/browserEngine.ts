@@ -95,6 +95,12 @@ import {
 } from '../shared/themes'
 import { THEME_TOKEN_CHANNEL, buildThemeTokens, paletteFromTheme } from '../shared/themeTokens'
 import { stripTrackingParams } from '../shared/privacy'
+import {
+  PEEK_HEADER_HEIGHT,
+  PEEK_MIN_HEIGHT,
+  PEEK_MIN_WIDTH,
+  computePeekWindowBounds
+} from '../shared/peekLayout'
 import { diffCollection } from '../shared/collectionDelta'
 import {
   canSleepTab,
@@ -584,13 +590,17 @@ export class BrowserEngine {
   private silentUnloadChecks = new Map<string, Promise<boolean>>()
   /** Guards the 15-second maintenance pass against overlapping slow probes. */
   private maintenanceInFlight = false
+  /** Floating frameless child window that hosts the Peek header and page view. */
+  private peekWindow: BrowserWindow | null = null
   private peekView: WebContentsView | null = null
   private peekState: PeekState = {
     isOpen: false,
+    id: '',
     url: '',
     title: '',
     isLoading: false,
-    sourceTabId: null
+    sourceTabId: null,
+    spaceId: ''
   }
   private lenoreMiniWindows = new Map<string, LenoreMiniEntry>()
   private contentBounds: Rectangle = { ...DEFAULT_CONTENT_BOUNDS }
@@ -3752,8 +3762,7 @@ export class BrowserEngine {
       return (
         this.memoryWatchFloating &&
         this.sidebarOverlayPresent &&
-        !this.overlayOpen &&
-        !this.peekState.isOpen
+        !this.overlayOpen
       )
     }
     return this.memoryWatchShell
@@ -3923,15 +3932,13 @@ export class BrowserEngine {
     let visible = false
     if (isActive && alive && entry && wc) {
       let pane: Rectangle | null = null
-      if (this.peekHtmlFullscreen) {
-        pane = null
-      } else if (this.htmlFullscreenTabId) {
+      if (this.htmlFullscreenTabId) {
         if (this.htmlFullscreenTabId === tabId) {
           const [cw, ch] = win.getContentSize()
           pane = { x: 0, y: 0, width: cw, height: ch }
         }
       } else {
-        const hideAll = this.overlayOpen || this.peekState.isOpen || this.shellPopupOpen
+        const hideAll = this.overlayOpen || this.shellPopupOpen
         if (!hideAll) {
           const splitPair = this.getSplitPair()
           if (splitPair) {
@@ -4885,7 +4892,7 @@ export class BrowserEngine {
     // fullscreen. The window flips to fullscreen just before the page emits
     // enter-html-full-screen, so ignore updates whenever the window is
     // fullscreen too, otherwise the windowed layout is overwritten.
-    if (this.htmlFullscreenTabId || this.peekHtmlFullscreen) return
+    if (this.htmlFullscreenTabId) return
     if (this.mainWin && !this.mainWin.isDestroyed() && this.mainWin.isFullScreen()) return
     this.contentBounds = {
       x: Math.max(0, Math.round(bounds.x)),
@@ -4948,23 +4955,6 @@ export class BrowserEngine {
     if (!this.mainWin || this.mainWin.isDestroyed()) return
     const store = storeManager.get()
 
-    if (this.peekHtmlFullscreen && this.peekView) {
-      const [width, height] = this.mainWin.getContentSize()
-      for (const entry of this.views.values()) entry.view.setVisible(false)
-      if (!this.mainWin.contentView.children.includes(this.peekView)) {
-        this.mainWin.contentView.addChildView(this.peekView)
-      }
-      this.peekView.setBounds({ x: 0, y: 0, width, height })
-      this.peekView.setVisible(true)
-      // Peek fullscreen has no exit affordance; any tab-fullscreen overlay goes.
-      this.drmOptInView?.setVisible(false)
-      this.syncFullscreenExitOverlay(false)
-      this.syncFloatingSidebar()
-      this.syncDockedSidebarFlyout()
-      this.notifyAutofillLayout()
-      return
-    }
-
     if (this.htmlFullscreenTabId) {
       const fullscreenEntry = this.views.get(this.htmlFullscreenTabId)
       if (fullscreenEntry) {
@@ -4984,7 +4974,6 @@ export class BrowserEngine {
             entry.view.setVisible(false)
           }
         }
-        this.peekView?.setVisible(false)
         this.drmOptInView?.setVisible(false)
         // Attach / raise the top-centre exit button above the fullscreen page.
         this.syncFullscreenExitOverlay(true)
@@ -4998,7 +4987,7 @@ export class BrowserEngine {
     }
 
     const activeTab = store.tabs.find((t) => t.id === store.activeTabId)
-    const hideAll = this.overlayOpen || this.peekState.isOpen || this.shellPopupOpen
+    const hideAll = this.overlayOpen || this.shellPopupOpen
     const splitPair = hideAll ? null : this.getSplitPair()
     // Native page views: one per pane in split view, otherwise the active tab.
     const panes: Array<{ tabId: string; bounds: Rectangle }> = []
@@ -5038,54 +5027,32 @@ export class BrowserEngine {
       entry.view.setVisible(false)
     }
 
-    if (this.peekView) {
-      if (this.peekState.isOpen && !this.overlayOpen) {
-        const winBounds = this.mainWin.getContentBounds()
-        const marginX = Math.max(60, Math.round(winBounds.width * 0.11))
-        const marginY = Math.max(54, Math.round(winBounds.height * 0.1))
-        const peekHeaderHeight = 44
-        const peekRect: Rectangle = {
-          x: marginX,
-          y: marginY + peekHeaderHeight,
-          width: Math.max(360, winBounds.width - marginX * 2),
-          height: Math.max(260, winBounds.height - marginY * 2 - peekHeaderHeight)
-        }
-        if (!this.mainWin.contentView.children.includes(this.peekView)) {
-          this.mainWin.contentView.addChildView(this.peekView)
-        }
-        this.peekView.setBounds(peekRect)
-        this.peekView.setVisible(true)
-      } else {
-        this.peekView.setVisible(false)
-      }
-    }
-
     if (this.extensionPopupState.isOpen && this.extensionPopupView) {
       this.layoutExtensionPopup()
     }
     if (this.shieldsPopupState.isOpen && this.shieldsPopupView) {
-      if (this.peekState.isOpen || this.overlayOpen) {
+      if (this.overlayOpen) {
         this.shieldsPopupView.setVisible(false)
       } else {
         this.layoutShieldsPopup()
       }
     }
     if (this.extensionsMenuState.isOpen && this.extensionsMenuView) {
-      if (this.peekState.isOpen || this.overlayOpen) {
+      if (this.overlayOpen) {
         this.extensionsMenuView.setVisible(false)
       } else {
         this.layoutExtensionsMenu()
       }
     }
     if (this.downloadsPopupState.isOpen && this.downloadsPopupView) {
-      if (this.peekState.isOpen || this.overlayOpen) {
+      if (this.overlayOpen) {
         this.downloadsPopupView.setVisible(false)
       } else {
         this.layoutDownloadsPopup()
       }
     }
     if (this.findBarView) {
-      if (!this.findBarOpen || this.peekState.isOpen || this.overlayOpen || this.peekHtmlFullscreen) {
+      if (!this.findBarOpen || this.overlayOpen) {
         this.findBarView.setVisible(false)
       } else {
         this.layoutFindBar()
@@ -5119,7 +5086,7 @@ export class BrowserEngine {
       this.broadcastSnapshot()
     }
     if (this.findBarOpen && this.findBarView) {
-      if (this.peekState.isOpen || this.overlayOpen || this.peekHtmlFullscreen) this.findBarView.setVisible(false)
+      if (this.overlayOpen) this.findBarView.setVisible(false)
       else this.layoutFindBar()
     }
     if (this.drmOptInState) this.syncDrmOptInCard()
@@ -5151,14 +5118,6 @@ export class BrowserEngine {
       const entry = this.views.get(tabId)
       if (entry && !entry.view.webContents.isDestroyed()) {
         void entry.view.webContents
-          .executeJavaScript('document.exitFullscreen?.().catch(() => {})')
-          .catch(() => {})
-      }
-    }
-    if (this.peekHtmlFullscreen) {
-      this.peekHtmlFullscreen = false
-      if (this.peekView && !this.peekView.webContents.isDestroyed()) {
-        void this.peekView.webContents
           .executeJavaScript('document.exitFullscreen?.().catch(() => {})')
           .catch(() => {})
       }
@@ -5220,10 +5179,10 @@ export class BrowserEngine {
           .executeJavaScript('document.exitFullscreen?.().catch(() => {})')
           .catch(() => {})
       }
-      if (this.mainWin && !this.mainWin.isDestroyed() && this.mainWin.isFullScreen()) {
-        this.mainWin.setFullScreen(false)
+      if (this.peekWindow && !this.peekWindow.isDestroyed() && this.peekWindow.isFullScreen()) {
+        this.peekWindow.setFullScreen(false)
       }
-      this.syncVisibleViews()
+      this.layoutPeekView()
       return true
     }
     return false
@@ -6897,9 +6856,7 @@ export class BrowserEngine {
       if (
         !this.overlayOpen &&
         !this.shellPopupOpen &&
-        !this.peekState.isOpen &&
-        !this.htmlFullscreenTabId &&
-        !this.peekHtmlFullscreen
+        !this.htmlFullscreenTabId
       ) {
         this.ensureDockedFlyoutView()
       }
@@ -6908,9 +6865,7 @@ export class BrowserEngine {
     if (
       this.overlayOpen ||
       this.shellPopupOpen ||
-      this.peekState.isOpen ||
-      this.htmlFullscreenTabId ||
-      this.peekHtmlFullscreen
+      this.htmlFullscreenTabId
     ) {
       this.hideDockedSidebarFlyoutView()
     } else {
@@ -7038,9 +6993,7 @@ export class BrowserEngine {
     if (
       this.overlayOpen ||
       this.shellPopupOpen ||
-      this.peekState.isOpen ||
-      this.htmlFullscreenTabId ||
-      this.peekHtmlFullscreen
+      this.htmlFullscreenTabId
     ) {
       this.hideDockedSidebarFlyoutView()
       return
@@ -7112,8 +7065,8 @@ export class BrowserEngine {
     if (!this.mainWin || this.mainWin.isDestroyed()) return
     const target = normalizeTabGroupMenuTarget(raw)
     if (!target) return
-    // Not over a modal scrim, a tab peek or an HTML-fullscreen video.
-    if (this.overlayOpen || this.peekState.isOpen || this.htmlFullscreenTabId || this.peekHtmlFullscreen) {
+    // Not over a modal scrim or an HTML-fullscreen video.
+    if (this.overlayOpen || this.htmlFullscreenTabId) {
       return
     }
     const [winWidth, winHeight] = this.getWindowContentSize()
@@ -7288,7 +7241,7 @@ export class BrowserEngine {
     const view = this.tabGroupMenuView
     if (!this.tabGroupMenuState || !view || view.webContents.isDestroyed()) return
     if (!this.mainWin || this.mainWin.isDestroyed()) return
-    if (this.overlayOpen || this.peekState.isOpen || this.peekHtmlFullscreen) {
+    if (this.overlayOpen) {
       this.closeTabGroupMenu(false)
       return
     }
@@ -7442,7 +7395,7 @@ export class BrowserEngine {
 
   /**
    * Syncs the overlay with the current fullscreen state. `active` is true only
-   * while a tab page is in HTML fullscreen (not Peek / Lenore Mini): the view
+   * while a tab page is in HTML fullscreen (not Peek / Lemini): the view
    * is created, attached as the topmost child view above the page and polled
    * against the OS cursor; otherwise it is torn down.
    */
@@ -7671,7 +7624,6 @@ export class BrowserEngine {
     if (!view || view.webContents.isDestroyed()) return false
     // Paused while the floating sidebar is hidden or closed.
     if (!this.sidebarOverlayPresent || !view.getVisible()) return false
-    if (this.peekState.isOpen) return false
     const theme = this.sidebarBgTheme()
     if (theme === null) return false
     // Frosted only: when Windows asks for reduced transparency the Frostpane
@@ -7920,9 +7872,7 @@ export class BrowserEngine {
     const visible =
       revealed &&
       (!this.overlayOpen || this.floatingSidebarPreview) &&
-      !this.htmlFullscreenTabId &&
-      !this.peekHtmlFullscreen &&
-      !this.peekState.isOpen
+      !this.htmlFullscreenTabId
     if (!visible) {
       // A flyout can never stay open while the overlay itself is hidden; clear
       // the slack so the next reveal starts from the plain panel width.
@@ -8490,7 +8440,7 @@ export class BrowserEngine {
     const store = storeManager.get()
     const tab = store.tabs.find((t) => t.id === store.activeTabId)
     const entry = tab ? this.views.get(tab.id) : undefined
-    const pageVisible = !this.overlayOpen && !this.shellPopupOpen && !this.peekState.isOpen
+    const pageVisible = !this.overlayOpen && !this.shellPopupOpen
     if (entry && pageVisible && !entry.view.webContents.isDestroyed()) {
       entry.view.webContents.focus()
     } else {
@@ -9193,6 +9143,25 @@ export class BrowserEngine {
     })
   }
 
+  /** Permanently removes one archived tab without restoring it. */
+  deleteArchivedTab(archivedId: string): void {
+    const store = storeManager.get()
+    const next = store.archivedTabs.filter((a) => a.id !== archivedId)
+    if (next.length === store.archivedTabs.length) return
+    store.archivedTabs = next
+    storeManager.scheduleSave()
+    this.broadcastSnapshot()
+  }
+
+  /** Permanently removes every archived tab. */
+  clearArchivedTabs(): void {
+    const store = storeManager.get()
+    if (store.archivedTabs.length === 0) return
+    store.archivedTabs = []
+    storeManager.scheduleSave()
+    this.broadcastSnapshot()
+  }
+
   // Spaces & Themes
   async switchSpace(spaceId: string): Promise<void> {
     this.closeExtensionPopup(false)
@@ -9868,7 +9837,52 @@ export class BrowserEngine {
     }
   }
 
-  // Peek Overlay
+  /** Keeps the embedded Peek page below the 44px header, or full-bleed in HTML fullscreen. */
+  private layoutPeekView(): void {
+    const win = this.peekWindow
+    const view = this.peekView
+    if (!win || win.isDestroyed() || !view) return
+    const [width, height] = win.getContentSize()
+    if (this.peekHtmlFullscreen) {
+      view.setBounds({ x: 0, y: 0, width, height })
+    } else {
+      view.setBounds({
+        x: 0,
+        y: PEEK_HEADER_HEIGHT,
+        width,
+        height: Math.max(100, height - PEEK_HEADER_HEIGHT)
+      })
+    }
+  }
+
+  /** Emits the Peek window's current state to its header and the main shell snapshot. */
+  private emitPeekState(): void {
+    const win = this.peekWindow
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send('lenore:peek-state', { ...this.peekState })
+    }
+    this.broadcastSnapshot()
+  }
+
+  private resetPeekState(): void {
+    this.peekState = {
+      isOpen: false,
+      id: '',
+      url: '',
+      title: '',
+      isLoading: false,
+      sourceTabId: null,
+      spaceId: ''
+    }
+    this.peekHtmlFullscreen = false
+  }
+
+  /**
+   * Floats Peek in its own frameless, resizable child window over the main
+   * window, so the page behind stays visible and live instead of being hidden
+   * by a full-window overlay. The embedded page view sits under the draggable
+   * header rendered by `?mode=peek`.
+   */
   async openPeek(url: string, sourceTabId: string | null = null): Promise<void> {
     if (!this.mainWin || this.mainWin.isDestroyed()) return
     const store = storeManager.get()
@@ -9878,6 +9892,44 @@ export class BrowserEngine {
     const normalized = this.normalizeUrl(url)
 
     this.closePeek(false)
+    if (!this.mainWin || this.mainWin.isDestroyed()) return
+
+    const id = randomUUID()
+    const mainBounds = this.mainWin.getBounds()
+    const workArea = screen.getDisplayMatching(mainBounds).workArea
+    const windowBounds = computePeekWindowBounds(mainBounds, workArea)
+    const win = new BrowserWindow({
+      x: windowBounds.x,
+      y: windowBounds.y,
+      width: windowBounds.width,
+      height: windowBounds.height,
+      minWidth: PEEK_MIN_WIDTH,
+      minHeight: PEEK_MIN_HEIGHT,
+      parent: this.mainWin,
+      frame: false,
+      resizable: true,
+      movable: true,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: true,
+      skipTaskbar: true,
+      show: false,
+      backgroundColor: '#14141c',
+      title: 'Peek',
+      icon: getAppIcon(),
+      webPreferences: {
+        preload: this.popupPreloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        spellcheck: false
+      }
+    })
+    // SEC-01: Peek's header window uses the narrowed popup bridge; the embedded
+    // page view below is registered as `page`.
+    hardenPrivilegedWebContents(win.webContents, {
+      role: 'popup',
+      isAllowedUrl: this.isTrustedRendererUrl
+    })
 
     const peek = new WebContentsView({
       webPreferences: {
@@ -9893,7 +9945,9 @@ export class BrowserEngine {
       }
     })
     peek.setBackgroundColor('#ffffff')
+    this.peekWindow = win
     this.peekView = peek
+    this.peekHtmlFullscreen = false
     const wc = peek.webContents
     // SEC-01: sandboxed peek preview page view.
     registerSenderRole(wc, 'page')
@@ -9914,44 +9968,78 @@ export class BrowserEngine {
         event.preventDefault()
       }
     })
+    applyWebRtcPolicy(win.webContents, isWebRtcLeakProtectionOn())
     applyWebRtcPolicy(wc, isWebRtcLeakProtectionOn())
     // Peek previews load in the active Space's session with the same Shields
     // and fingerprinting guard as tabs (scoped to a synthetic tab id).
     shieldManager.registerWebContents(wc.id, 'peek', partition, normalized)
-    this.attachContextMenu(wc, () => this.mainWin)
+    this.attachContextMenu(wc, () => win)
     const prepared = this.prepareMainFrameUrl(normalized, partition)
     if (prepared.strippedParams.length > 0) {
       shieldManager.noteStrippedParams(wc.id, prepared.strippedParams)
     }
     this.peekState = {
       isOpen: true,
+      id,
       url: prepared.url,
       title: prepared.url,
       isLoading: true,
-      sourceTabId
+      sourceTabId,
+      spaceId: space.id
     }
 
+    const isCurrentPeek = (): boolean =>
+      this.peekWindow === win && this.peekView === peek && this.peekState.id === id
+    const emit = (): void => {
+      if (isCurrentPeek()) this.emitPeekState()
+    }
+
+    win.on('resize', () => this.layoutPeekView())
+    win.on('leave-full-screen', () => {
+      if (this.peekWindow !== win || !this.peekHtmlFullscreen) return
+      this.peekHtmlFullscreen = false
+      if (!wc.isDestroyed()) {
+        void wc.executeJavaScript('document.exitFullscreen?.().catch(() => {})').catch(() => {})
+      }
+      this.layoutPeekView()
+    })
+    win.on('closed', () => {
+      // A newer Peek may already have replaced this window.
+      if (this.peekWindow !== win) return
+      this.peekWindow = null
+      this.peekView = null
+      this.resetPeekState()
+      try {
+        if (!wc.isDestroyed()) wc.close()
+      } catch {
+        // ignore
+      }
+      this.broadcastSnapshot()
+    })
+
     wc.on('did-finish-load', () => {
-      if (this.peekView !== peek) return
+      if (!isCurrentPeek()) return
       this.peekState.isLoading = false
       void applyBoostsToWebContents(wc, storeManager.get().boosts)
-      this.broadcastSnapshot()
+      emit()
     })
     wc.on('did-fail-load', (_e, errorCode, errorDescription, _validatedURL, isMainFrame) => {
       // Stale view or an aborted load (e.g. Peek closed mid-navigation).
-      if (this.peekView !== peek || !isMainFrame || errorCode === -3) return
+      if (!isCurrentPeek() || !isMainFrame || errorCode === -3) return
       this.peekState.isLoading = false
       this.peekState.title = errorDescription || this.peekState.url
-      this.broadcastSnapshot()
+      emit()
     })
     wc.on('page-title-updated', (_e, title) => {
+      if (!isCurrentPeek()) return
       this.peekState.title = title || this.peekState.url
-      this.broadcastSnapshot()
+      emit()
     })
     wc.on('did-navigate', (_e, navUrl) => {
+      if (!isCurrentPeek()) return
       this.peekState.url = navUrl
       shieldManager.setTopUrl(wc.id, navUrl)
-      this.broadcastSnapshot()
+      emit()
     })
     wc.once('destroyed', () => {
       shieldManager.noteTabClosed(wc.id)
@@ -9987,66 +10075,139 @@ export class BrowserEngine {
       this.adoptWindowOpenProbe(child, details.url)
     })
     wc.on('enter-html-full-screen', () => {
+      if (!isCurrentPeek()) return
       this.peekHtmlFullscreen = true
-      this.syncVisibleViews()
+      this.layoutPeekView()
     })
     wc.on('leave-html-full-screen', () => {
+      if (!isCurrentPeek()) return
       this.peekHtmlFullscreen = false
-      this.syncVisibleViews()
+      if (!win.isDestroyed() && win.isFullScreen()) win.setFullScreen(false)
+      this.layoutPeekView()
     })
 
-    this.syncVisibleViews()
+    // Escape in the Peek header closes it; the page view handles Escape through
+    // the shared shortcut registry (handleEscape -> shell relay -> closePeek).
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown' || input.key !== 'Escape' || this.peekWindow !== win) return
+      event.preventDefault()
+      this.closePeek()
+    })
+    win.webContents.on('did-finish-load', () => {
+      if (!win.isDestroyed()) this.sendThemeTokensTo(win.webContents)
+    })
+
     this.broadcastSnapshot()
     this.loadPageWhenReady(wc, partition, prepared.url, () => {
-      if (this.peekView !== peek) return
+      if (!isCurrentPeek()) return
       this.peekState.isLoading = false
-      this.broadcastSnapshot()
+      emit()
     })
+    try {
+      if (this.rendererUrl) {
+        await win.loadURL(`${this.rendererUrl}?mode=peek&id=${id}`)
+      } else {
+        await win.loadFile(this.rendererHtmlPath, { query: { mode: 'peek', id } })
+      }
+    } catch {
+      // The window may have been closed while its header was loading.
+      if (this.peekWindow === win) this.closePeek()
+      return
+    }
+    if (win.isDestroyed() || this.peekWindow !== win) return
+    win.contentView.addChildView(peek)
+    this.layoutPeekView()
+    win.show()
+    if (!wc.isDestroyed()) wc.focus()
+    emit()
   }
 
   closePeek(broadcast = true): void {
+    const win = this.peekWindow
+    const view = this.peekView
+    if (!win && !view) {
+      if (this.peekState.isOpen) {
+        this.resetPeekState()
+        if (broadcast) this.broadcastSnapshot()
+      }
+      return
+    }
     if (this.peekHtmlFullscreen) {
-      this.peekHtmlFullscreen = false
-      if (this.peekView && !this.peekView.webContents.isDestroyed()) {
-        void this.peekView.webContents
+      if (view && !view.webContents.isDestroyed()) {
+        void view.webContents
           .executeJavaScript('document.exitFullscreen?.().catch(() => {})')
           .catch(() => {})
       }
-      if (this.mainWin && !this.mainWin.isDestroyed() && this.mainWin.isFullScreen()) {
-        this.mainWin.setFullScreen(false)
+      if (win && !win.isDestroyed() && win.isFullScreen()) win.setFullScreen(false)
+    }
+    // Detach state first so the window's `closed` handler becomes a no-op.
+    this.peekWindow = null
+    this.peekView = null
+    this.resetPeekState()
+    if (view) {
+      try {
+        if (win && !win.isDestroyed()) win.contentView.removeChildView(view)
+      } catch {
+        // ignore
+      }
+      try {
+        if (!view.webContents.isDestroyed()) view.webContents.close()
+      } catch {
+        // ignore
       }
     }
-    if (this.peekView) {
-      if (this.mainWin && !this.mainWin.isDestroyed()) {
+    if (win && !win.isDestroyed()) {
+      try {
+        win.close()
+      } catch {
         try {
-          this.mainWin.contentView.removeChildView(this.peekView)
+          win.destroy()
         } catch {
           // ignore
         }
       }
-      try {
-        if (!this.peekView.webContents.isDestroyed()) {
-          this.peekView.webContents.close()
-        }
-      } catch {
-        // ignore
-      }
-      this.peekView = null
     }
-    this.peekState = { isOpen: false, url: '', title: '', isLoading: false, sourceTabId: null }
     this.syncVisibleViews()
     if (broadcast) this.broadcastSnapshot()
   }
 
   async expandPeekToTab(): Promise<void> {
     if (!this.peekState.isOpen) return
-    const url = this.peekState.url
-    const title = this.peekState.title
+    const { url, title, spaceId } = this.peekState
     this.closePeek()
-    await this.createTab({ url, title, tier: 'today', activate: true })
+    await this.createTab({
+      url,
+      title,
+      tier: 'today',
+      spaceId: spaceId || undefined,
+      activate: true
+    })
+    if (this.mainWin && !this.mainWin.isDestroyed()) this.mainWin.focus()
   }
 
-  // Lenore Mini Window
+  /** Snapshot for the Peek window's own header renderer. */
+  getPeekState(id: string): PeekState | null {
+    if (!this.peekState.isOpen || this.peekState.id !== id) return null
+    return { ...this.peekState }
+  }
+
+  /** Header actions for the Peek window: open as Lemini, expand to a tab, or close. */
+  peekAction(id: string, action: 'expand' | 'lemini' | 'close'): void {
+    if (!this.peekState.isOpen || this.peekState.id !== id) return
+    if (action === 'close') {
+      this.closePeek()
+      return
+    }
+    if (action === 'expand') {
+      void this.expandPeekToTab()
+      return
+    }
+    const { url, spaceId } = this.peekState
+    this.closePeek()
+    void this.openLenoreMini(url, spaceId)
+  }
+
+  // Lemini Window
   async openLenoreMini(url = 'https://duckduckgo.com/', spaceId?: string): Promise<string> {
     const store = storeManager.get()
     const targetSpace =
@@ -10063,7 +10224,7 @@ export class BrowserEngine {
       minHeight: 420,
       frame: false,
       backgroundColor: '#14141c',
-      title: 'Lenore Mini',
+      title: 'Lemini',
       icon: getAppIcon(),
       webPreferences: {
         preload: this.popupPreloadPath,
@@ -10072,7 +10233,7 @@ export class BrowserEngine {
         spellcheck: false
       }
     })
-    // SEC-01: Lenore Mini window is a popup view using the narrowed popup
+    // SEC-01: Lemini window is a popup view using the narrowed popup
     // bridge; its embedded page view right below is registered as `page`.
     hardenPrivilegedWebContents(win.webContents, {
       role: 'popup',
@@ -10095,7 +10256,7 @@ export class BrowserEngine {
     view.setBackgroundColor('#ffffff')
 
     const wc = view.webContents
-    // SEC-01: sandboxed page view inside the Lenore Mini window.
+    // SEC-01: sandboxed page view inside the Lemini window.
     registerSenderRole(wc, 'page')
     // Live keyboard shortcuts for this page view resolve through the shared
     // registry in main (same as tabs); scripted page events never reach here.
@@ -10117,7 +10278,7 @@ export class BrowserEngine {
     applyWebRtcPolicy(win.webContents, isWebRtcLeakProtectionOn())
     applyWebRtcPolicy(wc, isWebRtcLeakProtectionOn())
     // Registered with Shields so fingerprinting protection + tab-scoped
-    // counters apply inside Lenore Mini as well.
+    // counters apply inside Lemini as well.
     shieldManager.registerWebContents(wc.id, `mini:${id}`, partition, normalized)
     this.attachContextMenu(wc, () => win)
     const prepared = this.prepareMainFrameUrl(normalized, partition)
@@ -13245,7 +13406,7 @@ export class BrowserEngine {
     const store = storeManager.get()
     const prompt = this.drmOptInPromptForActiveTab(store.settings)
     const covered =
-      this.overlayOpen || this.peekState.isOpen || this.shellPopupOpen || this.peekHtmlFullscreen || Boolean(this.htmlFullscreenTabId)
+      this.overlayOpen || this.shellPopupOpen || Boolean(this.htmlFullscreenTabId)
     if (prompt && this.drmOptInState?.restartOffered && this.drmOptInState.host !== prompt.host) {
       this.drmOptInState = null
     }

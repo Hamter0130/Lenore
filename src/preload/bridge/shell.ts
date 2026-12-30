@@ -202,7 +202,7 @@ export const shellBridge = {
   readCaseCardBuffer: (): Promise<string | null> =>
     ipcRenderer.invoke('lenore:read-case-card'),
 
-  // Peek & Lenore Mini
+  // Peek & Lemini
   openPeek: (url: string, sourceTabId?: string | null): Promise<void> =>
     ipcRenderer.invoke('lenore:open-peek', { url, sourceTabId }),
 
@@ -243,6 +243,9 @@ export const shellBridge = {
     ipcRenderer.invoke('lenore:shields-reset-permissions', tabId || undefined),
   restoreArchivedTab: (archivedId: string): Promise<void> =>
     ipcRenderer.invoke('lenore:restore-archived', archivedId),
+  deleteArchivedTab: (archivedId: string): Promise<void> =>
+    ipcRenderer.invoke('lenore:delete-archived', archivedId),
+  clearArchivedTabs: (): Promise<void> => ipcRenderer.invoke('lenore:clear-archived'),
 
   // Air Traffic Control
   routeIncomingUrl: (

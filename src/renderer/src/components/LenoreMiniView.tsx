@@ -73,7 +73,7 @@ export const LenoreMiniView: React.FC<LenoreMiniViewProps> = ({ id }) => {
           value={urlInput}
           onChange={(e) => setUrlInput(e.target.value)}
           className="w-full bg-white/8 border border-white/10 rounded-lg px-2.5 py-1 text-xs text-zinc-200 outline-none focus:border-[color-mix(in_srgb,var(--accent,#a78bfa)_65%,transparent)]"
-          placeholder="Lenore Mini URL..."
+          placeholder="Lemini URL..."
         />
       </form>
 

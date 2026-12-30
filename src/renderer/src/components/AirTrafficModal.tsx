@@ -47,7 +47,7 @@ export const AirTrafficModal: React.FC<AirTrafficModalProps> = ({
     const sp = spaces.find((s) => s.id === res.spaceId)
     setTestResult(
       `Routed to ${sp?.emoji ?? ''} ${sp?.name ?? res.spaceId} ${
-        res.lenoreMini ? '(Lenore Mini)' : '(Main Tab)'
+        res.lenoreMini ? '(Lemini)' : '(Main Tab)'
       }${res.ruleName ? ` via "${res.ruleName}"` : ' (Default)'}`
     )
   }
@@ -64,7 +64,7 @@ export const AirTrafficModal: React.FC<AirTrafficModalProps> = ({
       <div className="lenore-sheet-body space-y-2.5 px-3.5 pb-3.5 pt-3">
         <p className="text-[10.5px] leading-relaxed text-zinc-500">
           Route links from external apps (Slack, Mail, Discord, CLI) into the right Space or a
-          Lenore Mini window.
+          Lemini window.
         </p>
 
         {/* Existing rules — compact rows */}
@@ -171,7 +171,7 @@ export const AirTrafficModal: React.FC<AirTrafficModalProps> = ({
             </select>
             <label
               className="flex shrink-0 cursor-pointer items-center gap-1 text-[10.5px] text-zinc-400"
-              title="Open matched links in a Lenore Mini window"
+              title="Open matched links in a Lemini window"
             >
               <input
                 type="checkbox"
