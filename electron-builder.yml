@@ -54,7 +54,11 @@ win:
   # from latest.yml before installing a downloaded update.
   verifyUpdateCodeSignature: false
 nsis:
+  # Keep the installer filename in sync with latest.yml and GitHub release assets.
+  artifactName: Lenore-Setup-${version}.${ext}
   oneClick: false
   allowToChangeInstallationDirectory: true
   installerIcon: resources/icon.ico
   uninstallerIcon: resources/icon.ico
+portable:
+  artifactName: Lenore-Portable-${version}.${ext}
