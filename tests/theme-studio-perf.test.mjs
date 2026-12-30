@@ -14,6 +14,7 @@ import {
 const read = (rel) => readFileSync(new URL(rel, import.meta.url), 'utf-8')
 const studio = read('../src/renderer/src/components/ThemeStudioModal.tsx')
 const css = read('../src/renderer/src/index.css')
+const app = read('../src/renderer/src/App.tsx')
 
 const ruleBlocks = (source, selector) => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -86,6 +87,30 @@ test('theme studio: Appearance pushes use the equality-guarded trailing debounce
   assert.match(studio, /const flushLiquidTuning = useCallback/)
   assert.match(studio, /onPointerUp=\{flushLiquidTuning\}/)
   assert.match(studio, /onPointerUp=\{flushThemeSave\}/)
+})
+
+test('theme studio: opens without blanking the shell or exposing the native page view', () => {
+  // Opaque scrim from the first frame; only the sheet itself animates in.
+  const studioScrim = ruleBlocks(css, ".lenore-sheet-scrim[data-variant='studio']")
+  assert.ok(studioScrim.length > 0)
+  for (const body of studioScrim) {
+    assert.doesNotMatch(body, /tsScrimIn/, 'studio scrim must not fade in from transparent')
+  }
+  assert.ok(studioScrim.some((body) => /animation:\s*none/.test(body)))
+  assert.doesNotMatch(css, /@keyframes tsScrimIn/)
+  // The lazy studio mounts behind its own Suspense boundary with an opaque
+  // cover, so a pending chunk never suspends the root shell to the acrylic.
+  assert.match(
+    app,
+    /<Suspense fallback=\{<div className="lenore-sheet-boot"[\s\S]{0,80}?\}>\s*<ThemeStudioModal/
+  )
+  // Opening locks the native view before committing the modal state.
+  const openStart = app.indexOf('const openThemeStudio = useCallback')
+  assert.ok(openStart > 0)
+  const openBody = app.slice(openStart, openStart + 400)
+  const lockAt = openBody.indexOf('setOverlayOpen(true)')
+  const openAt = openBody.indexOf('setThemeStudioOpen(true)')
+  assert.ok(lockAt > 0 && openAt > lockAt, 'view lock must precede modal state commit')
 })
 
 test('theme studio: inactive views skip mounting until visited and are frozen once hidden', () => {

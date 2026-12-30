@@ -1,4 +1,4 @@
-import React, { lazy, useEffect, useMemo, useRef, useState } from 'react'
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -194,8 +194,12 @@ const PrivacyPanel = lazy(() =>
 const SettingsModal = lazy(() =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
 )
+// Kept separate so the sidebar can warm the chunk on hover: the sheet then
+// mounts in the same frame as the click instead of suspending mid-open.
+const loadThemeStudio = (): Promise<typeof import('./components/ThemeStudioModal')> =>
+  import('./components/ThemeStudioModal')
 const ThemeStudioModal = lazy(() =>
-  import('./components/ThemeStudioModal').then((m) => ({ default: m.ThemeStudioModal }))
+  loadThemeStudio().then((m) => ({ default: m.ThemeStudioModal }))
 )
 const ShieldsPopup = lazy(() =>
   import('./components/ShieldsPopup').then((m) => ({ default: m.ShieldsPopup }))
@@ -302,6 +306,18 @@ const MainBrowserShell: React.FC = () => {
   const viewportRef = useRef<HTMLDivElement>(null)
   const hideSidebarTimerRef = useRef<number | null>(null)
   const toastTimerRef = useRef<number | null>(null)
+
+  // Lock the native page view before the modal state commits. The anyModalOpen
+  // effect below only runs post-paint, which leaves a frame where the
+  // WebContentsView could sit above the studio sheet while the overlay enters.
+  const openThemeStudio = useCallback(() => {
+    window.lenore.setOverlayOpen(true)
+    void loadThemeStudio()
+    setThemeStudioOpen(true)
+  }, [])
+  const preloadThemeStudio = useCallback(() => {
+    void loadThemeStudio()
+  }, [])
 
   const showToast = (text: string, kind: 'ok' | 'error' = 'ok'): void => {
     setToast({ text, kind })
@@ -412,7 +428,7 @@ const MainBrowserShell: React.FC = () => {
     const unsubFloating = window.lenore.onShellEvent('lenore:floating-action', (payload) => {
       const data = (payload || {}) as { action?: string; tab?: string }
       if (data.action === 'command-bar') setCommandBarOpen(true)
-      else if (data.action === 'theme-studio') setThemeStudioOpen(true)
+      else if (data.action === 'theme-studio') openThemeStudio()
       else if (data.action === 'settings') {
         setSettingsTab((data.tab as SettingsTab) || 'general')
       } else if (data.action === 'atc') setAtcOpen(true)
@@ -919,7 +935,9 @@ const MainBrowserShell: React.FC = () => {
         }`}
       >
         {easel ? (
-          <CaseFilesView key={easel.id} easel={easel} activePageUrl={tab.url} />
+          <Suspense fallback={null}>
+            <CaseFilesView key={easel.id} easel={easel} activePageUrl={tab.url} />
+          </Suspense>
         ) : home ? (
           <HomePage
             key={tab.id}
@@ -943,6 +961,9 @@ const MainBrowserShell: React.FC = () => {
       window.clearTimeout(hideSidebarTimerRef.current)
       hideSidebarTimerRef.current = null
     }
+    // Warm the Theme Studio chunk once the pointer reaches the sidebar so the
+    // first click on the palette button never waits on a lazy import.
+    preloadThemeStudio()
     setSidebarHovered(true)
   }
 
@@ -1097,7 +1118,7 @@ const MainBrowserShell: React.FC = () => {
                   autoHideEnabled={Boolean(snapshot.settings.sidebarAutoHide)}
                   surfaceLight={isLightBg}
                   onOpenCommandBar={() => setCommandBarOpen(true)}
-                  onOpenThemeStudio={() => setThemeStudioOpen(true)}
+                  onOpenThemeStudio={openThemeStudio}
                   onOpenSettings={(tab = 'general') => setSettingsTab(tab)}
                   onOpenAtc={() => setAtcOpen(true)}
                   onCreateSpace={() => setCreateSpaceOpen(true)}
@@ -1146,7 +1167,7 @@ const MainBrowserShell: React.FC = () => {
                 autoHideEnabled={Boolean(snapshot.settings.sidebarAutoHide)}
                 onDraggingChange={setIsDraggingSidebar}
                 onOpenCommandBar={() => setCommandBarOpen(true)}
-                onOpenThemeStudio={() => setThemeStudioOpen(true)}
+                onOpenThemeStudio={openThemeStudio}
                 onOpenSettings={(tab = 'general') => setSettingsTab(tab)}
                 onOpenAtc={() => setAtcOpen(true)}
                 onCreateSpace={() => setCreateSpaceOpen(true)}
@@ -1572,11 +1593,13 @@ const MainBrowserShell: React.FC = () => {
               {renderSplitPane(splitRightTab, 'right')}
             </>
           ) : activeEasel ? (
-            <CaseFilesView
-              key={activeEasel.id}
-              easel={activeEasel}
-              activePageUrl={activeTab?.url}
-            />
+            <Suspense fallback={null}>
+              <CaseFilesView
+                key={activeEasel.id}
+                easel={activeEasel}
+                activePageUrl={activeTab?.url}
+              />
+            </Suspense>
           ) : activeIsHome ? (
             <HomePage
               key={activeTab?.id ?? 'lenore-home'}
@@ -1659,19 +1682,22 @@ const MainBrowserShell: React.FC = () => {
 
       {/* Modals */}
       {commandBarOpen && (
+        <Suspense fallback={null}>
         <CommandBar
           snapshot={snapshot}
           theme={activeTheme}
           onClose={() => setCommandBarOpen(false)}
-          onOpenThemeStudio={() => setThemeStudioOpen(true)}
+          onOpenThemeStudio={openThemeStudio}
           onOpenBoosts={() => setBoostsOpen(true)}
           onOpenAtc={() => setAtcOpen(true)}
           onOpenPasswords={() => setPasswordsOpen(true)}
           onOpenSettings={(t = 'general') => setSettingsTab(t)}
         />
+        </Suspense>
       )}
 
       {themeStudioOpen && (
+        <Suspense fallback={<div className="lenore-sheet-boot" aria-hidden="true" />}>
         <ThemeStudioModal
           space={activeSpace}
           effectiveTheme={activeTheme}
@@ -1693,27 +1719,34 @@ const MainBrowserShell: React.FC = () => {
           onClose={() => setThemeStudioOpen(false)}
           onUpdateTheme={handleUpdateTheme}
         />
+        </Suspense>
       )}
 
       {boostsOpen && (
+        <Suspense fallback={null}>
         <BoostsModal
           boosts={snapshot.boosts}
           activeUrl={activeTab?.url || ''}
           onClose={() => setBoostsOpen(false)}
           onStartZap={() => void window.lenore.toggleZapMode()}
         />
+        </Suspense>
       )}
 
       {atcOpen && (
+        <Suspense fallback={null}>
         <AirTrafficModal
           rules={snapshot.airTrafficRules}
           spaces={snapshot.spaces}
           onClose={() => setAtcOpen(false)}
         />
+        </Suspense>
       )}
 
       {privacyOpen && (
-        <PrivacyPanel accent={activeTheme.accent} onClose={() => setPrivacyOpen(false)} />
+        <Suspense fallback={null}>
+          <PrivacyPanel accent={activeTheme.accent} onClose={() => setPrivacyOpen(false)} />
+        </Suspense>
       )}
 
       {/* Widevine opt-in card is a native overlay view owned by main (above the
@@ -1740,6 +1773,7 @@ const MainBrowserShell: React.FC = () => {
       )}
 
       {settingsTab && (
+        <Suspense fallback={<div className="lenore-sheet-boot" aria-hidden="true" />}>
         <SettingsModal
           snapshot={snapshot}
           initialTab={settingsTab}
@@ -1747,13 +1781,14 @@ const MainBrowserShell: React.FC = () => {
           onToast={showToast}
           onOpenThemeStudio={() => {
             setSettingsTab(null)
-            setThemeStudioOpen(true)
+            openThemeStudio()
           }}
           onReplaySetup={() => {
             setSettingsTab(null)
             window.lenore.updateSettings({ firstRunCompleted: false })
           }}
         />
+        </Suspense>
       )}
 
       {toast && (
