@@ -53,6 +53,9 @@ export default defineConfig({
           overlayPreload: resolve(__dirname, 'src/preload/overlayPreload.ts'),
           popupPreload: resolve(__dirname, 'src/preload/popupPreload.ts'),
           webViewPreload: resolve(__dirname, 'src/preload/webViewPreload.ts'),
+          // Minimal preload for hidden popup windows: syncs navigator.userAgentData
+          // on Google sign-in/OAuth pages with the header rewrite.
+          googleSignInPreload: resolve(__dirname, 'src/preload/googleSignInPreload.ts'),
           extensionPopupPreload: resolve(__dirname, 'src/preload/extensionPopupPreload.ts'),
           // Dedicated minimal bridge for the password-manager auth window only.
           vaultAuthPreload: resolve(__dirname, 'src/preload/vaultAuthPreload.ts'),

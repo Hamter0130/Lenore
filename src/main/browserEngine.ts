@@ -946,6 +946,8 @@ export class BrowserEngine {
   private overlayPreloadPath = join(__dirname, '../preload/overlayPreload.js')
   private popupPreloadPath = join(__dirname, '../preload/popupPreload.js')
   private webViewPreloadPath = join(__dirname, '../preload/webViewPreload.js')
+  /** Minimal identity preload for hidden window.open popups (Google OAuth POST/about:blank flows). */
+  private googleSignInPreloadPath = join(__dirname, '../preload/googleSignInPreload.js')
   /** Phase 6 password-manager hooks (one-way notifications to the controller). */
   private autofillObserver: AutofillEngineObserver | null = null
   private lastAutofillActiveTabId: string | null | undefined = undefined
@@ -5497,6 +5499,7 @@ export class BrowserEngine {
             height: 640,
             webPreferences: {
               session: ses,
+              preload: this.googleSignInPreloadPath,
               contextIsolation: true,
               nodeIntegration: false,
               sandbox: true,
@@ -10057,6 +10060,7 @@ export class BrowserEngine {
             height: 640,
             webPreferences: {
               session: ses,
+              preload: this.googleSignInPreloadPath,
               contextIsolation: true,
               nodeIntegration: false,
               sandbox: true,

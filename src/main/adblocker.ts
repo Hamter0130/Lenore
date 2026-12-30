@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import type { ElectronBlocker } from '@ghostery/adblocker-electron'
 import { getDataDir, storeManager } from './store'
 import { permissionManager } from './permissions'
-import { applyPrivacyHardeningHeaders } from './headerHygiene'
+import { applyPrivacyHardeningHeaders, type HeaderMap } from './headerHygiene'
+import { applyGoogleSignInHeaders } from './googleSignIn'
 import { UblockReadinessGate } from '../shared/ublockGate'
 
 export interface UblockInfo {
@@ -309,12 +310,17 @@ class AdblockManager {
       return
     }
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
-      if (!storeManager.get().settings.lenorePrivacyHardening) {
-        callback({ requestHeaders: details.requestHeaders })
-        return
+      let headers: HeaderMap = details.requestHeaders
+      if (storeManager.get().settings.lenorePrivacyHardening) {
+        // Case-insensitive strip + force (shared with the uBO-side rule).
+        headers = applyPrivacyHardeningHeaders(headers)
       }
-      // Case-insensitive strip + force (shared with the uBO-side rule).
-      callback({ requestHeaders: applyPrivacyHardeningHeaders(details.requestHeaders) })
+      // Narrow Google sign-in/OAuth carve-out: clean Chrome UA + matching
+      // Sec-CH-UA* brand list. Runs regardless of Privacy Hardening so sign-in
+      // compatibility never depends on a privacy toggle; other sites are
+      // returned untouched.
+      headers = applyGoogleSignInHeaders(headers, details.url)
+      callback({ requestHeaders: headers })
     })
   }
 

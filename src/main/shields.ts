@@ -13,6 +13,7 @@ import { stripTrackingParams } from '../shared/privacy'
 import { mergeEnableFeature } from '../shared/chromiumFlags'
 import { normalizeFingerprintMode } from '../shared/fingerprintMode'
 import { storeManager } from './store'
+import { buildGoogleSignInHints, googleSignInUboConfig, isGoogleSignInUrl } from './googleSignIn'
 
 // ---------------------------------------------------------------------------
 // Lenore Shields: Brave-style privacy/security layer
@@ -273,6 +274,8 @@ export interface ShieldFrameConfig {
   seed: number
   /** Fingerprinting protection tier; Extreme only when Settings explicitly opt in. */
   mode: FingerprintProtectionMode
+  /** Present only on Google sign-in/OAuth frames: Chrome brand data for navigator.userAgentData. */
+  googleSignIn?: { major: string; fullVersion: string } | null
 }
 
 export type UblockInfoResolver = (partition: string) => { loaded: boolean; id?: string }
@@ -543,19 +546,38 @@ class ShieldManager {
   /** MAIN-world preload asks synchronously at document start for its config. */
   getFrameConfig(wcId: number, frameUrl: string, isTopFrame: boolean): ShieldFrameConfig {
     const meta = this.registered.get(wcId)
-    if (!meta) return { fingerprint: false, seed: 0, mode: 'standard' }
+    const googleCompat = (): { major: string; fullVersion: string } => {
+      const hints = buildGoogleSignInHints()
+      return { major: hints.major, fullVersion: hints.fullVersion }
+    }
+    if (!meta) {
+      // Hidden popup windows are not registered with Shields, but a Google
+      // sign-in popup still needs the Chrome-branded client hints.
+      return {
+        fingerprint: false,
+        seed: 0,
+        mode: 'standard',
+        googleSignIn: isGoogleSignInUrl(frameUrl) ? googleCompat() : null
+      }
+    }
     const topUrl = isTopFrame && frameUrl ? frameUrl : meta.topUrl || frameUrl
     if (isTopFrame && frameUrl) meta.topUrl = frameUrl
     const domain = siteDomainFromUrl(topUrl)
     const eff = this.effectiveFor(meta.partition, domain)
+    // Google sign-in/OAuth pages are the one narrow carve-out: anti-bot
+    // scripts there compare UA/client hints/fingerprint surfaces, and canvas /
+    // WebGL noise can make sign-in look like an unsupported or automated
+    // browser. The guard stays on for every other site and frame.
+    const googleSignIn = isGoogleSignInUrl(frameUrl) || isGoogleSignInUrl(topUrl)
     // Fingerprint noise is scoped to the frame's own origin: stable across
     // reloads and frames of one site, but different for first-party and
     // third-party origins (and between tabs, via the random tab seed). The
     // mode is read at document start, so a change applies on the next reload.
     return {
-      fingerprint: eff.blockFingerprinting,
+      fingerprint: eff.blockFingerprinting && !googleSignIn,
       seed: originScopedSeed(meta.seed, frameUrl || topUrl),
-      mode: normalizeFingerprintMode(storeManager.get().settings.shieldsFingerprintMode)
+      mode: normalizeFingerprintMode(storeManager.get().settings.shieldsFingerprintMode),
+      googleSignIn: googleSignIn ? googleCompat() : null
     }
   }
 
@@ -1553,6 +1575,7 @@ class ShieldManager {
     const state = { enabled, applied: false }
     this.uboHeaderHygiene.set(partition, state)
     const flag = enabled ? 'true' : 'false'
+    const google = JSON.stringify(googleSignInUboConfig())
     const deadline = Date.now() + 8000
     let ok = false
     while (
@@ -1574,7 +1597,7 @@ class ShieldManager {
           try {
             const b = self.__lenoreUboBridge;
             if (b && typeof b.setHeaderHygiene === 'function') {
-              resolve(b.setHeaderHygiene({ enabled: ${flag} }) === true ? 'ok' : 'failed');
+              resolve(b.setHeaderHygiene({ enabled: ${flag}, google: ${google} }) === true ? 'ok' : 'failed');
               return;
             }
           } catch (e) {}

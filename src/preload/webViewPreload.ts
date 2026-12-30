@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { shortcutActionFor, shortcutInputFromEvent } from '../shared/shortcuts'
+import { applyGoogleSignInCompatFromShieldConfig } from './googleSignInCompat'
 
 // Tab-level listeners and the media hook belong to the top document only. With
 // nodeIntegrationInSubFrames enabled this same preload also runs in iframes
@@ -2108,7 +2109,12 @@ try {
   const shieldConfig = ipcRenderer.sendSync('lenore:shield-frame-config', {
     frameUrl: window.location.href,
     isTopFrame: window === window.top
-  }) as { fingerprint?: boolean; seed?: number; mode?: string } | null
+  }) as {
+    fingerprint?: boolean
+    seed?: number
+    mode?: string
+    googleSignIn?: { major?: string; fullVersion?: string } | null
+  } | null
   if (shieldConfig && shieldConfig.fingerprint) {
     contextBridge.executeInMainWorld({
       func: installPageFingerprintGuard,
@@ -2120,6 +2126,9 @@ try {
       ]
     })
   }
+  // Google sign-in/OAuth only: make navigator.userAgentData match the
+  // Chrome-branded request headers the host sends on those hosts.
+  applyGoogleSignInCompatFromShieldConfig(shieldConfig)
 } catch {
   // Shields unavailable: keep browsing without the guard.
 }

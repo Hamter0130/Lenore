@@ -100,28 +100,75 @@ if (
     // through untouched) until the host enables it via `setHeaderHygiene`.
     let headerHygieneEnabled = false;
     let headerHygieneRegistered = false;
-    const onHeaderHygiene = (details) => {
-        const input = details && Array.isArray(details.requestHeaders) ? details.requestHeaders : [];
-        if (headerHygieneEnabled === false) return { requestHeaders: input };
+    // Google sign-in compatibility (Lenore): the host passes the Chrome-shaped
+    // identity via setHeaderHygiene({ google }). Only requests to the exact
+    // sign-in/OAuth hosts get the UA + Sec-CH-UA rewrite; every other site
+    // keeps its normal headers. Keep isGoogleSignInUrl in lockstep with
+    // src/main/googleSignIn.ts.
+    let googleSignInCompat = null;
+    const isGoogleSignInUrl = (rawUrl) => {
+        if (typeof rawUrl !== 'string' || rawUrl === '') return false;
+        try {
+            const u = new URL(rawUrl);
+            const host = u.hostname.toLowerCase().replace(/\.$/, '');
+            if (host === 'accounts.google.com' || host === 'myaccount.google.com') return true;
+            if (host === 'google.com' || host === 'www.google.com') {
+                const path = u.pathname.toLowerCase();
+                return path === '/o/oauth2' || path.indexOf('/o/oauth2/') === 0;
+            }
+        } catch (e) {}
+        return false;
+    };
+    const applyGoogleSignInHeaders = (input, cfg) => {
         const out = [];
-        let hasGpc = false;
-        let hasDnt = false;
+        let hadFullVersionList = false;
+        let hadLegacyFullVersion = false;
         for (const header of input) {
             if (!header || typeof header.name !== 'string') { out.push(header); continue; }
             const lower = header.name.toLowerCase();
-            if (lower === 'x-client-data') continue;
-            if (lower === 'sec-gpc') {
-                if (hasGpc === false) { out.push({ name: 'Sec-GPC', value: '1' }); hasGpc = true; }
-                continue;
-            }
-            if (lower === 'dnt') {
-                if (hasDnt === false) { out.push({ name: 'DNT', value: '1' }); hasDnt = true; }
-                continue;
-            }
+            if (lower === 'user-agent' || lower === 'sec-ch-ua' || lower === 'sec-ch-ua-mobile' || lower === 'sec-ch-ua-platform') continue;
+            if (lower === 'sec-ch-ua-full-version-list') { hadFullVersionList = true; continue; }
+            if (lower === 'sec-ch-ua-full-version') { hadLegacyFullVersion = true; continue; }
             out.push(header);
         }
-        if (hasGpc === false) out.push({ name: 'Sec-GPC', value: '1' });
-        if (hasDnt === false) out.push({ name: 'DNT', value: '1' });
+        out.push({ name: 'User-Agent', value: cfg.userAgent });
+        out.push({ name: 'Sec-CH-UA', value: cfg.brands });
+        out.push({ name: 'Sec-CH-UA-Mobile', value: cfg.mobile === '?1' ? '?1' : '?0' });
+        out.push({ name: 'Sec-CH-UA-Platform', value: '"' + String(cfg.platform || 'Windows') + '"' });
+        if (hadFullVersionList) out.push({ name: 'Sec-CH-UA-Full-Version-List', value: cfg.fullVersionList });
+        if (hadLegacyFullVersion) out.push({ name: 'Sec-CH-UA-Full-Version', value: cfg.legacyFullVersion });
+        return out;
+    };
+    const onHeaderHygiene = (details) => {
+        const input = details && Array.isArray(details.requestHeaders) ? details.requestHeaders : [];
+        if (headerHygieneEnabled === false && googleSignInCompat === null) return { requestHeaders: input };
+        let out;
+        if (headerHygieneEnabled) {
+            out = [];
+            let hasGpc = false;
+            let hasDnt = false;
+            for (const header of input) {
+                if (!header || typeof header.name !== 'string') { out.push(header); continue; }
+                const lower = header.name.toLowerCase();
+                if (lower === 'x-client-data') continue;
+                if (lower === 'sec-gpc') {
+                    if (hasGpc === false) { out.push({ name: 'Sec-GPC', value: '1' }); hasGpc = true; }
+                    continue;
+                }
+                if (lower === 'dnt') {
+                    if (hasDnt === false) { out.push({ name: 'DNT', value: '1' }); hasDnt = true; }
+                    continue;
+                }
+                out.push(header);
+            }
+            if (hasGpc === false) out.push({ name: 'Sec-GPC', value: '1' });
+            if (hasDnt === false) out.push({ name: 'DNT', value: '1' });
+        } else {
+            out = input.slice();
+        }
+        if (googleSignInCompat !== null && isGoogleSignInUrl(details && details.url)) {
+            out = applyGoogleSignInHeaders(out, googleSignInCompat);
+        }
         return { requestHeaders: out };
     };
     const registerHeaderHygiene = () => {
@@ -155,9 +202,21 @@ if (
         take: takeCssOps,
         setHeaderHygiene(config) {
             const next = !!(config && config.enabled === true);
+            const g = config && config.google && typeof config.google === 'object' ? config.google : null;
+            if (g && typeof g.userAgent === 'string' && g.userAgent !== '') {
+                googleSignInCompat = {
+                    userAgent: g.userAgent,
+                    brands: typeof g.brands === 'string' ? g.brands : '',
+                    fullVersionList: typeof g.fullVersionList === 'string' ? g.fullVersionList : '',
+                    legacyFullVersion: typeof g.legacyFullVersion === 'string' ? g.legacyFullVersion : '',
+                    platform: typeof g.platform === 'string' ? g.platform : 'Windows',
+                    mobile: g.mobile === '?1' ? '?1' : '?0'
+                };
+            }
             if (next === false) {
                 headerHygieneEnabled = false;
-                return true;
+                if (googleSignInCompat === null) return true;
+                return registerHeaderHygiene() !== false;
             }
             if (registerHeaderHygiene() === false) {
                 headerHygieneEnabled = false;
