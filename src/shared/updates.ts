@@ -1,25 +1,29 @@
 /**
- * Prompt 6: notify-only update checks against GitHub Releases.
+ * In-app auto-update status and payload validation.
  *
- * Lenore only checks whether a newer stable release exists and points the
- * user at its GitHub release page. Nothing in this module (or the main-process
- * service that uses it) can download or install an update, which keeps the
- * current Authenticode-unsigned builds safe: the user decides what to run.
- *
- * All functions here are pure so the version comparison, portable/development
- * disable rules, release metadata validation and IPC payload validation can be
- * unit-tested without Electron.
+ * The main-process service uses electron-updater (GitHub Releases provider)
+ * to check for, download and install updates. This module holds only pure
+ * logic: version comparison, portable/development disable rules, status
+ * construction, error/progress normalization and IPC payload validation.
+ * Keeping it Electron-free makes every state transition unit-testable.
  */
 
 export const UPDATE_OWNER = 'Hamter0130'
 export const UPDATE_REPO = 'Lenore'
 export const UPDATE_RELEASES_PAGE_URL = `https://github.com/${UPDATE_OWNER}/${UPDATE_REPO}/releases`
-export const UPDATE_RELEASE_API_URL = `https://api.github.com/repos/${UPDATE_OWNER}/${UPDATE_REPO}/releases/latest`
 export const UPDATE_RELEASE_TAG_URL_PREFIX = `https://github.com/${UPDATE_OWNER}/${UPDATE_REPO}/releases/tag/`
 
 export type UpdateDisabledReason = 'development' | 'portable'
 
-export type UpdateState = 'idle' | 'disabled' | 'checking' | 'up-to-date' | 'available' | 'error'
+export type UpdateState =
+  | 'idle'
+  | 'disabled'
+  | 'checking'
+  | 'up-to-date'
+  | 'available'
+  | 'downloading'
+  | 'ready'
+  | 'error'
 
 export interface UpdateStatus {
   state: UpdateState
@@ -32,6 +36,8 @@ export interface UpdateStatus {
   releaseUrl?: string
   releaseName?: string
   checkedAt?: number
+  /** Download progress, 0-100, while state is "downloading". */
+  progress?: number
   message?: string
 }
 
@@ -44,6 +50,7 @@ export interface ParsedVersion {
 
 const VERSION_RE = /^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
 const RELEASE_TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/
+const MAX_ERROR_MESSAGE_LENGTH = 400
 
 /** Parse a semver-like release/version string (leading "v" allowed). */
 export function parseVersion(raw: unknown): ParsedVersion | null {
@@ -127,6 +134,12 @@ export function formatVersion(version: ParsedVersion): string {
     : base
 }
 
+/** Normalize an electron-updater version string, or null when malformed. */
+export function normalizeUpdateVersion(raw: unknown): string | null {
+  const parsed = parseVersion(raw)
+  return parsed ? formatVersion(parsed) : null
+}
+
 /**
  * electron-builder's Windows portable target exports PORTABLE_EXECUTABLE_DIR
  * (and PORTABLE_EXECUTABLE_FILE) to the app at runtime. The NSIS-installed
@@ -150,8 +163,9 @@ export type UpdateSupport =
   | { enabled: false; reason: UpdateDisabledReason }
 
 /**
- * Update checks are enabled only for the installed NSIS build. Development
- * runs and portable builds are disabled cleanly (no network request at all).
+ * In-app auto-updates are enabled only for packaged, non-portable builds.
+ * Development runs and Windows portable builds are disabled cleanly (the
+ * updater is never configured or called, so no network request is made).
  */
 export function resolveUpdateSupport(options: {
   isPackaged: boolean
@@ -163,26 +177,6 @@ export function resolveUpdateSupport(options: {
     return { enabled: false, reason: 'portable' }
   }
   return { enabled: true }
-}
-
-export function idleUpdateStatus(currentVersion: string): UpdateStatus {
-  return {
-    state: 'idle',
-    currentVersion,
-    releasePageUrl: UPDATE_RELEASES_PAGE_URL
-  }
-}
-
-export function disabledUpdateStatus(
-  currentVersion: string,
-  reason: UpdateDisabledReason
-): UpdateStatus {
-  return {
-    state: 'disabled',
-    currentVersion,
-    releasePageUrl: UPDATE_RELEASES_PAGE_URL,
-    disabledReason: reason
-  }
 }
 
 /** Build and validate the canonical release-tag URL for one of our tags. */
@@ -231,53 +225,166 @@ export function normalizeUpdateReleaseUrl(raw: unknown): string | null {
   return releaseUrlForTag(tag)
 }
 
-/**
- * Evaluate the GitHub /releases/latest JSON payload for notify-only checks.
- * Draft/prerelease entries and malformed tags fail closed as an error status.
- */
-export function evaluateLatestRelease(
-  payload: unknown,
+export function idleUpdateStatus(currentVersion: string): UpdateStatus {
+  return {
+    state: 'idle',
+    currentVersion,
+    releasePageUrl: UPDATE_RELEASES_PAGE_URL
+  }
+}
+
+export function disabledUpdateStatus(
   currentVersion: string,
-  checkedAt: number = Date.now()
+  reason: UpdateDisabledReason
 ): UpdateStatus {
-  const base = { currentVersion, releasePageUrl: UPDATE_RELEASES_PAGE_URL, checkedAt }
-  const current = parseVersion(currentVersion)
-  if (!current) {
-    return { ...base, state: 'error', message: 'Could not read the current app version.' }
+  return {
+    state: 'disabled',
+    currentVersion,
+    releasePageUrl: UPDATE_RELEASES_PAGE_URL,
+    disabledReason: reason
   }
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return { ...base, state: 'error', message: 'GitHub returned an invalid release response.' }
-  }
-  const release = payload as Record<string, unknown>
-  // The /latest endpoint normally excludes these, but never trust the payload.
-  if (release.draft === true || release.prerelease === true) {
-    return { ...base, state: 'error', message: 'The latest GitHub release is not a stable release.' }
-  }
-  const rawTag = typeof release.tag_name === 'string' ? release.tag_name.trim() : ''
-  const latest = parseVersion(rawTag)
-  const releaseUrl = releaseUrlForTag(rawTag)
-  if (!latest || !releaseUrl) {
-    return { ...base, state: 'error', message: 'The latest GitHub release has an invalid version tag.' }
-  }
-  const latestVersion = formatVersion(latest)
-  const releaseName =
-    typeof release.name === 'string' && release.name.trim()
-      ? release.name.trim().slice(0, 120)
-      : ''
-  if (compareParsedVersions(latest, current) > 0) {
-    return {
-      ...base,
-      state: 'available',
-      latestVersion,
-      releaseTag: rawTag,
-      releaseUrl,
-      ...(releaseName ? { releaseName } : {})
+}
+
+/** Clamp electron-updater's download percentage to a clean 0-100 integer. */
+export function normalizeUpdateProgress(percent: unknown): number {
+  if (typeof percent !== 'number' || !Number.isFinite(percent)) return 0
+  return Math.min(100, Math.max(0, Math.round(percent)))
+}
+
+/**
+ * Preserve the real updater error text for Settings and debugging instead of
+ * masking every failure as a generic connection error.
+ */
+export function normalizeUpdateErrorMessage(error: unknown): string {
+  let raw = ''
+  if (error instanceof Error) {
+    raw = error.message
+    const code = (error as Error & { code?: unknown }).code
+    if (!raw.trim() && typeof code === 'string') raw = code
+  } else if (typeof error === 'string') {
+    raw = error
+  } else if (error && typeof error === 'object') {
+    const candidate = error as { message?: unknown; code?: unknown }
+    if (typeof candidate.message === 'string') raw = candidate.message
+    else if (typeof candidate.code === 'string') raw = candidate.code
+    else {
+      try {
+        raw = JSON.stringify(error)
+      } catch {
+        raw = ''
+      }
     }
   }
+  const cleaned = raw.replace(/\s+/g, ' ').trim()
+  if (!cleaned) return 'Unknown update error.'
+  if (cleaned.length > MAX_ERROR_MESSAGE_LENGTH) {
+    return `${cleaned.slice(0, MAX_ERROR_MESSAGE_LENGTH - 3)}...`
+  }
+  return cleaned
+}
+
+function releaseStatus(
+  currentVersion: string,
+  state: 'checking' | 'up-to-date' | 'available' | 'downloading' | 'ready',
+  input: {
+    version?: unknown
+    releaseName?: unknown
+    progress?: unknown
+    checkedAt?: number
+  } = {}
+): UpdateStatus {
+  const status: UpdateStatus = {
+    state,
+    currentVersion,
+    releasePageUrl: UPDATE_RELEASES_PAGE_URL
+  }
+  const version = normalizeUpdateVersion(input.version)
+  if (version) {
+    status.latestVersion = version
+    if (state !== 'up-to-date') {
+      const tag = `v${version}`
+      status.releaseTag = tag
+      const releaseUrl = releaseUrlForTag(tag)
+      if (releaseUrl) status.releaseUrl = releaseUrl
+    }
+  }
+  if (typeof input.releaseName === 'string') {
+    const name = input.releaseName.trim().slice(0, 120)
+    if (name) status.releaseName = name
+  }
+  if (typeof input.checkedAt === 'number' && Number.isFinite(input.checkedAt)) {
+    status.checkedAt = input.checkedAt
+  }
+  if (state === 'downloading') {
+    status.progress = normalizeUpdateProgress(input.progress)
+  }
+  return status
+}
+
+export function checkingUpdateStatus(currentVersion: string): UpdateStatus {
+  return releaseStatus(currentVersion, 'checking')
+}
+
+export function upToDateUpdateStatus(
+  currentVersion: string,
+  latestVersion?: unknown,
+  checkedAt: number = Date.now()
+): UpdateStatus {
+  return releaseStatus(currentVersion, 'up-to-date', { version: latestVersion, checkedAt })
+}
+
+export function availableUpdateStatus(
+  currentVersion: string,
+  latestVersion: unknown,
+  releaseName?: unknown,
+  checkedAt: number = Date.now()
+): UpdateStatus {
+  return releaseStatus(currentVersion, 'available', {
+    version: latestVersion,
+    releaseName,
+    checkedAt
+  })
+}
+
+export function downloadingUpdateStatus(
+  currentVersion: string,
+  latestVersion: unknown,
+  progress: unknown,
+  releaseName?: unknown,
+  checkedAt?: number
+): UpdateStatus {
+  return releaseStatus(currentVersion, 'downloading', {
+    version: latestVersion,
+    releaseName,
+    progress,
+    checkedAt
+  })
+}
+
+export function readyUpdateStatus(
+  currentVersion: string,
+  latestVersion: unknown,
+  releaseName?: unknown,
+  checkedAt: number = Date.now()
+): UpdateStatus {
+  return releaseStatus(currentVersion, 'ready', {
+    version: latestVersion,
+    releaseName,
+    checkedAt
+  })
+}
+
+export function errorUpdateStatus(
+  currentVersion: string,
+  error: unknown,
+  checkedAt: number = Date.now()
+): UpdateStatus {
   return {
-    ...base,
-    state: 'up-to-date',
-    latestVersion
+    state: 'error',
+    currentVersion,
+    releasePageUrl: UPDATE_RELEASES_PAGE_URL,
+    checkedAt,
+    message: normalizeUpdateErrorMessage(error)
   }
 }
 
@@ -291,6 +398,11 @@ export function parseUpdateCheckRequest(raw: unknown): { manual: boolean } | nul
   const manual = (raw as { manual?: unknown }).manual
   if (typeof manual !== 'boolean') return null
   return { manual }
+}
+
+/** Download/install IPC channels take no payload at all. */
+export function parseUpdateEmptyRequest(raw: unknown): true | null {
+  return raw === undefined ? true : null
 }
 
 /**
@@ -311,16 +423,25 @@ export function describeUpdateStatus(status: UpdateStatus | null | undefined): s
       return 'Not checked yet.'
     case 'disabled':
       return status.disabledReason === 'portable'
-        ? 'Update checks are disabled for portable builds. Install Lenore to receive update notifications.'
-        : 'Update checks are disabled in development builds.'
+        ? 'Updates are disabled for portable builds. Install Lenore to receive in-app updates.'
+        : 'Updates are disabled in development builds.'
     case 'checking':
-      return 'Checking GitHub Releases…'
+      return 'Checking...'
     case 'up-to-date':
       return `You're up to date on v${status.currentVersion}.`
     case 'available':
-      return `Lenore ${status.latestVersion} is available. You're on v${status.currentVersion}.`
+      return `Lenore ${status.latestVersion ?? 'update'} is available. You're on v${status.currentVersion}.`
+    case 'downloading': {
+      const percent = normalizeUpdateProgress(status.progress)
+      const label = status.latestVersion ? `Lenore ${status.latestVersion}` : 'the update'
+      return `Downloading ${label}... ${percent}%`
+    }
+    case 'ready': {
+      const label = status.latestVersion ? `Lenore ${status.latestVersion}` : 'The update'
+      return `${label} is ready. Restart to update.`
+    }
     case 'error':
-      return status.message || 'Could not check for updates.'
+      return status.message || 'Update failed.'
     default:
       return 'Not checked yet.'
   }

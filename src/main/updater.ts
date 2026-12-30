@@ -1,27 +1,44 @@
-import { Notification, net, shell } from 'electron'
+import { Notification, shell } from 'electron'
 import {
-  UPDATE_RELEASE_API_URL,
+  autoUpdater,
+  type AppUpdater,
+  type ProgressInfo,
+  type UpdateDownloadedEvent,
+  type UpdateInfo
+} from 'electron-updater'
+import {
+  availableUpdateStatus,
+  checkingUpdateStatus,
   disabledUpdateStatus,
-  evaluateLatestRelease,
+  downloadingUpdateStatus,
+  errorUpdateStatus,
   idleUpdateStatus,
   normalizeUpdateReleaseUrl,
+  normalizeUpdateVersion,
+  readyUpdateStatus,
   resolveUpdateSupport,
+  upToDateUpdateStatus,
   type UpdateStatus
 } from '../shared/updates'
 
 /**
- * Prompt 6: notify-only update service.
+ * In-app auto-update service backed by electron-updater's GitHub Releases
+ * provider (see publish in electron-builder.yml).
  *
- * Checks GitHub Releases for a newer stable tag and tells the user where to
- * get it. It deliberately has no download, staged-update, quit-and-install or
- * third-party updater-library path: the shipped builds are Authenticode-unsigned,
- * so the user always opens the release page and chooses whether to install.
+ * electron-updater checks latest.yml, verifies the downloaded installer's
+ * SHA-512 hash and hands off to NSIS for the restart-and-install step. Builds
+ * are Authenticode-unsigned today, so win.verifyUpdateCodeSignature is false
+ * in electron-builder.yml.
+ *
+ * Downloads are always explicit (autoDownload = false) and nothing installs
+ * on a normal quit (autoInstallOnAppQuit = false): the user chooses Download,
+ * then Restart & Install in Settings > About.
  *
  * Disabled cleanly in development builds and in the Windows portable build
- * (electron-builder sets PORTABLE_EXECUTABLE_DIR there), with no network call.
+ * (electron-builder sets PORTABLE_EXECUTABLE_DIR there): no listeners are
+ * attached and no updater call or network request is made.
  */
 
-const CHECK_TIMEOUT_MS = 10_000
 const STARTUP_CHECK_DELAY_MS = 4_000
 
 export interface UpdateServiceOptions {
@@ -33,11 +50,8 @@ export interface UpdateServiceOptions {
   isAutoCheckEnabled: () => boolean
   /** Called whenever the status changes so the shell Settings page can update. */
   onStatus?: (status: UpdateStatus) => void
-  /** Test seam; production uses Electron's net.fetch. */
-  fetchRelease?: (
-    url: string,
-    init: { method: string; headers: Record<string, string>; signal: AbortSignal }
-  ) => Promise<Response>
+  /** Test seam; production uses electron-updater's shared autoUpdater. */
+  autoUpdater?: AppUpdater
   /** Test seam; production opens the release page in the default browser. */
   openExternal?: (url: string) => void
   /** Test seam; production shows a native Windows toast. */
@@ -48,7 +62,11 @@ export interface UpdateService {
   getStatus(): UpdateStatus
   /** Manual checks always run (unless disabled); automatic checks respect the setting. */
   check(options?: { manual?: boolean }): Promise<UpdateStatus>
-  /** Schedules the one-time startup notify-only check. */
+  /** Downloads the update found by the latest check and reports progress via status. */
+  downloadUpdate(): Promise<UpdateStatus>
+  /** Restarts into the downloaded NSIS installer once the status is ready. */
+  installUpdate(): UpdateStatus
+  /** Schedules the one-time startup update check. */
   scheduleStartupCheck(): void
   dispose(): void
 }
@@ -76,7 +94,7 @@ export function createUpdateService(options: UpdateServiceOptions): UpdateServic
     platform: options.platform ?? process.platform,
     env: options.env ?? process.env
   })
-  const fetchRelease = options.fetchRelease ?? ((url, init) => net.fetch(url, init))
+  const updater = options.autoUpdater ?? autoUpdater
   const openExternal =
     options.openExternal ??
     ((url: string) => {
@@ -88,9 +106,12 @@ export function createUpdateService(options: UpdateServiceOptions): UpdateServic
   let status: UpdateStatus = support.enabled
     ? idleUpdateStatus(options.currentVersion)
     : disabledUpdateStatus(options.currentVersion, support.reason)
-  let inFlight: Promise<UpdateStatus> | null = null
+  let checkInFlight: Promise<UpdateStatus> | null = null
+  let downloadInFlight: Promise<UpdateStatus> | null = null
   let startupTimer: ReturnType<typeof setTimeout> | null = null
+  let checkWasManual = false
   let disposed = false
+  let detachUpdater: (() => void) | null = null
 
   const setStatus = (next: UpdateStatus): UpdateStatus => {
     status = next
@@ -104,94 +125,244 @@ export function createUpdateService(options: UpdateServiceOptions): UpdateServic
     return status
   }
 
-  const notifyAvailable = (next: UpdateStatus): void => {
-    if (next.state !== 'available' || !next.releaseUrl) return
+  const openReleasePage = (next: UpdateStatus): void => {
     const releaseUrl = normalizeUpdateReleaseUrl(next.releaseUrl)
-    if (!releaseUrl) return
+    if (releaseUrl) openExternal(releaseUrl)
+  }
+
+  const notifyAvailable = (next: UpdateStatus): void => {
+    const releaseUrl = normalizeUpdateReleaseUrl(next.releaseUrl)
+    if (next.state !== 'available' || !releaseUrl) return
     notify(
       'Lenore update available',
-      `Lenore ${next.latestVersion} is available (you're on v${next.currentVersion}). Click to open the release page.`,
+      `Lenore ${next.latestVersion} is available (you're on v${next.currentVersion}). Open Settings > About to download it.`,
       () => openExternal(releaseUrl)
     )
   }
 
-  const runCheck = async (manual: boolean): Promise<UpdateStatus> => {
-    if (!support.enabled) {
-      return setStatus(disabledUpdateStatus(options.currentVersion, support.reason))
-    }
-    if (inFlight) return inFlight
+  const notifyReady = (next: UpdateStatus): void => {
+    if (next.state !== 'ready') return
+    const versionLabel = next.latestVersion ? `Lenore ${next.latestVersion}` : 'A Lenore update'
+    notify(
+      'Lenore update ready',
+      `${versionLabel} has been downloaded. Open Settings > About and choose Restart & Install.`,
+      () => openReleasePage(next)
+    )
+  }
 
-    setStatus({
-      state: 'checking',
-      currentVersion: options.currentVersion,
-      releasePageUrl: status.releasePageUrl
-    })
+  // Explicit user-controlled flow: checks never download, and a normal quit
+  // never installs a staged update. Only installUpdate() calls quitAndInstall.
+  updater.autoDownload = false
+  updater.autoInstallOnAppQuit = false
+
+  if (support.enabled) {
+    const onCheckingForUpdate = (): void => {
+      if (disposed) return
+      setStatus(checkingUpdateStatus(options.currentVersion))
+    }
+
+    const onUpdateAvailable = (info: UpdateInfo): void => {
+      if (disposed) return
+      const version = normalizeUpdateVersion(info?.version)
+      if (!version) {
+        setStatus(
+          errorUpdateStatus(
+            options.currentVersion,
+            'The update metadata contains an invalid version.',
+            Date.now()
+          )
+        )
+        return
+      }
+      const next = setStatus(
+        availableUpdateStatus(options.currentVersion, version, info?.releaseName, Date.now())
+      )
+      if (!checkWasManual) notifyAvailable(next)
+    }
+
+    const onUpdateNotAvailable = (info: UpdateInfo): void => {
+      if (disposed) return
+      setStatus(
+        upToDateUpdateStatus(
+          options.currentVersion,
+          normalizeUpdateVersion(info?.version) ?? undefined,
+          Date.now()
+        )
+      )
+    }
+
+    const onDownloadProgress = (progress: ProgressInfo): void => {
+      if (disposed) return
+      setStatus(
+        downloadingUpdateStatus(
+          options.currentVersion,
+          status.latestVersion,
+          progress?.percent,
+          status.releaseName,
+          status.checkedAt
+        )
+      )
+    }
+
+    const onUpdateDownloaded = (event: UpdateDownloadedEvent): void => {
+      if (disposed) return
+      const version = normalizeUpdateVersion(event?.version) ?? status.latestVersion
+      const releaseName =
+        typeof event?.releaseName === 'string' && event.releaseName.trim()
+          ? event.releaseName.trim()
+          : status.releaseName
+      const wasReady = status.state === 'ready'
+      const next = setStatus(
+        readyUpdateStatus(
+          options.currentVersion,
+          version,
+          releaseName,
+          status.checkedAt ?? Date.now()
+        )
+      )
+      if (!wasReady && next.state === 'ready') notifyReady(next)
+    }
+
+    const onUpdaterError = (error: unknown): void => {
+      if (disposed) return
+      setStatus(errorUpdateStatus(options.currentVersion, error, Date.now()))
+    }
+
+    updater.on('checking-for-update', onCheckingForUpdate)
+    updater.on('update-available', onUpdateAvailable)
+    updater.on('update-not-available', onUpdateNotAvailable)
+    updater.on('download-progress', onDownloadProgress)
+    updater.on('update-downloaded', onUpdateDownloaded)
+    updater.on('error', onUpdaterError)
+
+    detachUpdater = () => {
+      updater.removeListener('checking-for-update', onCheckingForUpdate)
+      updater.removeListener('update-available', onUpdateAvailable)
+      updater.removeListener('update-not-available', onUpdateNotAvailable)
+      updater.removeListener('download-progress', onDownloadProgress)
+      updater.removeListener('update-downloaded', onUpdateDownloaded)
+      updater.removeListener('error', onUpdaterError)
+    }
+  }
+
+  const runCheck = (manual: boolean): Promise<UpdateStatus> => {
+    if (!support.enabled) {
+      return Promise.resolve(setStatus(disabledUpdateStatus(options.currentVersion, support.reason)))
+    }
+    if (checkInFlight) return checkInFlight
+
+    checkWasManual = manual
+    setStatus(checkingUpdateStatus(options.currentVersion))
 
     const task = (async (): Promise<UpdateStatus> => {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS)
       try {
-        const response = await fetchRelease(UPDATE_RELEASE_API_URL, {
-          method: 'GET',
-          headers: {
-            Accept: 'application/vnd.github+json',
-            'User-Agent': `Lenore/${options.currentVersion}`,
-            'X-GitHub-Api-Version': '2022-11-28'
-          },
-          signal: controller.signal
-        })
-        if (response.status === 404) {
-          return setStatus({
-            state: 'error',
-            currentVersion: options.currentVersion,
-            releasePageUrl: status.releasePageUrl,
-            checkedAt: Date.now(),
-            message: 'No published GitHub release was found yet.'
-          })
+        const result = await updater.checkForUpdates()
+        if (!result) {
+          return status.state === 'checking'
+            ? setStatus(
+                errorUpdateStatus(
+                  options.currentVersion,
+                  'The updater is not active in this build.',
+                  Date.now()
+                )
+              )
+            : status
         }
-        if (!response.ok) {
-          return setStatus({
-            state: 'error',
-            currentVersion: options.currentVersion,
-            releasePageUrl: status.releasePageUrl,
-            checkedAt: Date.now(),
-            message: `GitHub returned HTTP ${response.status} while checking for updates.`
-          })
+        // Event handlers normally set the final status first; this fallback
+        // keeps injected/test updaters and edge cases consistent.
+        if (status.state !== 'checking') return status
+        const info = result.updateInfo ?? result.versionInfo
+        const version = normalizeUpdateVersion(info?.version)
+        if (!result.isUpdateAvailable) {
+          return setStatus(
+            upToDateUpdateStatus(options.currentVersion, version ?? undefined, Date.now())
+          )
         }
-        let payload: unknown
-        try {
-          payload = await response.json()
-        } catch {
-          return setStatus({
-            state: 'error',
-            currentVersion: options.currentVersion,
-            releasePageUrl: status.releasePageUrl,
-            checkedAt: Date.now(),
-            message: 'GitHub returned an unreadable release response.'
-          })
+        if (!version) {
+          return setStatus(
+            errorUpdateStatus(
+              options.currentVersion,
+              'The update metadata contains an invalid version.',
+              Date.now()
+            )
+          )
         }
-        const next = setStatus(evaluateLatestRelease(payload, options.currentVersion))
+        const next = setStatus(
+          availableUpdateStatus(options.currentVersion, version, info?.releaseName, Date.now())
+        )
         if (!manual) notifyAvailable(next)
         return next
       } catch (error) {
-        const aborted = error instanceof Error && error.name === 'AbortError'
-        return setStatus({
-          state: 'error',
-          currentVersion: options.currentVersion,
-          releasePageUrl: status.releasePageUrl,
-          checkedAt: Date.now(),
-          message: aborted
-            ? 'The update check timed out. You can try again from Settings.'
-            : 'Could not reach GitHub Releases. Check your connection and try again.'
-        })
+        if (status.state === 'error') return status
+        return setStatus(errorUpdateStatus(options.currentVersion, error, Date.now()))
       } finally {
-        clearTimeout(timer)
+        checkInFlight = null
+        checkWasManual = false
       }
-    })().finally(() => {
-      inFlight = null
-    })
-    inFlight = task
+    })()
+    checkInFlight = task
     return task
+  }
+
+  const runDownload = (): Promise<UpdateStatus> => {
+    if (!support.enabled) {
+      return Promise.resolve(setStatus(disabledUpdateStatus(options.currentVersion, support.reason)))
+    }
+    if (downloadInFlight) return downloadInFlight
+    if (status.state === 'ready') return Promise.resolve(status)
+    // Fail closed: downloading is only valid immediately after a check found
+    // an available update and the service holds its version metadata.
+    if (status.state !== 'available' || !status.latestVersion) return Promise.resolve(status)
+
+    setStatus(
+      downloadingUpdateStatus(
+        options.currentVersion,
+        status.latestVersion,
+        0,
+        status.releaseName,
+        status.checkedAt
+      )
+    )
+
+    const task = (async (): Promise<UpdateStatus> => {
+      try {
+        await updater.downloadUpdate()
+        if (status.state !== 'ready' && status.state !== 'error') {
+          const next = setStatus(
+            readyUpdateStatus(
+              options.currentVersion,
+              status.latestVersion,
+              status.releaseName,
+              status.checkedAt ?? Date.now()
+            )
+          )
+          notifyReady(next)
+          return next
+        }
+        return status
+      } catch (error) {
+        if (status.state === 'error') return status
+        return setStatus(errorUpdateStatus(options.currentVersion, error, Date.now()))
+      } finally {
+        downloadInFlight = null
+      }
+    })()
+    downloadInFlight = task
+    return task
+  }
+
+  const runInstall = (): UpdateStatus => {
+    if (!support.enabled) {
+      return setStatus(disabledUpdateStatus(options.currentVersion, support.reason))
+    }
+    // Fail closed until the download finished and electron-updater staged it.
+    if (status.state !== 'ready') return status
+    try {
+      updater.quitAndInstall()
+    } catch (error) {
+      return setStatus(errorUpdateStatus(options.currentVersion, error, Date.now()))
+    }
+    return status
   }
 
   return {
@@ -202,6 +373,8 @@ export function createUpdateService(options: UpdateServiceOptions): UpdateServic
       const manual = request?.manual === true
       return runCheck(manual)
     },
+    downloadUpdate: runDownload,
+    installUpdate: runInstall,
     scheduleStartupCheck: () => {
       if (!support.enabled || startupTimer || disposed) return
       if (!options.isAutoCheckEnabled()) return
@@ -213,6 +386,8 @@ export function createUpdateService(options: UpdateServiceOptions): UpdateServic
     },
     dispose: () => {
       disposed = true
+      detachUpdater?.()
+      detachUpdater = null
       if (startupTimer) {
         clearTimeout(startupTimer)
         startupTimer = null

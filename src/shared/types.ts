@@ -1009,9 +1009,10 @@ export interface BrowserSettings {
   /** Chrome-style extensions developer mode (IDs, Load unpacked) */
   developerMode: boolean
   /**
-   * Notify-only update checks via GitHub Releases (default true). When a newer
-   * version exists Lenore notifies with a link to the release page; it never
-   * downloads or installs updates automatically. Portable/dev builds ignore it.
+   * Automatic update checks via GitHub Releases (default true). Installed
+   * builds use electron-updater to check for newer versions, then let the user
+   * download and restart to install from Settings > About. Portable/dev builds
+   * ignore it.
    */
   updateChecksEnabled: boolean
   /** Store extension IDs that are installed but switched off */

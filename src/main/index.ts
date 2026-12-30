@@ -83,6 +83,7 @@ import { createUpdateService, type UpdateService } from './updater'
 import {
   idleUpdateStatus,
   parseUpdateCheckRequest,
+  parseUpdateEmptyRequest,
   parseUpdateOpenReleaseRequest
 } from '../shared/updates'
 
@@ -492,8 +493,9 @@ function bootstrapApp(): void {
     mainWindow.on('enter-full-screen', layoutChanged)
     mainWindow.on('leave-full-screen', layoutChanged)
     mainWindow.on('show', layoutChanged)
-    // Prompt 6: notify-only update checks (GitHub Releases). Shell-only IPC,
-    // disabled cleanly in dev and portable builds, never downloads/installs.
+    // In-app auto-updates via electron-updater (GitHub Releases). Shell-only
+    // IPC, disabled cleanly in dev and portable builds; downloads and installs
+    // only run when the user chooses them in Settings > About.
     updateService = createUpdateService({
       currentVersion: app.getVersion(),
       isPackaged: app.isPackaged,
@@ -532,7 +534,7 @@ function bootstrapApp(): void {
       if (process.platform !== 'darwin' && !quitting) app.quit()
     })
     await engine.init(mainWindow)
-    // One-time notify-only check after startup settles; it never blocks the
+    // One-time update check after startup settles; it never blocks the
     // window and makes no request when disabled (portable/dev/off).
     updateService?.scheduleStartupCheck()
 
@@ -1386,8 +1388,8 @@ function registerIpc(eng: BrowserEngine): void {
     ) => eng.clearBrowsingData(options || {})
   )
   handle('lenore:app-info', () => eng.getAppInfo())
-  // Prompt 6: notify-only update checks. Only the shell bridge can reach
-  // these (IPC_ROLE_POLICIES = SHELL); payloads are strictly validated.
+  // In-app auto-update IPC. Only the shell bridge can reach these
+  // (IPC_ROLE_POLICIES = SHELL); payloads are strictly validated.
   handle('lenore:update-status', () =>
     updateService ? updateService.getStatus() : idleUpdateStatus(app.getVersion())
   )
@@ -1396,6 +1398,16 @@ function registerIpc(eng: BrowserEngine): void {
     if (!request) throw new Error('Invalid update check request')
     if (!updateService) return idleUpdateStatus(app.getVersion())
     return updateService.check({ manual: request.manual })
+  })
+  handle('lenore:update-download', (_e, payload: unknown) => {
+    if (!parseUpdateEmptyRequest(payload)) throw new Error('Invalid update download request')
+    if (!updateService) return idleUpdateStatus(app.getVersion())
+    return updateService.downloadUpdate()
+  })
+  handle('lenore:update-install', (_e, payload: unknown) => {
+    if (!parseUpdateEmptyRequest(payload)) throw new Error('Invalid update install request')
+    if (!updateService) return idleUpdateStatus(app.getVersion())
+    return updateService.installUpdate()
   })
   handle('lenore:update-open-release', async (_e, payload: unknown) => {
     const url = parseUpdateOpenReleaseRequest(payload)

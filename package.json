@@ -24,6 +24,7 @@
     "@ghostery/adblocker-electron": "^2.20.3",
     "@node-rs/argon2": "2.2.2",
     "electron-chrome-web-store": "^0.13.0",
+    "electron-updater": "^6.8.11",
     "lucide-react": "^0.475.0",
     "undici": "^8.14.1",
     "zustand": "^5.0.3"

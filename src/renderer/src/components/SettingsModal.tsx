@@ -2876,6 +2876,7 @@ const AboutSection: React.FC<{
   const [info, setInfo] = useState<AppInfo | null>(null)
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [pendingUpdateAction, setPendingUpdateAction] = useState<'download' | 'install' | null>(null)
   const [updateError, setUpdateError] = useState<string | null>(null)
   useEffect(() => {
     let cancelled = false
@@ -2904,13 +2905,24 @@ const AboutSection: React.FC<{
     const unsubscribe = window.lenore.onUpdateStatus((status) => {
       if (cancelled) return
       setUpdateStatus(status)
+      setUpdateError(null)
       if (status.state !== 'checking') setCheckingUpdate(false)
+      if (status.state !== 'checking' && status.state !== 'available') {
+        setPendingUpdateAction(null)
+      }
     })
     return () => {
       cancelled = true
       unsubscribe()
     }
   }, [])
+  const updateFailureMessage = (error: unknown, fallback: string): string => {
+    const message =
+      error && typeof error === 'object' && 'message' in error
+        ? String((error as { message?: unknown }).message ?? '').trim()
+        : ''
+    return message || fallback
+  }
   const checkForUpdates = (): void => {
     setUpdateError(null)
     setCheckingUpdate(true)
@@ -2920,17 +2932,52 @@ const AboutSection: React.FC<{
         setUpdateStatus(status)
         setCheckingUpdate(false)
       })
-      .catch(() => {
+      .catch((error) => {
         setCheckingUpdate(false)
-        setUpdateError('Could not check for updates. Try again.')
+        setUpdateError(updateFailureMessage(error, 'Could not check for updates.'))
+      })
+  }
+  const downloadUpdate = (): void => {
+    setUpdateError(null)
+    setPendingUpdateAction('download')
+    window.lenore
+      .downloadUpdate()
+      .then((status) => {
+        setUpdateStatus(status)
+        setPendingUpdateAction(null)
+      })
+      .catch((error) => {
+        setPendingUpdateAction(null)
+        setUpdateError(updateFailureMessage(error, 'Could not download the update.'))
+      })
+  }
+  const installUpdate = (): void => {
+    setUpdateError(null)
+    setPendingUpdateAction('install')
+    window.lenore
+      .installUpdate()
+      .then((status) => {
+        setUpdateStatus(status)
+        setPendingUpdateAction(null)
+      })
+      .catch((error) => {
+        setPendingUpdateAction(null)
+        setUpdateError(updateFailureMessage(error, 'Could not start the installer.'))
       })
   }
   const openRelease = (url: string): void => {
     setUpdateError(null)
-    window.lenore.openUpdateRelease(url).catch(() => {
-      setUpdateError('Could not open the release page.')
+    window.lenore.openUpdateRelease(url).catch((error) => {
+      setUpdateError(updateFailureMessage(error, 'Could not open the release page.'))
     })
   }
+  const updateState = updateStatus?.state
+  const isChecking = checkingUpdate || updateState === 'checking'
+  const isDownloading = updateState === 'downloading'
+  const isAvailable = updateState === 'available'
+  const isReady = updateState === 'ready'
+  const checkDisabled =
+    isChecking || isDownloading || isReady || updateState === 'disabled' || pendingUpdateAction !== null
 
   const rows: { label: string; value: string; tag?: boolean }[] = info
     ? [
@@ -2992,8 +3039,8 @@ const AboutSection: React.FC<{
             <span className="st-row-label st-row-label--setup">
               <span className="st-row-title">Automatic update checks</span>
               <span className="st-row-hint">
-                Notify-only: Lenore checks GitHub Releases for a newer version and links you to the
-                release page. Nothing is downloaded or installed automatically. Portable builds
+                Lenore checks GitHub Releases for new versions and lets you download them in-app,
+                then restart to install. Updates never install without your action. Portable builds
                 skip update checks.
               </span>
             </span>
@@ -3011,7 +3058,7 @@ const AboutSection: React.FC<{
               </span>
             </span>
             <div className="flex flex-wrap items-center justify-end gap-2">
-              {updateStatus?.state === 'available' && updateStatus.releaseUrl && (
+              {isAvailable && updateStatus?.releaseUrl && (
                 <button
                   type="button"
                   className="st-action-btn"
@@ -3022,19 +3069,51 @@ const AboutSection: React.FC<{
                   View release
                 </button>
               )}
+              {isAvailable && (
+                <button
+                  type="button"
+                  className="st-action-btn"
+                  data-download-update
+                  disabled={pendingUpdateAction === 'download'}
+                  onClick={downloadUpdate}
+                >
+                  {pendingUpdateAction === 'download' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  Download
+                </button>
+              )}
+              {isReady && (
+                <button
+                  type="button"
+                  className="st-action-btn"
+                  data-install-update
+                  disabled={pendingUpdateAction === 'install'}
+                  onClick={installUpdate}
+                >
+                  {pendingUpdateAction === 'install' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  {'Restart & Install'}
+                </button>
+              )}
               <button
                 type="button"
                 className="st-action-btn"
                 data-check-updates
-                disabled={checkingUpdate}
+                disabled={checkDisabled}
                 onClick={checkForUpdates}
               >
-                {checkingUpdate ? (
+                {isChecking ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                 ) : (
                   <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
-                {checkingUpdate ? 'Checking…' : 'Check for updates'}
+                {isChecking ? 'Checking...' : 'Check for updates'}
               </button>
             </div>
           </div>

@@ -1,8 +1,8 @@
 appId: com.lenore.browser
 productName: Lenore
-# Prompt 6: GitHub Releases publish target for notify-only update checks.
-# Lenore only reads the latest release metadata and links to the release page;
-# it never auto-downloads or auto-installs updates.
+# GitHub Releases publish target for electron-updater. NSIS builds generate
+# latest.yml and blockmap metadata so installed copies can check, download and
+# restart to install new versions from the in-app updater.
 publish:
   provider: github
   owner: Hamter0130
@@ -49,6 +49,10 @@ win:
   target:
     - nsis
     - portable
+  # Builds are Authenticode-unsigned for now, so publisher-name signature
+  # verification cannot pass. electron-updater still verifies the SHA-512 hash
+  # from latest.yml before installing a downloaded update.
+  verifyUpdateCodeSignature: false
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true

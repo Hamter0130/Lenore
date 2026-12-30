@@ -127,10 +127,12 @@ export const shellBridge = {
   deleteSpace: (spaceId: string): void => ipcRenderer.send('lenore:delete-space', spaceId),
   expandPeek: (): Promise<void> => ipcRenderer.invoke('lenore:expand-peek'),
   getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('lenore:app-info'),
-  /** Prompt 6: notify-only update status / manual check (shell only). */
+  /** In-app auto-update status / check / download / install (shell only). */
   getUpdateStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke('lenore:update-status'),
   checkForUpdates: (): Promise<UpdateStatus> =>
     ipcRenderer.invoke('lenore:update-check', { manual: true }),
+  downloadUpdate: (): Promise<UpdateStatus> => ipcRenderer.invoke('lenore:update-download'),
+  installUpdate: (): Promise<UpdateStatus> => ipcRenderer.invoke('lenore:update-install'),
   openUpdateRelease: (url: string): Promise<boolean> =>
     ipcRenderer.invoke('lenore:update-open-release', { url }),
   onUpdateStatus: (cb: (status: UpdateStatus) => void): (() => void) => {

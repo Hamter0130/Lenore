@@ -8,7 +8,7 @@ Lenore is an ultra-lean, privacy-first Chromium browser for Windows, built on ca
 - **No telemetry.** Lenore has no analytics, crash reporting or usage tracking, and makes no background calls home.
 - **Your data stays local.** Spaces, history, permissions, case files and the password vault live in your local profile. The vault is encrypted locally (Argon2id + authenticated encryption); there is no cloud sync or recovery service.
 - **Filter lists update on demand.** uBO auto-update is disabled; bundled lists are used and newer lists are fetched only when you press "Update filter lists now".
-- **Notify-only update checks.** Installed builds check GitHub Releases for a newer version and, when one exists, notify you with a link to the release page. Lenore never downloads or installs updates silently or automatically, and the automatic check can be turned off in Settings > About. Portable builds skip update checks entirely and make no update network request.
+- **In-app updates.** Installed builds check GitHub Releases for newer versions and let you download them in-app, then restart to install from Settings > About. Updates never install without your action, and automatic checks can be turned off in Settings > About. Downloaded updates are verified against the SHA-512 hash in latest.yml. Portable builds skip update checks entirely and make no update network request.
 
 ## Downloads and unsigned builds
 

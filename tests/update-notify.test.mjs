@@ -1,41 +1,41 @@
-// Prompt 6: notify-only update checks (GitHub Releases). Pure logic tests
-// plus static wiring/security checks; no Electron runtime needed.
+// In-app auto-update status helpers, portable/dev guards, and static wiring
+// checks. No Electron runtime is needed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  UPDATE_RELEASE_API_URL,
   UPDATE_RELEASE_TAG_URL_PREFIX,
   UPDATE_RELEASES_PAGE_URL,
+  availableUpdateStatus,
+  checkingUpdateStatus,
   compareVersions,
   describeUpdateStatus,
   disabledUpdateStatus,
-  evaluateLatestRelease,
+  downloadingUpdateStatus,
+  errorUpdateStatus,
   formatVersion,
   idleUpdateStatus,
   isNewerVersion,
   isPortableBuild,
+  normalizeUpdateErrorMessage,
+  normalizeUpdateProgress,
   normalizeUpdateReleaseUrl,
+  normalizeUpdateVersion,
   parseUpdateCheckRequest,
+  parseUpdateEmptyRequest,
   parseUpdateOpenReleaseRequest,
   parseVersion,
+  readyUpdateStatus,
   releaseUrlForTag,
-  resolveUpdateSupport
+  resolveUpdateSupport,
+  upToDateUpdateStatus
 } from '../src/shared/updates.ts'
 import { IPC_ROLE_POLICIES } from '../src/main/ipcPolicies.ts'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (rel) => readFileSync(join(root, rel), 'utf8')
-
-const stableRelease = (overrides = {}) => ({
-  tag_name: 'v1.2.0',
-  name: 'Lenore 1.2.0',
-  draft: false,
-  prerelease: false,
-  ...overrides
-})
 
 // ---------------------------------------------------------------------------
 // Version parsing and comparison
@@ -105,9 +105,13 @@ test('isNewerVersion is strict: newer true, equal/older/invalid false', () => {
   assert.equal(isNewerVersion('1.1.0', 'bogus'), false)
 })
 
-test('formatVersion drops v prefix and build metadata', () => {
+test('formatVersion and normalizeUpdateVersion canonicalize versions', () => {
   assert.equal(formatVersion(parseVersion('v1.2.3+meta')), '1.2.3')
   assert.equal(formatVersion(parseVersion('v1.2.3-rc.1+meta')), '1.2.3-rc.1')
+  assert.equal(normalizeUpdateVersion('v1.2.0'), '1.2.0')
+  assert.equal(normalizeUpdateVersion('1.2.0+build'), '1.2.0')
+  assert.equal(normalizeUpdateVersion('not-a-version'), null)
+  assert.equal(normalizeUpdateVersion(null), null)
 })
 
 // ---------------------------------------------------------------------------
@@ -168,63 +172,90 @@ test('disabled status explains portable vs development', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Release evaluation (notify-only decisions)
+// Update states, progress and real error messages
 // ---------------------------------------------------------------------------
 
 test('release URLs point at Hamter0130/Lenore GitHub Releases', () => {
   assert.equal(UPDATE_RELEASES_PAGE_URL, 'https://github.com/Hamter0130/Lenore/releases')
-  assert.equal(
-    UPDATE_RELEASE_API_URL,
-    'https://api.github.com/repos/Hamter0130/Lenore/releases/latest'
-  )
   assert.equal(UPDATE_RELEASE_TAG_URL_PREFIX, 'https://github.com/Hamter0130/Lenore/releases/tag/')
 })
 
-test('evaluateLatestRelease marks a newer stable tag available with an allowlisted release URL', () => {
-  const status = evaluateLatestRelease(stableRelease(), '1.1.9', 12345)
-  assert.equal(status.state, 'available')
-  assert.equal(status.currentVersion, '1.1.9')
-  assert.equal(status.latestVersion, '1.2.0')
-  assert.equal(status.releaseTag, 'v1.2.0')
-  assert.equal(status.releaseName, 'Lenore 1.2.0')
-  assert.equal(status.releaseUrl, 'https://github.com/Hamter0130/Lenore/releases/tag/v1.2.0')
-  assert.equal(status.checkedAt, 12345)
-  assert.match(describeUpdateStatus(status), /1\.2\.0 is available/)
+test('state helpers cover idle, checking, up-to-date, available, downloading, ready and error', () => {
+  const idle = idleUpdateStatus('1.0.0')
+  assert.equal(idle.state, 'idle')
+  assert.equal(describeUpdateStatus(idle), 'Not checked yet.')
+  assert.equal(describeUpdateStatus(null), 'Not checked yet.')
+
+  const checking = checkingUpdateStatus('1.0.0')
+  assert.equal(checking.state, 'checking')
+  assert.equal(describeUpdateStatus(checking), 'Checking...')
+
+  const upToDate = upToDateUpdateStatus('1.2.0', '1.2.0', 12345)
+  assert.equal(upToDate.state, 'up-to-date')
+  assert.equal(upToDate.latestVersion, '1.2.0')
+  assert.equal(upToDate.checkedAt, 12345)
+  assert.equal(upToDate.releaseUrl, undefined, 'no release link for up-to-date')
+  assert.match(describeUpdateStatus(upToDate), /up to date/)
+
+  const available = availableUpdateStatus('1.1.9', 'v1.2.0', 'Lenore 1.2.0', 54321)
+  assert.equal(available.state, 'available')
+  assert.equal(available.currentVersion, '1.1.9')
+  assert.equal(available.latestVersion, '1.2.0')
+  assert.equal(available.releaseTag, 'v1.2.0')
+  assert.equal(available.releaseName, 'Lenore 1.2.0')
+  assert.equal(available.checkedAt, 54321)
+  assert.equal(available.releaseUrl, 'https://github.com/Hamter0130/Lenore/releases/tag/v1.2.0')
+  assert.match(describeUpdateStatus(available), /Lenore 1\.2\.0 is available/)
+
+  const downloading = downloadingUpdateStatus('1.1.9', '1.2.0', 42.6, 'Lenore 1.2.0', 54321)
+  assert.equal(downloading.state, 'downloading')
+  assert.equal(downloading.progress, 43)
+  assert.equal(downloading.latestVersion, '1.2.0')
+  assert.equal(downloading.releaseUrl, available.releaseUrl)
+  assert.equal(downloading.checkedAt, 54321)
+  assert.match(describeUpdateStatus(downloading), /Downloading Lenore 1\.2\.0\.\.\. 43%/)
+
+  const ready = readyUpdateStatus('1.1.9', '1.2.0', 'Lenore 1.2.0', 54321)
+  assert.equal(ready.state, 'ready')
+  assert.equal(ready.latestVersion, '1.2.0')
+  assert.equal(ready.releaseUrl, available.releaseUrl)
+  assert.match(describeUpdateStatus(ready), /ready/i)
+  assert.match(describeUpdateStatus(ready), /Restart to update/)
+
+  const error = errorUpdateStatus('1.1.9', new Error('net::ERR_CONNECTION_REFUSED'), 999)
+  assert.equal(error.state, 'error')
+  assert.equal(error.message, 'net::ERR_CONNECTION_REFUSED')
+  assert.equal(error.checkedAt, 999)
+  assert.equal(describeUpdateStatus(error), 'net::ERR_CONNECTION_REFUSED')
 })
 
-test('evaluateLatestRelease reports up-to-date for equal and older tags', () => {
-  for (const tag of ['v1.2.0', 'v1.1.0', 'v0.9.9']) {
-    const status = evaluateLatestRelease(stableRelease({ tag_name: tag }), '1.2.0')
-    assert.equal(status.state, 'up-to-date', tag)
-    assert.equal(status.latestVersion, tag.replace(/^v/, ''))
-    assert.equal(status.releaseUrl, undefined, 'no release link for up-to-date')
-    assert.match(describeUpdateStatus(status), /up to date/)
-  }
+test('download progress is clamped to a clean 0-100 integer', () => {
+  assert.equal(normalizeUpdateProgress(0), 0)
+  assert.equal(normalizeUpdateProgress(12.4), 12)
+  assert.equal(normalizeUpdateProgress(12.5), 13)
+  assert.equal(normalizeUpdateProgress(100), 100)
+  assert.equal(normalizeUpdateProgress(-25), 0)
+  assert.equal(normalizeUpdateProgress(250), 100)
+  assert.equal(normalizeUpdateProgress(Number.NaN), 0)
+  assert.equal(normalizeUpdateProgress(Number.POSITIVE_INFINITY), 0)
+  assert.equal(normalizeUpdateProgress('50'), 0)
+  assert.equal(normalizeUpdateProgress(undefined), 0)
+
+  const status = downloadingUpdateStatus('1.0.0', '1.2.0', 999)
+  assert.equal(status.progress, 100)
+  assert.match(describeUpdateStatus(status), /100%/)
 })
 
-test('evaluateLatestRelease fails closed on draft, prerelease, malformed or invalid payloads', () => {
-  for (const payload of [
-    stableRelease({ draft: true }),
-    stableRelease({ prerelease: true }),
-    stableRelease({ tag_name: 'not-a-version' }),
-    stableRelease({ tag_name: 'v1.2' }),
-    stableRelease({ tag_name: 123 }),
-    stableRelease({ tag_name: 'v1.2.0/../../evil' }),
-    null,
-    'oops',
-    []
-  ]) {
-    const status = evaluateLatestRelease(payload, '1.0.0')
-    assert.equal(status.state, 'error', JSON.stringify(payload))
-    assert.equal(status.releaseUrl, undefined)
-    assert.ok(status.message && status.message.length > 0)
-  }
-  const badCurrent = evaluateLatestRelease(stableRelease(), 'not-a-version')
-  assert.equal(badCurrent.state, 'error')
-  // A non-stable latest tag is never advertised as an update.
-  const beta = evaluateLatestRelease(stableRelease({ tag_name: 'v9.0.0-beta.1' }), '1.0.0')
-  assert.equal(beta.state, 'available', 'prerelease tags can still be compared if tagged')
-  assert.equal(beta.latestVersion, '9.0.0-beta.1')
+test('real updater errors are normalized and never replaced with a generic connection message', () => {
+  assert.equal(normalizeUpdateErrorMessage(new Error('HTTP 503 from latest.yml')), 'HTTP 503 from latest.yml')
+  assert.equal(normalizeUpdateErrorMessage('  custom failure  '), 'custom failure')
+  assert.equal(normalizeUpdateErrorMessage({ message: 'SHA-512 mismatch' }), 'SHA-512 mismatch')
+  assert.equal(normalizeUpdateErrorMessage({ code: 'ERR_UPDATER_INVALID_SIGNATURE' }), 'ERR_UPDATER_INVALID_SIGNATURE')
+  assert.equal(normalizeUpdateErrorMessage(new Error('')), 'Unknown update error.')
+  assert.equal(normalizeUpdateErrorMessage(null), 'Unknown update error.')
+  const longMessage = normalizeUpdateErrorMessage('x'.repeat(1000))
+  assert.equal(longMessage.length, 400)
+  assert.ok(longMessage.endsWith('...'))
 })
 
 // ---------------------------------------------------------------------------
@@ -245,6 +276,13 @@ test('parseUpdateCheckRequest accepts exactly { manual: boolean }', () => {
     []
   ]) {
     assert.equal(parseUpdateCheckRequest(bad), null, JSON.stringify(bad))
+  }
+})
+
+test('parseUpdateEmptyRequest accepts only an absent payload for download/install', () => {
+  assert.equal(parseUpdateEmptyRequest(undefined), true)
+  for (const bad of [null, {}, [], true, false, '', { action: 'download' }, 0]) {
+    assert.equal(parseUpdateEmptyRequest(bad), null, JSON.stringify(bad))
   }
 })
 
@@ -307,17 +345,8 @@ test('parseUpdateOpenReleaseRequest accepts only { url: allowlisted }', () => {
   }
 })
 
-test('idle status and descriptions cover every state', () => {
-  const idle = idleUpdateStatus('1.0.0')
-  assert.equal(idle.state, 'idle')
-  assert.equal(describeUpdateStatus(idle), 'Not checked yet.')
-  assert.equal(describeUpdateStatus(null), 'Not checked yet.')
-  assert.match(describeUpdateStatus({ state: 'checking', currentVersion: '1.0.0', releasePageUrl: UPDATE_RELEASES_PAGE_URL }), /Checking/)
-  assert.match(describeUpdateStatus({ state: 'error', currentVersion: '1.0.0', releasePageUrl: UPDATE_RELEASES_PAGE_URL, message: 'boom' }), /boom/)
-})
-
 // ---------------------------------------------------------------------------
-// Static wiring and notify-only security checks
+// Static wiring and auto-update security checks
 // ---------------------------------------------------------------------------
 
 test('electron-builder.yml has GitHub publish target and keeps nsis + portable targets', () => {
@@ -328,56 +357,91 @@ test('electron-builder.yml has GitHub publish target and keeps nsis + portable t
   assert.match(yml, /repo:\s*Lenore/)
   assert.match(yml, /- nsis/)
   assert.match(yml, /- portable/)
+  // Unsigned builds skip publisher-name signature verification; latest.yml
+  // SHA-512 verification remains electron-updater's integrity check.
+  assert.match(yml, /verifyUpdateCodeSignature:\s*false/)
+  assert.match(yml, /latest\.yml/)
+  assert.match(yml, /blockmap/)
   // Existing signing/fuse hooks remain wired.
   assert.match(yml, /afterPack:\s*scripts\/apply-electron-fuses\.cjs/)
   assert.match(yml, /afterSign:\s*scripts\/evs-vmp-after-sign\.cjs/)
+  assert.ok(!/notify-only/i.test(yml))
 })
 
-test('updater service is notify-only: no auto-download or auto-install path exists', () => {
+test('updater service uses electron-updater explicit check/download/install flow', () => {
   const updater = read('src/main/updater.ts')
-  const updates = read('src/shared/updates.ts')
-  const combined = updater + '\n' + updates
+  // Real updater library, not the old manual GitHub API fetch.
+  assert.match(updater, /from 'electron-updater'/)
+  assert.match(updater, /autoUpdater/)
   for (const forbidden of [
-    'autoUpdater',
-    'electron-updater',
-    'downloadUpdate',
-    'quitAndInstall',
     'checkForUpdatesAndNotify',
+    'net.fetch',
+    'UPDATE_RELEASE_API_URL',
+    'evaluateLatestRelease',
+    'fetchRelease',
     'setFeedURL',
-    'autoInstallOnAppQuit',
     'downloadURL',
     'Squirrel'
   ]) {
-    assert.ok(!combined.includes(forbidden), `must not reference ${forbidden}`)
+    assert.ok(!updater.includes(forbidden), `must not reference ${forbidden}`)
   }
-  // Network check is a single GET to the releases/latest metadata endpoint.
-  assert.match(updater, /net\.fetch\(url, init\)/)
-  assert.match(updater, /method: 'GET'/)
-  assert.match(updater, /UPDATE_RELEASE_API_URL/)
-  assert.match(updater, /AbortController/)
-  assert.match(updater, /CHECK_TIMEOUT_MS/)
-  // Notifications only offer to open the allowlisted release page.
-  assert.match(updater, /new Notification\(\{ title, body \}\)/)
-  assert.match(updater, /normalizeUpdateReleaseUrl\(/)
-  assert.match(updater, /shell\.openExternal\(safe\)/)
-  assert.match(updater, /if \(!manual\) notifyAvailable\(next\)/)
+  // Explicit user action only: checks never download or install on quit.
+  assert.match(updater, /\.autoDownload = false/)
+  assert.match(updater, /\.autoInstallOnAppQuit = false/)
+  assert.match(updater, /await updater\.checkForUpdates\(\)/)
+  assert.match(updater, /await updater\.downloadUpdate\(\)/)
+  assert.match(updater, /updater\.quitAndInstall\(\)/)
+  // Event-driven status updates for every phase, including real errors.
+  for (const eventName of [
+    'checking-for-update',
+    'update-available',
+    'update-not-available',
+    'download-progress',
+    'update-downloaded',
+    'error'
+  ]) {
+    assert.ok(updater.includes(`updater.on('${eventName}'`), `missing ${eventName} listener`)
+    assert.ok(updater.includes(`updater.removeListener('${eventName}'`), `missing ${eventName} cleanup`)
+  }
+  // Disabled builds attach no listeners/calls; download/install fail closed.
+  assert.match(updater, /resolveUpdateSupport\(/)
   assert.match(updater, /if \(!support\.enabled\)/)
+  assert.match(updater, /if \(support\.enabled\) \{/)
+  assert.match(updater, /if \(status\.state !== 'available' \|\| !status\.latestVersion\) return Promise\.resolve\(status\)/)
+  assert.match(updater, /if \(status\.state !== 'ready'\) return status/)
+  assert.match(updater, /downloadInFlight/)
+  assert.match(updater, /errorUpdateStatus\(/)
   assert.match(updater, /scheduleStartupCheck/)
   assert.match(updater, /isAutoCheckEnabled\(\)/)
   assert.match(updater, /dispose\(\)/)
+  // Notifications and release links stay allowlisted.
+  assert.match(updater, /new Notification\(\{ title, body \}\)/)
+  assert.match(updater, /normalizeUpdateReleaseUrl\(/)
+  assert.match(updater, /shell\.openExternal\(safe\)/)
 })
 
 test('update IPC channels are shell-only and payloads are validated in main', () => {
-  const channels = ['lenore:update-status', 'lenore:update-check', 'lenore:update-open-release']
+  const channels = [
+    'lenore:update-status',
+    'lenore:update-check',
+    'lenore:update-download',
+    'lenore:update-install',
+    'lenore:update-open-release'
+  ]
   for (const channel of channels) {
     assert.deepEqual(IPC_ROLE_POLICIES[channel], ['shell'], channel)
   }
   const index = read('src/main/index.ts')
   assert.match(index, /handle\('lenore:update-status'/)
   assert.match(index, /handle\('lenore:update-check'/)
-  assert.match(index, /parseUpdateCheckRequest\(payload\)/)
+  assert.match(index, /handle\('lenore:update-download'/)
+  assert.match(index, /handle\('lenore:update-install'/)
   assert.match(index, /handle\('lenore:update-open-release'/)
+  assert.match(index, /parseUpdateCheckRequest\(payload\)/)
+  assert.match(index, /parseUpdateEmptyRequest\(payload\)/)
   assert.match(index, /parseUpdateOpenReleaseRequest\(payload\)/)
+  assert.match(index, /updateService\.downloadUpdate\(\)/)
+  assert.match(index, /updateService\.installUpdate\(\)/)
   assert.match(index, /shell\.openExternal\(url\)/)
   assert.match(index, /updateService\?\.scheduleStartupCheck\(\)/)
   assert.match(index, /updateService\?\.dispose\(\)/)
@@ -389,16 +453,21 @@ test('update IPC channels are shell-only and payloads are validated in main', ()
 
 test('update bridge methods exist only in the shell preload bridge', () => {
   const shell = read('src/preload/bridge/shell.ts')
-  for (const method of [
+  const shellMethods = [
     'getUpdateStatus',
     'checkForUpdates',
+    'downloadUpdate',
+    'installUpdate',
     'openUpdateRelease',
     'onUpdateStatus'
-  ]) {
+  ]
+  for (const method of shellMethods) {
     assert.match(shell, new RegExp(`${method}:`), method)
   }
   assert.match(shell, /ipcRenderer\.invoke\('lenore:update-status'\)/)
   assert.match(shell, /ipcRenderer\.invoke\('lenore:update-check', \{ manual: true \}\)/)
+  assert.match(shell, /ipcRenderer\.invoke\('lenore:update-download'\)/)
+  assert.match(shell, /ipcRenderer\.invoke\('lenore:update-install'\)/)
   assert.match(shell, /ipcRenderer\.invoke\('lenore:update-open-release', \{ url \}\)/)
   assert.match(shell, /lenore:update-status-changed/)
   for (const rel of [
@@ -409,12 +478,7 @@ test('update bridge methods exist only in the shell preload bridge', () => {
     'src/preload/popupPreload.ts'
   ]) {
     const source = read(rel)
-    for (const method of [
-      'getUpdateStatus',
-      'checkForUpdates',
-      'openUpdateRelease',
-      'onUpdateStatus'
-    ]) {
+    for (const method of shellMethods) {
       assert.ok(!source.includes(method), `${rel} must not expose ${method}`)
     }
   }
@@ -428,30 +492,44 @@ test('saved setting defaults on and only the strict boolean true enables it', ()
   assert.match(store, /updateChecksEnabled: true/)
   assert.match(store, /updateChecksEnabled: rawSettings\.updateChecksEnabled !== false/)
   assert.match(engine, /patch\.updateChecksEnabled === true/)
+  assert.ok(!/Notify-only/i.test(types))
+  assert.ok(!/Notify-only/i.test(store))
+  assert.ok(!/Notify-only/i.test(engine))
 })
 
-test('Settings About page has Updates toggle, manual check, status and View release', () => {
+test('Settings About page has auto-update copy, states, progress and Download/Restart actions', () => {
   const modal = read('src/renderer/src/components/SettingsModal.tsx')
   assert.match(modal, /data-about-section="updates"/)
   assert.match(modal, /<SectionHeading title="Updates" \/>/)
   assert.match(modal, /updateChecksEnabled: v/)
-  assert.match(modal, /data-check-updates/)
-  assert.match(modal, /Check for updates/)
-  assert.match(modal, /data-update-status/)
-  assert.match(modal, /data-open-update-release/)
-  assert.match(modal, /View release/)
+  assert.match(modal, /download them in-app/)
+  assert.match(modal, /restart to install/)
   assert.match(modal, /describeUpdateStatus\(updateStatus\)/)
+  assert.match(modal, /data-check-updates/)
+  assert.match(modal, /data-update-status/)
+  assert.match(modal, /data-download-update/)
+  assert.match(modal, /data-install-update/)
+  assert.match(modal, /data-open-update-release/)
+  assert.match(modal, /Download/)
+  assert.match(modal, /Restart & Install/)
+  assert.match(modal, /Checking\.\.\./)
+  assert.match(modal, /View release/)
   assert.match(modal, /getUpdateStatus\(\)/)
   assert.match(modal, /onUpdateStatus\(/)
+  assert.match(modal, /window\.lenore\s*\.downloadUpdate\(\)/)
+  assert.match(modal, /window\.lenore\s*\.installUpdate\(\)/)
+  assert.match(modal, /checkForUpdates\(\)/)
   assert.match(modal, /openUpdateRelease\(/)
-  assert.match(modal, /Notify-only/)
+  assert.ok(!/Notify-only/i.test(modal))
+  assert.ok(!/Nothing is downloaded or installed automatically/i.test(modal))
 })
 
-test('README documents notify-only checks and portable skip', () => {
+test('README documents in-app updates and portable skip', () => {
   const readme = read('README.md')
-  assert.ok(!/No automatic app updates/.test(readme))
-  assert.ok(!/does not currently ship an auto-updater/i.test(readme))
-  assert.match(readme, /Notify-only update checks/i)
-  assert.match(readme, /never downloads or installs updates/i)
+  assert.ok(!/Notify-only/i.test(readme))
+  assert.ok(!/never downloads or installs updates/i.test(readme))
+  assert.match(readme, /In-app updates/i)
+  assert.match(readme, /never install without your action/i)
+  assert.match(readme, /SHA-512 hash in latest\.yml/i)
   assert.match(readme, /Portable builds skip update checks/i)
 })

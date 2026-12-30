@@ -251,11 +251,13 @@ export const IPC_ROLE_POLICIES: Readonly<Record<string, Policy>> = {
   'lenore:clear-browsing-data': SHELL,
   'lenore:app-info': SHELL,
 
-  // Notify-only auto-update checks (Prompt 6): shell bridge only; payloads
-  // validated in main and opening a release page is limited to GitHub URLs
-  // for Hamter0130/Lenore release tags.
+  // In-app auto-updates: shell bridge only; payloads validated in main and
+  // opening a release page is limited to GitHub URLs for Hamter0130/Lenore
+  // release tags. Download and install take no payload.
   'lenore:update-status': SHELL,
   'lenore:update-check': SHELL,
+  'lenore:update-download': SHELL,
+  'lenore:update-install': SHELL,
   'lenore:update-open-release': SHELL,
 
   // First-run onboarding (shell bridge only; payloads validated in main)
