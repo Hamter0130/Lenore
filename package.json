@@ -1,6 +1,6 @@
 {
   "name": "lenore-browser",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "Lenore - ultra-lean, privacy-first Chromium browser with built-in uBlock Origin, Three-Tier Sidebar, Spaces, Command Bar, Lemini, Peek, Air Traffic Control, Boosts & Easels",
   "license": "GPL-3.0-only",
   "author": "Hamter0130",
