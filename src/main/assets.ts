@@ -1,4 +1,5 @@
 import { protocol, session } from 'electron'
+import { FAVICON_FALLBACK_PARTITION, isFaviconProviderUrl } from '../shared/favicon'
 
 // ---------------------------------------------------------------------------
 // lenore-asset:// — favicons and media artwork fetched by the main process
@@ -141,8 +142,15 @@ export function registerAssetProtocol(): void {
       const remoteUrl = reqUrl.searchParams.get('u') || ''
       if (!PARTITION_RE.test(partition)) return new Response('Forbidden', { status: 403 })
       if (!/^https?:\/\//i.test(remoteUrl)) return new Response('Bad request', { status: 400 })
-      const key = `${partition}\n${remoteUrl}`
-      const entry = cacheGet(key) || (await fetchIntoSpace(key, partition, remoteUrl))
+      // Public fallback-favicon providers are fetched through the dedicated
+      // in-memory session that never has uBlock Origin or the native Shields
+      // blocker attached. Otherwise those filters could cancel the icon
+      // request and fresh Favorites tiles would stay on the Globe fallback.
+      const fetchPartition = isFaviconProviderUrl(remoteUrl)
+        ? FAVICON_FALLBACK_PARTITION
+        : partition
+      const key = `${fetchPartition}\n${remoteUrl}`
+      const entry = cacheGet(key) || (await fetchIntoSpace(key, fetchPartition, remoteUrl))
       if (!entry) return new Response('Not found', { status: 404 })
       return new Response(entry.body, {
         status: 200,

@@ -158,6 +158,7 @@ import {
   updateCaseCard
 } from '../shared/caseFiles'
 import { buildAssetUrl, unwrapAssetUrl } from './assets'
+import { FAVICON_FALLBACK_PARTITION, isFaviconProviderUrl } from '../shared/favicon'
 import { buildPrivacyServices } from './privacy'
 import { configureDrm, getDrmStatus } from './drm'
 import { drmPromptForUrl, hostnameOfUrl, normalizeDismissedHosts } from './drmOptIn'
@@ -576,6 +577,30 @@ function cssColorToHex(color: string): string | null {
   if (alpha >= 1) return `#${rgb}`
   const alphaHex = Math.round(alpha * 255).toString(16).padStart(2, '0')
   return `#${alphaHex}${rgb}`
+}
+
+/**
+ * Tab favicons accepted from the shell (page-favicon-updated pushes and the
+ * renderer's fallback resolution): remote http(s) URLs or inline image data
+ * URLs. Stored values are always raw (never lenore-asset://) and capped so a
+ * bad payload cannot bloat the saved store.
+ */
+function sanitizeTabFavicon(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 512 * 1024) return undefined
+  const remote = unwrapAssetUrl(trimmed)
+  if (!remote) return undefined
+  if (/^https?:\/\//i.test(remote)) {
+    try {
+      const parsed = new URL(remote)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return remote
+    } catch {
+      return undefined
+    }
+  }
+  if (/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(remote)) return remote
+  return undefined
 }
 
 /**
@@ -3865,6 +3890,11 @@ export class BrowserEngine {
     if (!favicon) return favicon
     const remote = unwrapAssetUrl(favicon)
     if (!remote || !/^https?:\/\//i.test(remote)) return favicon
+    // Fallback favicon providers use the unfiltered session in assets.ts so
+    // Shields/uBlock can never cancel them.
+    if (isFaviconProviderUrl(remote)) {
+      return buildAssetUrl('favicon', FAVICON_FALLBACK_PARTITION, remote) || favicon
+    }
     const store = storeManager.get()
     const space = isFavorite
       ? store.spaces.find((s) => s.id === store.activeSpaceId) || store.spaces[0]
@@ -9135,12 +9165,20 @@ export class BrowserEngine {
 
   updateTabMeta(
     tabId: string,
-    patch: Partial<Pick<BrowserTab, 'tier' | 'folderId' | 'customTitle' | 'spaceId' | 'order'>>
+    patch: Partial<Pick<BrowserTab, 'tier' | 'folderId' | 'customTitle' | 'spaceId' | 'order' | 'favicon'>>
   ): void {
     const store = storeManager.get()
     const tab = store.tabs.find((t) => t.id === tabId)
     if (!tab || !patch) return
     const next = { ...patch }
+    if (next.favicon !== undefined) {
+      // Normalize renderer-supplied fallback favicons: unwrap any lenore-asset
+      // URL, accept only http(s) or image data URLs, and never store a
+      // javascript:/file:/oversized value from a compromised shell payload.
+      const cleaned = sanitizeTabFavicon(next.favicon)
+      if (cleaned) next.favicon = cleaned
+      else delete next.favicon
+    }
     // A tab can only sit in a group while it is pinned in that group's Space.
     // Validate `folderId` against the (possibly patched) tier/space so a stale
     // or foreign folder id can never strand a tab outside every view.

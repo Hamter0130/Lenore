@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Columns2, Globe, Layers, Pin, PinOff, X } from 'lucide-react'
+import { Columns2, Layers, Pin, PinOff, X } from 'lucide-react'
 import type { BrowserTab, NotchShelfTheme } from '../../../shared/types'
 import { isHomeUrl } from '../../../shared/internalPages'
 import { NOTCH_FILLET, NOTCH_SHELF_H, NOTCH_SHELF_RADIUS } from '../../../shared/notchShelf'
 import homeLogoUrl from '../assets/lenore-flame.png'
+import { SiteFavicon } from './SiteFavicon'
 
 /** How long the outgoing row stays mounted while it fades/slides away. */
 const LEAVE_FADE_MS = 150
@@ -70,20 +71,9 @@ function TabIcon({ tab }: { tab: BrowserTab }): React.ReactElement {
   if (isHomeUrl(tab.url)) {
     return <img src={homeLogoUrl} alt="" draggable={false} className="h-4 w-4 shrink-0 object-contain" />
   }
-  if (tab.favicon) {
-    return (
-      <img
-        src={tab.favicon}
-        alt=""
-        draggable={false}
-        className="h-4 w-4 shrink-0 rounded-[4px] object-contain"
-        onError={(e) => {
-          ;(e.currentTarget as HTMLImageElement).style.display = 'none'
-        }}
-      />
-    )
-  }
-  return <Globe className="h-4 w-4 shrink-0 opacity-70" />
+  return (
+    <SiteFavicon tab={tab} size="h-4 w-4" imageClassName="rounded-[4px]" />
+  )
 }
 
 interface NotchRowProps {

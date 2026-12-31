@@ -3,7 +3,6 @@ import {
   Archive,
   ChevronRight,
   Columns2,
-  Globe,
   LayoutGrid,
   Layers,
   Maximize2,
@@ -20,6 +19,7 @@ import type { AppSnapshot, BrowserTab, SettingsTab, Space, TabFolder } from '../
 import { buildHorizontalStrip } from '../../../shared/tabGroups'
 import homeLogoUrl from '../assets/lenore-flame.png'
 import { SpaceEditPopover, anchorFromRect, type SpaceEditorAnchor } from './SpaceEditPopover'
+import { SiteFavicon } from './SiteFavicon'
 import { groupMenuAnchor } from './TabGroupMenu'
 import { formatShortcutHint } from '../../../shared/shortcutRegistry'
 
@@ -180,19 +180,7 @@ export const TopBarTabs: React.FC<TopBarTabsProps> = ({
         />
       )
     }
-    if (tab.favicon) {
-      return (
-        <img
-          src={tab.favicon}
-          alt=""
-          className={`${size} rounded-sm shrink-0 object-contain`}
-          onError={(e) => {
-            ;(e.currentTarget as HTMLImageElement).style.display = 'none'
-          }}
-        />
-      )
-    }
-    return <Globe className={`${size} opacity-70 shrink-0`} />
+    return <SiteFavicon tab={tab} size={size} />
   }
 
   const renderTab = (tab: BrowserTab, group?: { folder: TabFolder; color: string }) => {

@@ -53,6 +53,7 @@ import { getFloatingAccent } from '../themeAccent'
 import { useMemorySnapshot } from '../useMemorySnapshot'
 import homeLogoUrl from '../assets/lenore-flame.png'
 import { MediaBar } from './MediaBar'
+import { SiteFavicon } from './SiteFavicon'
 import { groupMenuAnchor } from './TabGroupMenu'
 import { formatShortcutHint } from '../../../shared/shortcutRegistry'
 
@@ -338,19 +339,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         />
       )
     }
-    if (tab.favicon) {
-      return (
-        <img
-          src={tab.favicon}
-          alt=""
-          className={`${size} rounded-sm shrink-0 object-contain`}
-          onError={(e) => {
-            ;(e.currentTarget as HTMLImageElement).style.display = 'none'
-          }}
-        />
-      )
-    }
-    return <Globe className={`${size} opacity-70 shrink-0`} />
+    return <SiteFavicon tab={tab} size={size} />
   }
 
   const handleDropOnFavorites = (e: React.DragEvent, targetTabId?: string) => {

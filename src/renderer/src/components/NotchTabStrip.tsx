@@ -3,7 +3,6 @@ import {
   Archive,
   ChevronRight,
   Columns2,
-  Globe,
   LayoutGrid,
   Layers,
   Maximize2,
@@ -21,6 +20,7 @@ import type { AppSnapshot, BrowserTab, SettingsTab, Space, TabFolder } from '../
 import homeLogoUrl from '../assets/lenore-flame.png'
 import { notchShelfTheme } from '../notchShelfTheme'
 import { NotchHover } from './NotchHover'
+import { SiteFavicon } from './SiteFavicon'
 import { SpaceEditPopover, anchorFromRect, type SpaceEditorAnchor } from './SpaceEditPopover'
 import { groupMenuAnchor } from './TabGroupMenu'
 import { formatShortcutHint } from '../../../shared/shortcutRegistry'
@@ -454,20 +454,7 @@ export const NotchTabStrip: React.FC<NotchTabStripProps> = ({
         />
       )
     }
-    if (tab.favicon) {
-      return (
-        <img
-          src={tab.favicon}
-          alt=""
-          draggable={false}
-          className={`${size} shrink-0 rounded-[4px] object-contain`}
-          onError={(e) => {
-            ;(e.currentTarget as HTMLImageElement).style.display = 'none'
-          }}
-        />
-      )
-    }
-    return <Globe className={`${size} shrink-0 opacity-70`} />
+    return <SiteFavicon tab={tab} size={size} imageClassName="rounded-[4px]" />
   }
 
   // ----- Drag to reorder (no wrapping, no second row) -----

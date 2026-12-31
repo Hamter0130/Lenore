@@ -7,7 +7,6 @@ import {
   ChevronUp,
   Download,
   FolderPlus,
-  Globe,
   History,
   Layers,
   Moon,
@@ -32,6 +31,7 @@ import { DEFAULT_TAB_GROUP_EMOJI, tabGroupColor } from '../../../shared/tabGroup
 import { parseThemeColor } from '../themeAccent'
 import { useMemorySnapshot } from '../useMemorySnapshot'
 import { FtSpacePopover } from './FtSpacePopover'
+import { SiteFavicon } from './SiteFavicon'
 import { groupMenuAnchor } from './TabGroupMenu'
 import homeLogoUrl from '../assets/lenore-flame.png'
 import { formatShortcutHint } from '../../../shared/shortcutRegistry'
@@ -412,19 +412,7 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
     if (isHomeUrl(tab.url)) {
       return <img src={homeLogoUrl} alt="" draggable={false} className={`${size} shrink-0 object-contain`} />
     }
-    if (tab.favicon) {
-      return (
-        <img
-          src={tab.favicon}
-          alt=""
-          className={`${size} shrink-0 rounded-sm object-contain`}
-          onError={(e) => {
-            ;(e.currentTarget as HTMLImageElement).style.display = 'none'
-          }}
-        />
-      )
-    }
-    return <Globe className={`${size} shrink-0 opacity-70`} />
+    return <SiteFavicon tab={tab} size={size} />
   }
 
   const tabLabel = (tab: BrowserTab): string => tab.customTitle || tab.title || getHostname(tab.url)

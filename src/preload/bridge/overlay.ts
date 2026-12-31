@@ -232,7 +232,7 @@ export const overlayBridge = {
   ): void => ipcRenderer.send('lenore:update-space', { spaceId, patch }),
   updateTabMeta: (
     tabId: string,
-    patch: Partial<Pick<BrowserTab, 'tier' | 'folderId' | 'customTitle' | 'spaceId' | 'order'>>
+    patch: Partial<Pick<BrowserTab, 'tier' | 'folderId' | 'customTitle' | 'spaceId' | 'order' | 'favicon'>>
   ): void => ipcRenderer.send('lenore:update-tab-meta', { tabId, patch }),
   /** Manual per-tab wake: recreates a sleeping tab's page view in the background. */
   wakeTab: (tabId: string): Promise<boolean> => ipcRenderer.invoke('lenore:wake-tab', tabId),
