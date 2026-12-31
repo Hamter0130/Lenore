@@ -110,6 +110,9 @@ interface PinDragState {
   curWorldX: number
   curWorldY: number
   targetId: string | null
+  /** Canvas viewport origin captured at pointerdown (avoids layout reads per move). */
+  canvasLeft: number
+  canvasTop: number
 }
 
 interface CardDragState {
@@ -122,6 +125,7 @@ interface CardDragState {
   origY: number
   curX: number
   curY: number
+  rot: number
   moved: boolean
 }
 
@@ -838,12 +842,6 @@ interface CardItemProps {
   selected: boolean
   dimmed: boolean
   matched: boolean
-  /** Pointer is over this card's row in the Priority Hierarchy sidebar. */
-  hovered: boolean
-  /** A sidebar row is hovered and this card is neither it nor a linked neighbour. */
-  hoverDimmed: boolean
-  /** A sidebar row is hovered and this card is directly linked to it. */
-  hoverRelated: boolean
   assetUrl?: string
   refreshing: boolean
   registerCardEl: (cardId: string, el: HTMLDivElement | null) => void
@@ -862,9 +860,6 @@ const CardItem: React.FC<CardItemProps> = React.memo(
     selected,
     dimmed,
     matched,
-    hovered,
-    hoverDimmed,
-    hoverRelated,
     assetUrl,
     refreshing,
     registerCardEl,
@@ -893,10 +888,7 @@ const CardItem: React.FC<CardItemProps> = React.memo(
       `cf-card--${card.type}`,
       selected ? 'is-selected' : '',
       dimmed ? 'is-dim' : '',
-      matched ? 'is-match' : '',
-      hovered ? 'is-hover' : '',
-      hoverRelated ? 'is-hover-rel' : '',
-      hoverDimmed ? 'is-hover-dim' : ''
+      matched ? 'is-match' : ''
     ]
       .filter(Boolean)
       .join(' ')
@@ -943,9 +935,8 @@ const CardItem: React.FC<CardItemProps> = React.memo(
         data-folder-id={folderId}
         data-wear={wearVariant(card.id)}
         style={{
-          left: card.x,
-          top: card.y,
-          transform: `rotate(${card.rot || 0}deg)`
+          // Positioned by ONE composited transform (no left/top layout writes).
+          transform: `translate3d(${card.x}px, ${card.y}px, 0) rotate(${card.rot || 0}deg)`
         }}
         onPointerDown={(e) => onCardPointerDown(card.id, e)}
       >
@@ -1066,7 +1057,7 @@ function caseCardSnippet(card: CaseCard): string {
  */
 function applyStringEmphasis(svg: SVGSVGElement | null, hoverId: string | null): void {
   if (!svg) return
-  const paths = svg.querySelectorAll<SVGPathElement>('.cf-string-path')
+  const paths = svg.querySelectorAll<SVGPathElement>('.cf-string-path, .cf-string-under')
   for (const path of paths) {
     const related =
       Boolean(hoverId) &&
@@ -1081,6 +1072,29 @@ function applyStringEmphasis(svg: SVGSVGElement | null, hoverId: string | null):
       (hit.getAttribute('data-from') === hoverId || hit.getAttribute('data-to') === hoverId)
     hit.classList.toggle('is-muted', Boolean(hoverId) && !related)
   }
+}
+
+/** SVG path data for a gently sagging red string between two world-space pins. */
+function threadPathD(x1: number, y1: number, x2: number, y2: number): string {
+  const midX = (x1 + x2) / 2
+  const sag = Math.min(64, Math.hypot(x2 - x1, y2 - y1) * 0.14)
+  const midY = (y1 + y2) / 2 + sag
+  return `M ${x1} ${y1} Q ${midX} ${midY} ${x2} ${y2}`
+}
+
+interface ThreadGeometry {
+  fromId: string
+  toId: string
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
+
+interface ThreadEls {
+  under: SVGPathElement
+  path: SVGPathElement
+  hit: SVGPathElement
 }
 
 export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
@@ -1108,7 +1122,6 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
   const [hierPriority, setHierPriority] = useState<HierPriorityFilter>('all')
   const [hierType, setHierType] = useState<HierTypeFilter>('all')
   const [hierUnlinked, setHierUnlinked] = useState(false)
-  const [hoverCardId, setHoverCardId] = useState<string | null>(null)
   const [hierMenu, setHierMenu] = useState<HierMenuState | null>(null)
 
   // Refs mirroring the latest props/state for long-lived (once-attached)
@@ -1131,8 +1144,10 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
   modalRef.current = modal
   const searchRef = useRef(searchQuery)
   searchRef.current = searchQuery
-  const hoverCardIdRef = useRef<string | null>(hoverCardId)
-  hoverCardIdRef.current = hoverCardId
+  // Hover emphasis is applied imperatively (DOM classes) so moving the pointer
+  // across the hierarchy rows never re-renders the board or its cards.
+  const hoverCardIdRef = useRef<string | null>(null)
+  const neighborsRef = useRef<Map<string, Set<string>>>(new Map())
 
   // DOM refs
   const boardRef = useRef<HTMLElement>(null)
@@ -1140,6 +1155,7 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
   const worldRef = useRef<HTMLDivElement>(null)
   const stringsRef = useRef<SVGSVGElement>(null)
   const cardsLayerRef = useRef<HTMLDivElement>(null)
+  const hierarchyRef = useRef<HTMLDivElement>(null)
   const zoomReadoutRef = useRef<HTMLSpanElement>(null)
   const cardElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
 
@@ -1151,9 +1167,22 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
   const capturingRef = useRef<Set<string>>(new Set())
   const autoPlanRef = useRef<Map<string, { interval: number; next: number }>>(new Map())
   const rafRef = useRef<number | null>(null)
+  const cameraRafRef = useRef<number | null>(null)
+  const dragRafRef = useRef<number | null>(null)
+  const pendingPointerRef = useRef<{ clientX: number; clientY: number } | null>(null)
   const flashTimersRef = useRef<Map<string, number>>(new Map())
   const moveHintTimerRef = useRef<number | null>(null)
   const camAnimRef = useRef<number | null>(null)
+
+  // Red-string caches: world-space pin positions, thread geometry and the SVG
+  // elements per link. During a card drag only the links touching that card are
+  // re-pathed; everything else stays untouched.
+  const pinCacheRef = useRef<Map<string, { x: number; y: number }>>(new Map())
+  const threadGeometryRef = useRef<Map<string, ThreadGeometry>>(new Map())
+  const threadElsRef = useRef<Map<string, ThreadEls>>(new Map())
+  const linksByCardRef = useRef<Map<string, Set<string>>>(new Map())
+  const previewElsRef = useRef<{ under: SVGPathElement; path: SVGPathElement } | null>(null)
+  const pinTargetElRef = useRef<HTMLElement | null>(null)
 
   // -------------------------------------------------------------------------
   // Camera helpers (world <-> screen is always computed here, never guessed)
@@ -1167,35 +1196,53 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     }
   }, [])
 
+  /**
+   * Applies the camera as ONE composited transform on the world stage. The
+   * dot grid lives inside the stage (.cf-grid), so panning/zooming never
+   * rewrites background-position/size or repaints the canvas per frame.
+   */
   const applyCamera = useCallback((): void => {
     const cam = camRef.current
     const world = worldRef.current
-    const canvas = canvasRef.current
     if (world) {
-      world.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})`
+      world.style.transform = `translate3d(${cam.x}px, ${cam.y}px, 0) scale(${cam.zoom})`
       // Compositing hint only while the camera is in motion (see the
       // .cf-world--moving rule in caseFiles.css). While it is set Chromium may
       // pin the world's raster scale to the device scale and skip re-rasterizing
       // when the zoom changes, which left zoomed-in photos soft until an
       // unrelated repaint refreshed them. Dropping the hint once the gesture
       // settles lets the board re-rasterize at the final zoom.
-      world.classList.add('cf-world--moving')
+      if (!world.classList.contains('cf-world--moving')) world.classList.add('cf-world--moving')
       if (moveHintTimerRef.current !== null) window.clearTimeout(moveHintTimerRef.current)
       moveHintTimerRef.current = window.setTimeout(() => {
         moveHintTimerRef.current = null
         worldRef.current?.classList.remove('cf-world--moving')
       }, 180)
     }
-    if (canvas) {
-      canvas.style.backgroundPosition = `${cam.x}px ${cam.y}px, ${cam.x + 6 * cam.zoom}px ${
-        cam.y + 6 * cam.zoom
-      }px`
-      canvas.style.backgroundSize = `${24 * cam.zoom}px ${24 * cam.zoom}px, ${14 * cam.zoom}px ${
-        14 * cam.zoom
-      }px`
+    const readout = zoomReadoutRef.current
+    if (readout) {
+      const label = `${Math.round(cam.zoom * 100)}%`
+      if (readout.textContent !== label) readout.textContent = label
     }
-    if (zoomReadoutRef.current) zoomReadoutRef.current.textContent = `${Math.round(cam.zoom * 100)}%`
   }, [])
+
+  /** Coalesces pan/wheel camera changes into at most one transform per frame. */
+  const scheduleCameraApply = useCallback((): void => {
+    if (cameraRafRef.current !== null) return
+    cameraRafRef.current = window.requestAnimationFrame(() => {
+      cameraRafRef.current = null
+      applyCamera()
+    })
+  }, [applyCamera])
+
+  /** Applies any pending camera frame immediately (gesture end / reset / focus). */
+  const flushCameraApply = useCallback((): void => {
+    if (cameraRafRef.current !== null) {
+      window.cancelAnimationFrame(cameraRafRef.current)
+      cameraRafRef.current = null
+    }
+    applyCamera()
+  }, [applyCamera])
 
   const screenToWorld = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
     const canvas = canvasRef.current
@@ -1222,16 +1269,16 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       cam.x = cx - (cx - cam.x) * ratio
       cam.y = cy - (cy - cam.y) * ratio
       cam.zoom = newZoom
-      applyCamera()
+      scheduleCameraApply()
     },
-    [applyCamera, cancelCameraAnim]
+    [cancelCameraAnim, scheduleCameraApply]
   )
 
   const resetView = useCallback((): void => {
     cancelCameraAnim()
     camRef.current = { x: 0, y: 0, zoom: 1 }
-    applyCamera()
-  }, [applyCamera, cancelCameraAnim])
+    flushCameraApply()
+  }, [cancelCameraAnim, flushCameraApply])
 
   // -------------------------------------------------------------------------
   // Red strings (world-space SVG inside #board-world, offset by OX/OY)
@@ -1246,17 +1293,27 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     const svg = stringsRef.current
     if (!svg) return
     while (svg.firstChild) svg.removeChild(svg.firstChild)
+    threadGeometryRef.current.clear()
+    threadElsRef.current.clear()
+    linksByCardRef.current.clear()
+    pinCacheRef.current.clear()
+    previewElsRef.current = null
+
     const activeFolder = folderRef.current
     const svgNS = 'http://www.w3.org/2000/svg'
 
     const pinWorld = (cardId: string): { x: number; y: number } | null => {
+      const cached = pinCacheRef.current.get(cardId)
+      if (cached) return cached
       const cardEl = cardElsRef.current.get(cardId)
       if (!cardEl) return null
       const tack = cardEl.querySelector('.cf-tack') as HTMLElement | null
       if (!tack) return null
       const r = tack.getBoundingClientRect()
       if (r.width === 0 && r.height === 0) return null
-      return screenToWorld(r.left + r.width / 2, r.top + r.height / 2)
+      const p = screenToWorld(r.left + r.width / 2, r.top + r.height / 2)
+      pinCacheRef.current.set(cardId, p)
+      return p
     }
 
     const appendThread = (
@@ -1270,12 +1327,20 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       const y1 = pA.y + OY
       const x2 = pB.x + OX
       const y2 = pB.y + OY
-      const midX = (x1 + x2) / 2
-      const sag = Math.min(64, Math.hypot(x2 - x1, y2 - y1) * 0.14)
-      const midY = (y1 + y2) / 2 + sag
-      const d = `M ${x1} ${y1} Q ${midX} ${midY} ${x2} ${y2}`
+      const d = threadPathD(x1, y1, x2, y2)
 
       if (linkId) {
+        // Soft shadow underlay (replaces the old SVG drop-shadow filter).
+        const under = document.createElementNS(svgNS, 'path')
+        under.setAttribute('d', d)
+        under.setAttribute('class', 'cf-string-under')
+        under.setAttribute('pointer-events', 'none')
+        under.setAttribute('aria-hidden', 'true')
+        under.setAttribute('data-link', linkId)
+        if (fromId) under.setAttribute('data-from', fromId)
+        if (toId) under.setAttribute('data-to', toId)
+        svg.appendChild(under)
+
         // Wide transparent hit target under the visible thread.
         const hit = document.createElementNS(svgNS, 'path')
         hit.setAttribute('d', d)
@@ -1295,12 +1360,10 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
           snipLink(linkId)
         })
         svg.appendChild(hit)
-      }
 
-      const path = document.createElementNS(svgNS, 'path')
-      path.setAttribute('d', d)
-      path.setAttribute('class', linkId ? 'cf-string-path' : 'cf-string-preview')
-      if (linkId) {
+        const path = document.createElementNS(svgNS, 'path')
+        path.setAttribute('d', d)
+        path.setAttribute('class', 'cf-string-path')
         path.setAttribute('data-link', linkId)
         if (fromId) path.setAttribute('data-from', fromId)
         if (toId) path.setAttribute('data-to', toId)
@@ -1314,13 +1377,52 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
           e.stopPropagation()
           snipLink(linkId)
         })
-      } else {
-        path.setAttribute('pointer-events', 'none')
+        svg.appendChild(path)
+
+        threadGeometryRef.current.set(linkId, {
+          fromId: fromId ?? '',
+          toId: toId ?? '',
+          x1,
+          y1,
+          x2,
+          y2
+        })
+        threadElsRef.current.set(linkId, { under, path, hit })
+        if (fromId) {
+          let set = linksByCardRef.current.get(fromId)
+          if (!set) {
+            set = new Set()
+            linksByCardRef.current.set(fromId, set)
+          }
+          set.add(linkId)
+        }
+        if (toId && toId !== fromId) {
+          let set = linksByCardRef.current.get(toId)
+          if (!set) {
+            set = new Set()
+            linksByCardRef.current.set(toId, set)
+          }
+          set.add(linkId)
+        }
+        return
       }
+
+      const under = document.createElementNS(svgNS, 'path')
+      under.setAttribute('d', d)
+      under.setAttribute('class', 'cf-string-preview-under')
+      under.setAttribute('pointer-events', 'none')
+      svg.appendChild(under)
+      const path = document.createElementNS(svgNS, 'path')
+      path.setAttribute('d', d)
+      path.setAttribute('class', 'cf-string-preview')
+      path.setAttribute('pointer-events', 'none')
       svg.appendChild(path)
+      previewElsRef.current = { under, path }
     }
 
     const cardIds = new Set(activeFolder.cards.map((c) => c.id))
+    // Measure each pin once per card instead of once per link endpoint.
+    for (const card of activeFolder.cards) pinWorld(card.id)
     for (const link of activeFolder.links) {
       if (!cardIds.has(link.from) || !cardIds.has(link.to)) continue
       const pA = pinWorld(link.from)
@@ -1346,6 +1448,90 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     }
   }, [screenToWorld, snipLink])
 
+  /** Re-paths ONLY the threads attached to the card currently being dragged. */
+  const updateDraggedCardThreads = useCallback(
+    (cardId: string, dx: number, dy: number): void => {
+      const ids = linksByCardRef.current.get(cardId)
+      if (!ids) return
+      for (const id of ids) {
+        const g = threadGeometryRef.current.get(id)
+        const els = threadElsRef.current.get(id)
+        if (!g || !els) continue
+        let { x1, y1, x2, y2 } = g
+        if (g.fromId === cardId) {
+          x1 += dx
+          y1 += dy
+        }
+        if (g.toId === cardId) {
+          x2 += dx
+          y2 += dy
+        }
+        const d = threadPathD(x1, y1, x2, y2)
+        els.under.setAttribute('d', d)
+        els.path.setAttribute('d', d)
+        els.hit.setAttribute('d', d)
+      }
+    },
+    []
+  )
+
+  /** Updates the live pin-drag preview and target highlight from cached pins. */
+  const updatePinDragState = useCallback(
+    (pin: PinDragState, clientX: number, clientY: number, cam: Camera): void => {
+      const ptX = (clientX - pin.canvasLeft - cam.x) / cam.zoom
+      const ptY = (clientY - pin.canvasTop - cam.y) / cam.zoom
+      pin.curWorldX = ptX
+      pin.curWorldY = ptY
+
+      // Target pick uses cached world coordinates (no per-move layout reads).
+      let foundTarget: string | null = null
+      let bestDist = 30 / cam.zoom
+      for (const [id, p] of pinCacheRef.current) {
+        if (id === pin.fromId) continue
+        const dist = Math.hypot(ptX - p.x, ptY - p.y)
+        if (dist < bestDist) {
+          bestDist = dist
+          foundTarget = id
+        }
+      }
+      if (foundTarget !== pin.targetId) {
+        pinTargetElRef.current?.classList.remove('pin-target')
+        pinTargetElRef.current = foundTarget
+          ? (cardElsRef.current.get(foundTarget)?.querySelector('.cf-tack') as HTMLElement | null) ??
+            null
+          : null
+        pinTargetElRef.current?.classList.add('pin-target')
+        pin.targetId = foundTarget
+      }
+
+      const pA = pinCacheRef.current.get(pin.fromId)
+      const svg = stringsRef.current
+      if (!pA || !svg) return
+      let pB = { x: pin.curWorldX, y: pin.curWorldY }
+      if (pin.targetId) {
+        const pT = pinCacheRef.current.get(pin.targetId)
+        if (pT) pB = pT
+      }
+      const d = threadPathD(pA.x + OX, pA.y + OY, pB.x + OX, pB.y + OY)
+      let preview = previewElsRef.current
+      if (!preview) {
+        const under = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+        under.setAttribute('class', 'cf-string-preview-under')
+        under.setAttribute('pointer-events', 'none')
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+        path.setAttribute('class', 'cf-string-preview')
+        path.setAttribute('pointer-events', 'none')
+        svg.appendChild(under)
+        svg.appendChild(path)
+        preview = { under, path }
+        previewElsRef.current = preview
+      }
+      preview.under.setAttribute('d', d)
+      preview.path.setAttribute('d', d)
+    },
+    []
+  )
+
   // rAF coalescer for ref callbacks / observers / resize events.
   const scheduleStrings = useCallback((): void => {
     if (rafRef.current !== null) return
@@ -1361,15 +1547,35 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     scheduleStrings()
   }, [folder.cards, folder.links, scheduleStrings])
 
-  // Sidebar row hover: emphasize the hovered card's threads, mute the rest.
-  useEffect(() => {
-    applyStringEmphasis(stringsRef.current, hoverCardId)
-  }, [hoverCardId])
+  /**
+   * Sidebar row hover: emphasis is applied directly to the DOM (card/sidebar
+   * classes + thread classes) so hovering never re-renders cards or links.
+   */
+  const setHoverEmphasis = useCallback((id: string | null): void => {
+    if (hoverCardIdRef.current === id) return
+    hoverCardIdRef.current = id
+    const neighbors = id ? neighborsRef.current.get(id) : undefined
+
+    for (const [cardId, el] of cardElsRef.current) {
+      const hovered = id !== null && cardId === id
+      const related = id !== null && !hovered && (neighbors?.has(cardId) ?? false)
+      el.classList.toggle('is-hover', hovered)
+      el.classList.toggle('is-hover-rel', related)
+      el.classList.toggle('is-hover-dim', id !== null && !hovered && !related)
+    }
+
+    hierarchyRef.current?.querySelectorAll<HTMLElement>('.cf-tier-card').forEach((row) => {
+      row.classList.toggle('is-hover', id !== null && row.dataset.cardId === id)
+    })
+
+    applyStringEmphasis(stringsRef.current, id)
+  }, [])
 
   // Drop a stale hover if the hovered card is deleted (or the folder changes).
   useEffect(() => {
-    if (hoverCardId && !folder.cards.some((c) => c.id === hoverCardId)) setHoverCardId(null)
-  }, [folder.cards, hoverCardId])
+    const hovered = hoverCardIdRef.current
+    if (hovered && !folder.cards.some((c) => c.id === hovered)) setHoverEmphasis(null)
+  }, [folder.cards, setHoverEmphasis])
 
   // Window resize + card layer ResizeObserver.
   useEffect(() => {
@@ -1402,6 +1608,14 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       if (camAnimRef.current !== null) {
         window.cancelAnimationFrame(camAnimRef.current)
         camAnimRef.current = null
+      }
+      if (cameraRafRef.current !== null) {
+        window.cancelAnimationFrame(cameraRafRef.current)
+        cameraRafRef.current = null
+      }
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = null
       }
     }
   }, [])
@@ -1526,15 +1740,15 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
 
   const clearPinClasses = useCallback((): void => {
     const fromId = pinDragRef.current?.fromId
-    const root = cardsLayerRef.current
-    if (!root) return
-    root.querySelectorAll('.cf-tack.pin-target, .cf-tack.pin-active').forEach((p) => {
-      p.classList.remove('pin-target', 'pin-active')
-    })
+    pinTargetElRef.current?.classList.remove('pin-target')
+    pinTargetElRef.current = null
     if (fromId) {
       const tack = cardElsRef.current.get(fromId)?.querySelector('.cf-tack')
       tack?.classList.remove('pin-active')
     }
+    cardsLayerRef.current?.querySelectorAll('.cf-tack.pin-active').forEach((p) => {
+      if (!fromId || (p as HTMLElement).dataset.pin !== fromId) p.classList.remove('pin-active')
+    })
   }, [])
 
   const easelIdRef = useRef(hub.id)
@@ -1833,13 +2047,13 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       const cam = camRef.current
       cam.x = rect.width / 2 - (card.x + cssW / 2) * cam.zoom
       cam.y = rect.height / 2 - (card.y + cssH / 2) * cam.zoom
-      applyCamera()
+      flushCameraApply()
       setSelectedId(cardId)
       setSelectedStickerId(null)
-      setHoverCardId(null)
+      setHoverEmphasis(null)
       flashCard(cardId)
     },
-    [applyCamera, cancelCameraAnim, flashCard]
+    [cancelCameraAnim, flashCard, flushCameraApply, setHoverEmphasis]
   )
 
   /**
@@ -1856,7 +2070,11 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       if (!canvas || !card) return
       setSelectedId(cardId)
       setSelectedStickerId(null)
-      setHoverCardId(null)
+      setHoverEmphasis(null)
+      if (cameraRafRef.current !== null) {
+        window.cancelAnimationFrame(cameraRafRef.current)
+        cameraRafRef.current = null
+      }
 
       const el = cardElsRef.current.get(cardId)
       const cssW = el?.offsetWidth || 220
@@ -1881,7 +2099,7 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
         cam.x = toX
         cam.y = toY
         cam.zoom = targetZoom
-        applyCamera()
+        flushCameraApply()
         flashCard(cardId)
         return
       }
@@ -1905,7 +2123,7 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       }
       camAnimRef.current = window.requestAnimationFrame(step)
     },
-    [applyCamera, cancelCameraAnim, flashCard]
+    [applyCamera, cancelCameraAnim, flashCard, flushCameraApply, setHoverEmphasis]
   )
 
   const jumpToFirstMatch = useCallback((): void => {
@@ -1941,6 +2159,7 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
         origY: card.y,
         curX: card.x,
         curY: card.y,
+        rot: card.rot || 0,
         moved: false
       }
       el.classList.add('is-dragging')
@@ -1957,12 +2176,15 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       setSelectedId(cardId)
       const folderId = folderRef.current.id
       const pt = screenToWorld(e.clientX, e.clientY)
+      const canvasRect = canvasRef.current?.getBoundingClientRect()
       pinDragRef.current = {
         fromId: cardId,
         folderId,
         curWorldX: pt.x,
         curWorldY: pt.y,
-        targetId: null
+        targetId: null,
+        canvasLeft: canvasRect?.left ?? 0,
+        canvasTop: canvasRect?.top ?? 0
       }
       const tack = e.currentTarget
       tack.classList.add('pin-active')
@@ -2000,17 +2222,61 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     [cancelCameraAnim]
   )
 
+  /** Applies the latest pointer sample to the active pin/card drag (one per frame). */
+  const applyDragFrame = useCallback(
+    (clientX: number, clientY: number): void => {
+      if (pinDragRef.current) {
+        updatePinDragState(pinDragRef.current, clientX, clientY, camRef.current)
+        return
+      }
+      const drag = cardDragRef.current
+      if (drag) {
+        drag.el.style.transform = `translate3d(${drag.curX}px, ${drag.curY}px, 0) rotate(${drag.rot}deg)`
+        updateDraggedCardThreads(drag.cardId, drag.curX - drag.origX, drag.curY - drag.origY)
+      }
+    },
+    [updateDraggedCardThreads, updatePinDragState]
+  )
+
+  const scheduleDragFrame = useCallback((): void => {
+    if (dragRafRef.current !== null) return
+    dragRafRef.current = window.requestAnimationFrame(() => {
+      dragRafRef.current = null
+      const pt = pendingPointerRef.current
+      pendingPointerRef.current = null
+      if (pt) applyDragFrame(pt.clientX, pt.clientY)
+    })
+  }, [applyDragFrame])
+
+  const flushDragFrame = useCallback((): void => {
+    if (dragRafRef.current !== null) {
+      window.cancelAnimationFrame(dragRafRef.current)
+      dragRafRef.current = null
+    }
+    const pt = pendingPointerRef.current
+    pendingPointerRef.current = null
+    if (pt) applyDragFrame(pt.clientX, pt.clientY)
+  }, [applyDragFrame])
+
   // Global pointer listeners are attached once and cleanly removed on unmount.
   useEffect(() => {
+    const resetCardEl = (drag: CardDragState): void => {
+      drag.el.style.transform = `translate3d(${drag.origX}px, ${drag.origY}px, 0) rotate(${drag.rot}deg)`
+    }
+
     const cancelDrags = (): void => {
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current)
+        dragRafRef.current = null
+      }
+      pendingPointerRef.current = null
       if (panRef.current) {
         panRef.current = null
         canvasRef.current?.classList.remove('is-panning')
       }
       if (cardDragRef.current) {
         const drag = cardDragRef.current
-        drag.el.style.left = `${drag.origX}px`
-        drag.el.style.top = `${drag.origY}px`
+        resetCardEl(drag)
         drag.el.classList.remove('is-dragging')
         cardDragRef.current = null
         scheduleStrings()
@@ -2026,53 +2292,24 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     const onPointerMove = (e: PointerEvent): void => {
       const cam = camRef.current
 
-      // 1. Panning the infinite board
+      // 1. Panning the infinite board — transform updates coalesce per frame.
       if (panRef.current) {
         const pan = panRef.current
         cam.x = pan.camX + (e.clientX - pan.startX)
         cam.y = pan.camY + (e.clientY - pan.startY)
-        applyCamera()
+        scheduleCameraApply()
         return
       }
 
-      // 2. Press-and-hold live red string
+      // 2. Press-and-hold live red string (coalesced to one update per frame).
       if (pinDragRef.current) {
-        const pin = pinDragRef.current
-        const pt = screenToWorld(e.clientX, e.clientY)
-        pin.curWorldX = pt.x
-        pin.curWorldY = pt.y
-
-        let foundTarget: string | null = null
-        let bestDist = 30
-        const root = cardsLayerRef.current
-        if (root) {
-          root.querySelectorAll<HTMLElement>('.cf-tack').forEach((tack) => {
-            const id = tack.dataset.pin
-            tack.classList.remove('pin-target')
-            if (!id || id === pin.fromId) return
-            const r = tack.getBoundingClientRect()
-            const dist = Math.hypot(
-              e.clientX - (r.left + r.width / 2),
-              e.clientY - (r.top + r.height / 2)
-            )
-            if (dist < bestDist) {
-              bestDist = dist
-              foundTarget = id
-            }
-          })
-          if (foundTarget) {
-            const targetTack = cardElsRef.current
-              .get(foundTarget)
-              ?.querySelector('.cf-tack')
-            targetTack?.classList.add('pin-target')
-          }
-        }
-        pin.targetId = foundTarget
-        renderStrings()
+        pendingPointerRef.current = { clientX: e.clientX, clientY: e.clientY }
+        scheduleDragFrame()
         return
       }
 
-      // 3. Dragging a card in world space
+      // 3. Dragging a card in world space — write ONE transform, re-path only
+      //    the threads attached to this card.
       if (cardDragRef.current) {
         const drag = cardDragRef.current
         const dx = (e.clientX - drag.startX) / cam.zoom
@@ -2080,9 +2317,8 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
         if (!drag.moved && Math.hypot(dx, dy) * cam.zoom > 2) drag.moved = true
         drag.curX = drag.origX + dx
         drag.curY = drag.origY + dy
-        drag.el.style.left = `${drag.curX}px`
-        drag.el.style.top = `${drag.curY}px`
-        renderStrings()
+        pendingPointerRef.current = { clientX: e.clientX, clientY: e.clientY }
+        scheduleDragFrame()
       }
     }
 
@@ -2091,12 +2327,14 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       if (panRef.current) {
         panRef.current = null
         canvasRef.current?.classList.remove('is-panning')
+        flushCameraApply()
         releaseDragLockIfIdle()
       }
 
       // String / pin drag
       if (pinDragRef.current) {
         const pin = pinDragRef.current
+        flushDragFrame()
         clearPinClasses()
         pinDragRef.current = null
         if (!canceled && pin.targetId && pin.targetId !== pin.fromId) {
@@ -2110,21 +2348,19 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       // Card drag
       if (cardDragRef.current) {
         const drag = cardDragRef.current
+        flushDragFrame()
         cardDragRef.current = null
         drag.el.classList.remove('is-dragging')
         if (!canceled && drag.moved) {
           const x = Math.round(drag.origX + (drag.curX - drag.origX))
           const y = Math.round(drag.origY + (drag.curY - drag.origY))
+          drag.el.style.transform = `translate3d(${x}px, ${y}px, 0) rotate(${drag.rot}deg)`
           applyHubRef.current((h) =>
             updateCaseCard(h, drag.folderId, drag.cardId, { x, y })
           )
-        } else if (canceled) {
-          drag.el.style.left = `${drag.origX}px`
-          drag.el.style.top = `${drag.origY}px`
         } else {
-          // Click without movement: make sure inline styles match state again.
-          drag.el.style.left = `${drag.origX}px`
-          drag.el.style.top = `${drag.origY}px`
+          // Canceled or a click without movement: restore the committed pose.
+          resetCardEl(drag)
         }
         releaseDragLockIfIdle()
         scheduleStrings()
@@ -2145,7 +2381,16 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
       window.removeEventListener('pointercancel', onPointerCancel)
       window.removeEventListener('blur', onBlur)
     }
-  }, [applyCamera, clearPinClasses, releaseDragLockIfIdle, renderStrings, scheduleStrings, screenToWorld])
+  }, [
+    clearPinClasses,
+    flushCameraApply,
+    flushDragFrame,
+    releaseDragLockIfIdle,
+    renderStrings,
+    scheduleCameraApply,
+    scheduleDragFrame,
+    scheduleStrings
+  ])
 
   // Wheel zoom centered on the cursor (non-passive so preventDefault works).
   useEffect(() => {
@@ -2452,6 +2697,7 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
     }
     return map
   }, [validLinks])
+  neighborsRef.current = neighborsByCard
 
   const priorityCounts = useMemo(() => {
     const counts: Record<CasePriority, number> = { critical: 0, high: 0, medium: 0, low: 0 }
@@ -2771,6 +3017,9 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
           onContextMenu={(e) => e.preventDefault()}
         >
           <div ref={worldRef} className="cf-world">
+            {/* Board dot grid rides inside the transformed stage so panning and
+                zooming never repaint the canvas background. */}
+            <div className="cf-grid" aria-hidden="true" />
             {/* Decorative stickers: inside the world (pan/zoom with the board)
                 and below strings + cards (z 1 vs 10/20). */}
             <StickerLayer
@@ -2788,12 +3037,6 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
               {folder.cards.map((card) => {
                 const matches = !trimmedQuery || cardMatchesSearch(card, trimmedQuery)
                 const assetKey = card.assetId ?? ''
-                const hovered = hoverCardId === card.id
-                const hoverRelated =
-                  hoverCardId !== null &&
-                  hoverCardId !== card.id &&
-                  (neighborsByCard.get(hoverCardId)?.has(card.id) ?? false)
-                const hoverDimmed = hoverCardId !== null && !hovered && !hoverRelated
                 return (
                   <CardItem
                     key={card.id}
@@ -2802,9 +3045,6 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
                     selected={selectedId === card.id}
                     dimmed={Boolean(trimmedQuery) && !matches}
                     matched={Boolean(trimmedQuery) && matches}
-                    hovered={hovered}
-                    hoverDimmed={hoverDimmed}
-                    hoverRelated={hoverRelated}
                     assetUrl={assetUrls[assetKey]}
                     refreshing={capturingIds.has(card.id)}
                     registerCardEl={registerCardEl}
@@ -3173,8 +3413,9 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
             )}
 
             <div
+              ref={hierarchyRef}
               className="cf-hier-content"
-              onMouseLeave={() => setHoverCardId(null)}
+              onMouseLeave={() => setHoverEmphasis(null)}
             >
               {folder.cards.length === 0 ? (
                 <p className="cf-hier-empty">
@@ -3224,16 +3465,14 @@ export const CaseFilesBoard: React.FC<CaseFilesBoardProps> = ({
                           return (
                             <div
                               key={c.id}
-                              className={`cf-tier-card${isSelected ? ' is-selected' : ''}${
-                                hoverCardId === c.id ? ' is-hover' : ''
-                              }`}
+                              className={`cf-tier-card${isSelected ? ' is-selected' : ''}`}
                               data-card-id={c.id}
                               data-priority={c.priority}
                               data-card-type={c.type}
-                              onMouseEnter={() => setHoverCardId(c.id)}
-                              onMouseLeave={() =>
-                                setHoverCardId((prev) => (prev === c.id ? null : prev))
-                              }
+                              onMouseEnter={() => setHoverEmphasis(c.id)}
+                              onMouseLeave={() => {
+                                if (hoverCardIdRef.current === c.id) setHoverEmphasis(null)
+                              }}
                               onClick={() => focusCardSmooth(c.id)}
                             >
                               <button
