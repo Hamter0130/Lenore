@@ -565,23 +565,6 @@ function createInitialStore(): PersistedStore {
       order: 1
     },
     {
-      id: 'today-hn',
-      spaceId: personalId,
-      tier: 'today',
-      folderId: null,
-      url: 'https://news.ycombinator.com/',
-      title: 'Hacker News',
-      isLoading: false,
-      canGoBack: false,
-      canGoForward: false,
-      isMuted: false,
-      isAudioPlaying: false,
-      isSleeping: true,
-      lastActiveAt: now,
-      createdAt: now,
-      order: 0
-    },
-    {
       id: 'work-gh',
       spaceId: workId,
       tier: 'pinned',
@@ -808,7 +791,14 @@ class StoreManager {
           loadedSpaces.map((s) => s.id)
         )
         const loadedFolderById = new Map(loadedFolders.map((f) => [f.id, f]))
-        const loadedTabs = (raw.tabs || fallback.tabs).map((t) => {
+        const rawTabs = Array.isArray(raw.tabs) ? raw.tabs : fallback.tabs
+        // Older profiles were seeded with a "Hacker News" tab on first launch;
+        // drop that untouched seed so it no longer appears when the app starts.
+        const tabsAfterSeedCleanup = rawTabs.filter(
+          (t) =>
+            !(t && t.id === 'today-hn' && t.url === 'https://news.ycombinator.com/')
+        )
+        const loadedTabs = tabsAfterSeedCleanup.map((t) => {
           // A tab may only sit in a folder of its own Space while pinned.
           const folder = t.tier === 'pinned' && t.folderId ? loadedFolderById.get(t.folderId) : undefined
           return {
@@ -851,7 +841,13 @@ class StoreManager {
           seenEaselIds.add(id)
           loadedEasels.push(entry as Easel)
         }
-        const candidateActiveId = raw.activeTabId ?? fallback.activeTabId
+        let candidateActiveId = raw.activeTabId ?? fallback.activeTabId
+        // If the removed seed tab was active (or the saved active tab is gone),
+        // fall back to the default Easel tab instead of a blank active state.
+        if (candidateActiveId && !loadedTabs.some((t) => t.id === candidateActiveId)) {
+          const fallbackActive = loadedTabs.find((t) => t.id === fallback.activeTabId)
+          candidateActiveId = fallbackActive?.id ?? loadedTabs[0]?.id ?? null
+        }
         const loadedActiveId =
           validSplit && !validSplit.includes(candidateActiveId ?? '')
             ? validSplit[0]
