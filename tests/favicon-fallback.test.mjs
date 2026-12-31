@@ -30,12 +30,25 @@ test('shared helper builds DuckDuckGo + Google S2 fallback endpoints from the ta
   )
   assert.ok(helpers.includes("export const FAVICON_FALLBACK_PARTITION = 'lenore-favicon'"))
   assert.ok(helpers.includes('export function fallbackFaviconUrls'))
+  assert.ok(helpers.includes('export function themeFaviconUrls'))
   assert.ok(helpers.includes('export function isFaviconProviderUrl'))
+  assert.ok(helpers.includes('export function storedFallbackProviderUrl'))
   assert.ok(helpers.includes('export function fallbackFaviconAssetUrl'))
 })
 
+test('dark tiles request GitHub\'s white mark instead of the black provider icon', () => {
+  assert.ok(helpers.includes('https://github.githubassets.com/favicons/favicon-dark.png'))
+  assert.ok(helpers.includes('if (host === \'github.com\')'))
+  assert.ok(helpers.includes('...themeFaviconUrls(url, dark)'))
+  assert.ok(helpers.includes("parsed.pathname === '/favicons/favicon-dark.png'"))
+  assert.ok(helpers.includes("if (parsed.hostname !== 'favicon') return null"))
+})
+
 test('SiteFavicon persists a loaded provider icon and keeps Globe as the last fallback', () => {
-  assert.ok(siteFavicon.includes('fallbackFaviconUrls(tab.url)'))
+  assert.ok(siteFavicon.includes('fallbackFaviconUrls(tab.url, dark)'))
+  assert.ok(siteFavicon.includes('storedFallbackProviderUrl(stored)'))
+  assert.ok(siteFavicon.includes('if (stored && !storedFallbackProviderUrl(stored)) add({ src: stored })'))
+  assert.ok(siteFavicon.includes('dark = false'))
   assert.ok(siteFavicon.includes('fallbackFaviconAssetUrl(remote)'))
   assert.ok(siteFavicon.includes("window.lenore.updateTabMeta(tab.id, { favicon: remote })"))
   assert.ok(siteFavicon.includes('setFailure({ signature, index: index + 1 })'))
@@ -48,7 +61,7 @@ test('SiteFavicon persists a loaded provider icon and keeps Globe as the last fa
 
 test('Sidebar top Favorites tiles use SiteFavicon instead of hiding failed images', () => {
   assert.ok(sidebar.includes("import { SiteFavicon } from './SiteFavicon'"))
-  assert.ok(sidebar.includes('return <SiteFavicon tab={tab} size={size} />'))
+  assert.ok(sidebar.includes('return <SiteFavicon tab={tab} size={size} dark={!isLightBg} />'))
   assert.equal(sidebar.includes("style.display = 'none'"), false)
   // The tile loop still renders the shared component for each favorite.
   const favStart = sidebar.indexOf('{favoriteTabs.map((tab) => {')

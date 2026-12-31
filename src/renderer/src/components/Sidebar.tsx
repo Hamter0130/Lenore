@@ -339,7 +339,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         />
       )
     }
-    return <SiteFavicon tab={tab} size={size} />
+    return <SiteFavicon tab={tab} size={size} dark={!isLightBg} />
   }
 
   const handleDropOnFavorites = (e: React.DragEvent, targetTabId?: string) => {

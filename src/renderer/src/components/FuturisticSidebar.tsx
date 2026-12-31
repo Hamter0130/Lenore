@@ -412,7 +412,7 @@ export const FuturisticSidebar: React.FC<FuturisticSidebarProps> = ({
     if (isHomeUrl(tab.url)) {
       return <img src={homeLogoUrl} alt="" draggable={false} className={`${size} shrink-0 object-contain`} />
     }
-    return <SiteFavicon tab={tab} size={size} />
+    return <SiteFavicon tab={tab} size={size} dark={!isLightBg} />
   }
 
   const tabLabel = (tab: BrowserTab): string => tab.customTitle || tab.title || getHostname(tab.url)

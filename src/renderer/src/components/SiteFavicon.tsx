@@ -1,10 +1,16 @@
 import React, { useMemo, useRef, useState } from 'react'
 import { Globe } from 'lucide-react'
 import type { BrowserTab } from '../../../shared/types'
-import { fallbackFaviconAssetUrl, fallbackFaviconUrls } from '../../../shared/favicon'
+import {
+  fallbackFaviconAssetUrl,
+  fallbackFaviconUrls,
+  storedFallbackProviderUrl
+} from '../../../shared/favicon'
 
 interface SiteFaviconProps {
   tab: Pick<BrowserTab, 'id' | 'url' | 'favicon'>
+  /** True when the tile sits on a dark surface (picks theme-specific icons). */
+  dark?: boolean
   /** Tailwind size classes for both the image and the final Globe fallback. */
   size?: string
   /** Extra classes applied to the loaded image (rounded corners etc.). */
@@ -21,16 +27,21 @@ interface FaviconCandidate {
 
 /**
  * Renders a tab/site favicon with a real-icon fallback chain:
- *   1. the stored favicon (already rewritten to lenore-asset:// by main),
- *   2. DuckDuckGo's icon service for the tab's hostname (transparent site icon),
- *   3. Google's S2 favicon service for the same hostname,
- *   4. Globe only when every candidate fails (offline / blocked / bad URL).
+ *   1. the stored real site favicon (already rewritten to lenore-asset://),
+ *   2. a theme-specific site variant when available (GitHub's white mark on
+ *      dark tiles),
+ *   3. DuckDuckGo's icon service for the tab's hostname (transparent site icon),
+ *   4. Google's S2 favicon service for the same hostname,
+ *   5. Globe only when every candidate fails (offline / blocked / bad URL).
  *
- * A successfully loaded provider icon is persisted through the existing
- * updateTabMeta IPC so the next startup shows it immediately.
+ * Stored fallback-provider URLs are re-resolved from the current theme so a
+ * light/dark switch never keeps the wrong variant. A successfully loaded
+ * fallback icon is persisted through the existing updateTabMeta IPC so the
+ * next startup shows it immediately.
  */
 export const SiteFavicon: React.FC<SiteFaviconProps> = ({
   tab,
+  dark = false,
   size = 'w-4 h-4',
   imageClassName = 'rounded-sm',
   globeClassName = 'opacity-70'
@@ -44,12 +55,15 @@ export const SiteFavicon: React.FC<SiteFaviconProps> = ({
       list.push(candidate)
     }
     const stored = tab.favicon?.trim()
-    if (stored) add({ src: stored })
-    for (const remote of fallbackFaviconUrls(tab.url)) {
+    // Real site favicons (from page-favicon-updated) stay first. A stored
+    // fallback-provider URL is skipped so the chain below can pick the variant
+    // for the current light/dark appearance.
+    if (stored && !storedFallbackProviderUrl(stored)) add({ src: stored })
+    for (const remote of fallbackFaviconUrls(tab.url, dark)) {
       add({ src: fallbackFaviconAssetUrl(remote), remote })
     }
     return list
-  }, [tab.favicon, tab.url])
+  }, [tab.favicon, tab.url, dark])
   const signature = candidates.map((candidate) => candidate.src).join('\n')
 
   // Failure progress is tied to the candidate chain it was recorded against,

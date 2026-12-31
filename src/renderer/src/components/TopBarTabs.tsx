@@ -180,7 +180,7 @@ export const TopBarTabs: React.FC<TopBarTabsProps> = ({
         />
       )
     }
-    return <SiteFavicon tab={tab} size={size} />
+    return <SiteFavicon tab={tab} size={size} dark={!isLightBg} />
   }
 
   const renderTab = (tab: BrowserTab, group?: { folder: TabFolder; color: string }) => {

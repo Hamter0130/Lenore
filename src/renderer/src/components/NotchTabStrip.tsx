@@ -454,7 +454,7 @@ export const NotchTabStrip: React.FC<NotchTabStripProps> = ({
         />
       )
     }
-    return <SiteFavicon tab={tab} size={size} imageClassName="rounded-[4px]" />
+    return <SiteFavicon tab={tab} size={size} imageClassName="rounded-[4px]" dark={!isLightBg} />
   }
 
   // ----- Drag to reorder (no wrapping, no second row) -----
