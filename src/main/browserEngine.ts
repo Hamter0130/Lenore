@@ -10,6 +10,7 @@ import {
   shell,
   webContents,
   WebContentsView,
+  type BrowserWindowConstructorOptions,
   type Extension,
   type MessageBoxOptions,
   type Rectangle,
@@ -243,6 +244,10 @@ import {
 } from './downloadHandoff'
 import { DownloadSpeedMeter } from './downloadSpeed'
 import { registerSenderRole } from './senderGuard'
+import {
+  planPageWindowOpen,
+  type PopupWindowBounds
+} from './windowOpenPolicy'
 import {
   createExtensionPopupUrlGuard,
   createRendererUrlGuard,
@@ -785,6 +790,10 @@ export class BrowserEngine {
   private mediaHookSessions = new WeakSet<Session>()
   /** Hidden probe windows used for window.open() requests that carry downloads/POST bodies. */
   private windowOpenProbes = new Set<BrowserWindow>()
+  /** Visible child windows for OAuth / GIS / popup-feature window.open() requests. */
+  private pagePopupWindows = new Set<BrowserWindow>()
+  /** Allowed window.open kinds per opener webContents id, consumed in did-create-window. */
+  private pendingWindowOpens = new Map<number, Array<'popup' | 'probe'>>()
   /** Now-playing state per tab webContents id, feeding the sidebar media bar. */
   private mediaEntries = new Map<number, { tabId: string; state: MediaState }>()
   /** One-shot timers that clear an entry after a transient "no media" report. */
@@ -1459,6 +1468,11 @@ export class BrowserEngine {
       if (!probe.isDestroyed()) probe.destroy()
     }
     this.windowOpenProbes.clear()
+    for (const popup of [...this.pagePopupWindows]) {
+      if (!popup.isDestroyed()) popup.destroy()
+    }
+    this.pagePopupWindows.clear()
+    this.pendingWindowOpens.clear()
     try {
       app.removeListener('session-created', this.handleSessionCreated)
       app.removeListener('certificate-error', this.handleCertificateError)
@@ -5296,6 +5310,123 @@ export class BrowserEngine {
     timer.unref?.()
   }
 
+  private pushPendingWindowOpen(wcId: number, kind: 'popup' | 'probe'): void {
+    const queue = this.pendingWindowOpens.get(wcId) ?? []
+    queue.push(kind)
+    this.pendingWindowOpens.set(wcId, queue)
+  }
+
+  private takePendingWindowOpen(wcId: number): 'popup' | 'probe' | null {
+    const queue = this.pendingWindowOpens.get(wcId)
+    if (!queue || queue.length === 0) return null
+    const kind = queue.shift() ?? null
+    if (queue.length === 0) this.pendingWindowOpens.delete(wcId)
+    return kind
+  }
+
+  private pagePopupWindowOptions(
+    ses: Session,
+    bounds: PopupWindowBounds
+  ): BrowserWindowConstructorOptions {
+    const options: BrowserWindowConstructorOptions = {
+      show: true,
+      width: bounds.width,
+      height: bounds.height,
+      minWidth: 320,
+      minHeight: 320,
+      autoHideMenuBar: true,
+      backgroundColor: '#ffffff',
+      webPreferences: {
+        session: ses,
+        preload: this.googleSignInPreloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: false,
+        backgroundThrottling: true
+      }
+    }
+    if (typeof bounds.x === 'number') options.x = bounds.x
+    if (typeof bounds.y === 'number') options.y = bounds.y
+    return options
+  }
+
+  private hiddenWindowOpenProbeOptions(ses: Session): BrowserWindowConstructorOptions {
+    return {
+      show: false,
+      width: 480,
+      height: 640,
+      webPreferences: {
+        session: ses,
+        preload: this.googleSignInPreloadPath,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: false,
+        backgroundThrottling: true
+      }
+    }
+  }
+
+  /**
+   * Sets up a native child window allowed for an OAuth / GIS / popup-feature
+   * window.open(). It stays in the opener's Space session partition, so uBlock
+   * Origin, header hygiene, third-party cookie blocking and the Google
+   * sign-in UA / Sec-CH-UA* rewrite apply to every document it loads, and
+   * window.opener / postMessage / window.closed work natively while the page
+   * runs sandboxed with context isolation and no Node integration.
+   */
+  private setupPagePopupWindow(child: BrowserWindow, ses: Session, partition: string): void {
+    const wc = child.webContents
+    const wcId = wc.id
+    // Bind the `page` sender role so the minimal identity preload's
+    // synchronous shield-frame-config IPC is answered (Google sign-in
+    // navigator.userAgentData / window.chrome compat); unbound senders are
+    // rejected as `unknown`.
+    registerSenderRole(wc, 'page')
+    this.pagePopupWindows.add(child)
+    const forget = (): void => {
+      this.pagePopupWindows.delete(child)
+      this.pendingWindowOpens.delete(wcId)
+    }
+    child.once('closed', forget)
+    wc.once('destroyed', forget)
+    // Nested window.open() from a popup follows the same policy: native
+    // popups stay child windows, ordinary http(s) targets open as tabs.
+    wc.setWindowOpenHandler((details) => {
+      const plan = planPageWindowOpen(details)
+      if (plan.kind === 'native-popup') {
+        this.pushPendingWindowOpen(wcId, 'popup')
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: this.pagePopupWindowOptions(ses, plan.bounds)
+        }
+      }
+      if (plan.kind === 'hidden-probe') {
+        this.pushPendingWindowOpen(wcId, 'probe')
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: this.hiddenWindowOpenProbeOptions(ses)
+        }
+      }
+      const nextUrl = details.url || ''
+      const meta = shieldManager.getMeta(wcId)
+      const stripped = meta
+        ? shieldManager.stripTrackers(nextUrl, meta.partition)
+        : shieldManager.stripTrackers(nextUrl, partition)
+      if (stripped.strippedParams.length > 0) {
+        shieldManager.noteStrippedParams(null, stripped.strippedParams)
+      }
+      void this.createTab({ url: stripped.url, tier: 'today', activate: true })
+      return { action: 'deny' }
+    })
+    wc.on('did-create-window', (nested, details) => {
+      const kind = this.takePendingWindowOpen(wcId)
+      if (kind === 'popup') this.setupPagePopupWindow(nested, ses, partition)
+      else this.adoptWindowOpenProbe(nested, details.url)
+    })
+  }
+
   /**
    * Native right-click menu for a page view. New tabs and searches open in the
    * active Space through the normal createTab pipeline (tracking-parameter
@@ -5409,6 +5540,7 @@ export class BrowserEngine {
       this.pendingViewBackgrounds.delete(wcId)
       this.websiteThemeCssKeys.delete(wcId)
       this.websiteThemeCssGen.delete(wcId)
+      this.pendingWindowOpens.delete(wcId)
     })
 
     // Clicking the page while an extension popup or the Shields popover is
@@ -5489,24 +5621,22 @@ export class BrowserEngine {
     // will-download handler instead of being denied and dropped.
     wc.setWindowOpenHandler((details) => {
       const url = details.url || ''
-      const isHttp = url.startsWith('http://') || url.startsWith('https://')
-      if (details.postBody || !isHttp) {
+      const plan = planPageWindowOpen(details)
+      if (plan.kind === 'native-popup') {
+        // OAuth / GIS / popup-feature window.open(): a real child window in
+        // the same Space session keeps window.opener, postMessage and
+        // window.close() working (a detached tab would leave opener null).
+        this.pushPendingWindowOpen(wc.id, 'popup')
         return {
           action: 'allow',
-          overrideBrowserWindowOptions: {
-            show: false,
-            width: 480,
-            height: 640,
-            webPreferences: {
-              session: ses,
-              preload: this.googleSignInPreloadPath,
-              contextIsolation: true,
-              nodeIntegration: false,
-              sandbox: true,
-              spellcheck: false,
-              backgroundThrottling: true
-            }
-          }
+          overrideBrowserWindowOptions: this.pagePopupWindowOptions(ses, plan.bounds)
+        }
+      }
+      if (plan.kind === 'hidden-probe') {
+        this.pushPendingWindowOpen(wc.id, 'probe')
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: this.hiddenWindowOpenProbeOptions(ses)
         }
       }
       // Modifier-clicked target=_blank / window.open links follow the same
@@ -5521,7 +5651,9 @@ export class BrowserEngine {
       return { action: 'deny' }
     })
     wc.on('did-create-window', (child, details) => {
-      this.adoptWindowOpenProbe(child, details.url)
+      const kind = this.takePendingWindowOpen(wc.id)
+      if (kind === 'popup') this.setupPagePopupWindow(child, ses, partition)
+      else this.adoptWindowOpenProbe(child, details.url)
     })
 
     wc.on('did-start-loading', () => {
@@ -10045,29 +10177,25 @@ export class BrowserEngine {
       emit()
     })
     wc.once('destroyed', () => {
+      this.pendingWindowOpens.delete(wc.id)
       shieldManager.noteTabClosed(wc.id)
       shieldManager.unregisterWebContents(wc.id)
     })
     wc.setWindowOpenHandler((details) => {
       const nextUrl = details.url || ''
-      const isHttp = nextUrl.startsWith('http://') || nextUrl.startsWith('https://')
-      if (details.postBody || !isHttp) {
+      const plan = planPageWindowOpen(details)
+      if (plan.kind === 'native-popup') {
+        this.pushPendingWindowOpen(wc.id, 'popup')
         return {
           action: 'allow',
-          overrideBrowserWindowOptions: {
-            show: false,
-            width: 480,
-            height: 640,
-            webPreferences: {
-              session: ses,
-              preload: this.googleSignInPreloadPath,
-              contextIsolation: true,
-              nodeIntegration: false,
-              sandbox: true,
-              spellcheck: false,
-              backgroundThrottling: true
-            }
-          }
+          overrideBrowserWindowOptions: this.pagePopupWindowOptions(ses, plan.bounds)
+        }
+      }
+      if (plan.kind === 'hidden-probe') {
+        this.pushPendingWindowOpen(wc.id, 'probe')
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: this.hiddenWindowOpenProbeOptions(ses)
         }
       }
       const next = this.prepareMainFrameUrl(nextUrl, partition)
@@ -10076,7 +10204,9 @@ export class BrowserEngine {
       return { action: 'deny' }
     })
     wc.on('did-create-window', (child, details) => {
-      this.adoptWindowOpenProbe(child, details.url)
+      const kind = this.takePendingWindowOpen(wc.id)
+      if (kind === 'popup') this.setupPagePopupWindow(child, ses, partition)
+      else this.adoptWindowOpenProbe(child, details.url)
     })
     wc.on('enter-html-full-screen', () => {
       if (!isCurrentPeek()) return
